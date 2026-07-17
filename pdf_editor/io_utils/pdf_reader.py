@@ -1,0 +1,524 @@
+"""
+PDF 解析器：基于 PyMuPDF 和 pikepdf 提取页面内容，构建 Page 对象及其 ContentItem 列表。
+"""
+
+import io
+import logging
+from typing import Optional, List, Tuple, Dict, Any
+
+import fitz  # PyMuPDF
+import pikepdf
+
+from ..core.page import Page
+from ..core.content_items import (
+    ContentItem,
+    TextItem,
+    ImageItem,
+    ShapeItem,
+    ShapeType,
+    LinkItem,
+    FormFieldItem,
+    AnnotationItem,
+    AnnotationType,
+)
+from ..utils.geometry import Rect, Point
+from .mupdf_utils import suppress_mupdf_errors
+
+logger = logging.getLogger(__name__)
+
+
+# 字体名称映射：将常见 PDF 基本字体映射为可在系统中使用的名称
+_STANDARD_FONTS = {
+    "Times-Roman": "Times New Roman",
+    "Times-Bold": "Times New Roman",
+    "Times-Italic": "Times New Roman",
+    "Times-BoldItalic": "Times New Roman",
+    "Helvetica": "Arial",
+    "Helvetica-Bold": "Arial",
+    "Helvetica-Oblique": "Arial",
+    "Helvetica-BoldOblique": "Arial",
+    "Courier": "Courier New",
+    "Courier-Bold": "Courier New",
+    "Courier-Oblique": "Courier New",
+    "Courier-BoldOblique": "Courier New",
+}
+
+def _map_font_name(pdf_name: str) -> str:
+    """将 PDF 字体名称映射为人类可读字体名，保留未知字体原名。"""
+    return _STANDARD_FONTS.get(pdf_name, pdf_name)
+
+
+def parse_page_content(
+    pike_page: pikepdf.Page,
+    fitz_page: Optional[fitz.Page] = None,
+) -> Page:
+    """
+    解析页面内容，返回填充好内容项的 Page 对象。
+
+    Args:
+        pike_page: pikepdf 的 Page 对象，用于获取底层页面属性（旋转、裁剪框等）。
+        fitz_page: PyMuPDF 的 Page 对象，用于提取文本、图片、矢量图形等。
+                   如果为 None，则仅创建空页面。
+
+    Returns:
+        Page 实例，包含从 PDF 解析出的内容项。
+    """
+    page = Page()
+
+    # 提取页面属性
+    _extract_page_properties(page, pike_page)
+
+    if fitz_page is None:
+        logger.debug("未提供 fitz.Page，跳过内容解析。")
+        return page
+
+    try:
+        with suppress_mupdf_errors():
+            # 提取各类内容项
+            _extract_text_blocks(page, fitz_page)
+            _extract_images(page, fitz_page, pike_page)
+            _extract_shapes(page, fitz_page)
+            _extract_links(page, fitz_page)
+            _extract_form_fields(page, fitz_page)
+    except Exception as e:
+        logger.exception("解析页面内容时出错: %s", e)
+
+    return page
+
+
+# ----------------------------------------------------------------------
+# 属性提取
+# ----------------------------------------------------------------------
+def _extract_page_properties(page: Page, pike_page: pikepdf.Page) -> None:
+    """从 pikepdf 页面提取旋转、裁剪框、媒体框等信息。"""
+    try:
+        page.rotation = int(getattr(pike_page, 'Rotate', 0))
+    except Exception:
+        page.rotation = 0
+
+    try:
+        crop = pike_page.CropBox
+        if crop is not None:
+            page.crop_box = (float(crop[0]), float(crop[1]),
+                             float(crop[2]), float(crop[3]))
+    except Exception:
+        pass
+
+    try:
+        media = pike_page.MediaBox
+        if media is not None:
+            page.media_box = (float(media[0]), float(media[1]),
+                              float(media[2]), float(media[3]))
+    except Exception:
+        pass
+
+
+# ----------------------------------------------------------------------
+# 文本提取
+# ----------------------------------------------------------------------
+def _extract_text_blocks(page: Page, fitz_page: fitz.Page) -> None:
+    """从 PyMuPDF 页面提取文本块，每个 span 创建独立的 TextItem。
+    使用 fitz 原始 bbox 作为精确边界，不做任何扩展。"""
+    try:
+        text_dict = fitz_page.get_text("dict")
+    except Exception as e:
+        logger.warning("提取文本失败: %s", e)
+        return
+
+    for block in text_dict.get("blocks", []):
+        if block.get("type") != 0:
+            continue
+
+        for line in block.get("lines", []):
+            spans = line.get("spans", [])
+            if not spans:
+                continue
+
+            # 每个 span 独立成为一个 TextItem（保持字体/大小/颜色准确）
+            for span in spans:
+                text = span.get("text", "")
+                if not text or not text.strip():
+                    continue
+
+                bbox = span.get("bbox")
+                if not bbox:
+                    lbox = line.get("bbox")
+                    if lbox:
+                        bbox = lbox
+                    else:
+                        continue
+
+                # 使用 fitz 原始 bbox 作为精确边界 — 不扩展！
+                x0, y0, x1, y1 = bbox[0], bbox[1], bbox[2], bbox[3]
+                text_rect = Rect(x0, y0, x1 - x0, y1 - y0)
+
+                font_name = _map_font_name(span.get("font", "Arial"))
+                font_size = span.get("size", 12.0)
+                color_rgb = span.get("color", 0)
+                r = ((color_rgb >> 16) & 0xFF) / 255.0
+                g = ((color_rgb >> 8) & 0xFF) / 255.0
+                b = (color_rgb & 0xFF) / 255.0
+                flags = span.get("flags", 0)
+                bold = bool(flags & 262144) or "Bold" in (span.get("font") or "")
+                italic = bool(flags & 2) or "Italic" in (span.get("font") or "") or "Oblique" in (span.get("font") or "")
+
+                text_item = TextItem(
+                    text=text,
+                    rect=text_rect,
+                    font_name=font_name,
+                    font_size=font_size,
+                    font_color=(r, g, b),
+                    bold=bold,
+                    italic=italic,
+                )
+                page.add_item(text_item)
+
+    logger.debug("提取文本块完成，共添加 %d 个 TextItem。",
+                 len(page.get_items_of_type(TextItem)))
+
+
+# ----------------------------------------------------------------------
+# 字体资源注解：将 TextItem 关联到原始 PDF 字体资源
+# ----------------------------------------------------------------------
+def annotate_text_with_fonts(page: Page, pike_page) -> None:
+    """
+    遍历页面上所有 TextItem，根据原始 PDF 页面的字体资源
+    设置每个 TextItem 的 pdf_font_key / pdf_base_font / font_subtype / font_encoding。
+
+    这是后续保存时直接复用原始字体的关键步骤，
+    避免模糊匹配导致的字体错配问题。
+    """
+    try:
+        fonts_res = pike_page.Resources.get('/Font', {})
+    except Exception:
+        return
+
+    # 构建两套字体回查表：
+    # - cjk_lookup: 优先 Type0/CID 字体（用于中文等非 ASCII 文本）
+    # - latin_lookup: 优先 TrueType/Type1 字体（用于 ASCII 文本）
+    cjk_lookup = {}
+    latin_lookup = {}
+
+    for fkey_str, fobj in fonts_res.items():
+        bf = str(fobj.get('/BaseFont', ''))
+        bf_clean = bf.lstrip('/')
+        subtype = str(fobj.get('/Subtype', ''))
+        encoding = str(fobj.get('/Encoding', ''))
+
+        clean = bf_clean.split('+', 1)[-1] if '+' in bf_clean else bf_clean
+        is_subset = '+' in bf_clean
+
+        is_bold = '-Bold' in clean
+        is_italic = '-Italic' in clean or '-Oblique' in clean
+
+        base = clean
+        for sfx in ('-BoldItalic', '-BoldOblique', '-Bold', '-Italic', '-Oblique'):
+            if base.endswith(sfx):
+                base = base[:-len(sfx)]
+                break
+
+        is_type0 = (subtype == '/Type0')
+        is_identity = ('Identity' in encoding)
+
+        info = (str(fkey_str), bf_clean, subtype, encoding)
+        base_key = base.replace(' ', '')
+
+        # CJK 优先级: Type0+Identity > Type0 > 其他
+        cjk_prio = 4 if (is_type0 and is_identity) else (3 if is_type0 else (2 if is_subset else 1))
+        # Latin 优先级: 非Type0(TrueType/Type1) > Type0
+        latin_prio = 4 if not is_type0 else (3 if is_subset else (2 if is_type0 and is_identity else 1))
+
+        for lookup, prio in [(cjk_lookup, cjk_prio), (latin_lookup, latin_prio)]:
+            lookup_key = (base_key, is_bold, is_italic)
+            if lookup_key not in lookup or prio > lookup[lookup_key][1]:
+                lookup[lookup_key] = (info, prio)
+            exact_key = (clean.replace(' ', ''), False, False)
+            if exact_key not in lookup or prio > lookup[exact_key][1]:
+                lookup[exact_key] = (info, prio)
+
+    def find_match(item_fn, item_bold, item_italic, lookup):
+        """在给定的 lookup 表中查找最佳匹配。"""
+        fn = item_fn.replace(' ', '')
+        key = (fn, item_bold, item_italic)
+        entry = lookup.get(key)
+        if entry:
+            return entry[0]
+        base_fn = fn
+        for sfx in ('-BoldItalic', '-BoldOblique', '-Bold', '-Italic', '-Oblique'):
+            if base_fn.endswith(sfx):
+                base_fn = base_fn[:-len(sfx)]
+                break
+        entry = lookup.get((base_fn, item_bold, item_italic))
+        if entry:
+            return entry[0]
+        entry = lookup.get((base_fn, False, False))
+        if entry:
+            return entry[0]
+        for (lk_name, lk_b, lk_i), (info, _prio) in lookup.items():
+            if base_fn.lower() in lk_name.lower():
+                return info
+        return None
+
+    # 为每个 TextItem 匹配字体
+    text_items = page.get_items_of_type(TextItem)
+    for item in text_items:
+        if item.pdf_font_key is not None:
+            continue
+
+        fn = item.font_name or "Helvetica"
+        bold = item.bold
+        italic = item.italic
+        is_ascii = item.text.isascii() if item.text else True
+
+        # ASCII 文本优先使用 TrueType/Type1（标准字形映射）
+        # 非 ASCII 文本优先使用 Type0/CID（正确的中文映射）
+        match = None
+        if is_ascii:
+            match = find_match(fn, bold, italic, latin_lookup)
+        if not match:
+            match = find_match(fn, bold, italic, cjk_lookup)
+        if not match:
+            match = find_match(fn, bold, italic, latin_lookup)  # fallback
+
+        if match:
+            item.pdf_font_key = match[0]
+            item.pdf_base_font = match[1]
+            item.font_subtype = match[2].lstrip('/')
+            item.font_encoding = match[3].lstrip('/')
+
+    logger.debug(
+        "字体注解完成: %d/%d 个 TextItem 已关联原始字体资源",
+        sum(1 for t in text_items if t.pdf_font_key is not None),
+        len(text_items)
+    )
+
+
+# ----------------------------------------------------------------------
+# 图像提取
+# ----------------------------------------------------------------------
+def _extract_images(page: Page, fitz_page: fitz.Page,
+                    pike_page: pikepdf.Page) -> None:
+    """提取页面中的图像，创建 ImageItem，并尝试获取原始图像数据。"""
+    try:
+        # fitz 获取图像列表，每个元素是 (xref, smask, ...) 元组
+        image_list = fitz_page.get_images(full=True)
+    except Exception as e:
+        logger.warning("提取图像列表失败: %s", e)
+        return
+
+    for img_info in image_list:
+        try:
+            xref = img_info[0]
+            # 获取图像在页面上的显示矩形
+            rects = fitz_page.get_image_rects(xref)
+            if not rects:
+                # 尝试从 page.get_image_info() 获取图像位置
+                try:
+                    info_list = fitz_page.get_image_info(xrefs=True)
+                    for info in info_list:
+                        if info.get("xref") == xref:
+                            bbox = info.get("bbox")
+                            if bbox:
+                                rects = [fitz.Rect(bbox)]
+                            break
+                except Exception:
+                    pass
+            if not rects:
+                continue
+
+            # 取所有显示矩形（图像可能在页面上出现多次）
+            for image_rect in rects:
+                # 提取图像字节流
+                base_image = fitz_page.parent.extract_image(xref)
+                if base_image is None:
+                    continue
+                image_bytes = base_image.get("image")
+                orig_w = base_image.get("width", 100)
+                orig_h = base_image.get("height", 100)
+
+                width = image_rect.x1 - image_rect.x0
+                height = image_rect.y1 - image_rect.y0
+                # 处理旋转后的图像：宽度和高度可能交换
+                transform = img_info[2] if len(img_info) > 2 else None  # transform matrix
+                if transform and abs(transform[0]) < 0.01 and abs(transform[3]) < 0.01:
+                    # 图像被旋转了90°或270°
+                    width, height = height, width
+
+                item_rect = Rect(image_rect.x0, image_rect.y0, width, height)
+                image_item = ImageItem(
+                    image_data=image_bytes,
+                    rect=item_rect,
+                    original_size=(orig_w, orig_h),
+                    keep_aspect_ratio=False,
+                )
+                page.add_item(image_item)
+        except Exception as e:
+            logger.debug("处理图像 (xref=%s) 时出错: %s", img_info[0] if img_info else '?', e)
+
+    logger.debug("提取图像完成，共添加 %d 个 ImageItem。",
+                 len(page.get_items_of_type(ImageItem)))
+
+
+# ----------------------------------------------------------------------
+# 矢量图形提取
+# ----------------------------------------------------------------------
+def _extract_shapes(page: Page, fitz_page: fitz.Page) -> None:
+    """提取页面中的矢量图形（路径），转换为 ShapeItem。"""
+    try:
+        drawings = fitz_page.get_drawings()
+    except Exception as e:
+        logger.warning("提取矢量图形失败: %s", e)
+        return
+
+    for drawing in drawings:
+        try:
+            # drawing 是一个字典，包含 items (路径操作) 和 rect
+            rect = drawing.get("rect")
+            if rect is None:
+                continue
+
+            # 转换 rect (fitz.Rect) 为我们的 Rect
+            width = rect.x1 - rect.x0
+            height = rect.y1 - rect.y0
+            shape_rect = Rect(rect.x0, rect.y0, width, height)
+
+            # 提取颜色和线宽（简化处理，取第一个描边/填充操作）
+            stroke_color = (0, 0, 0)
+            fill_color = None
+            line_width = 1.0
+            points = []
+
+            for item in drawing.get("items", []):
+                op = item[0]  # 操作符，如 "l", "c", "m", "re", "h", "S", "f" 等
+                if op == "re":
+                    # 矩形，我们保留为矩形类型
+                    pass
+                elif op in ("l", "m"):
+                    # 直线/移动
+                    point = item[1:]  # (x, y)
+                    points.append(Point(point[0] - shape_rect.x,
+                                        point[1] - shape_rect.y))
+                elif op == "c":
+                    # 贝塞尔曲线，仅记录控制点，简化存入 points
+                    for i in range(3):
+                        pt = item[1 + 2*i: 3 + 2*i]
+                        points.append(Point(pt[0] - shape_rect.x,
+                                            pt[1] - shape_rect.y))
+                # 填充和描边颜色提取简化
+                if op == "f" and fill_color is None:
+                    fill_color = drawing.get("fill", (0, 0, 0))
+                    fill_color = tuple(c for c in fill_color)  # RGB float
+                if op in ("S", "s", "B", "b") and stroke_color == (0, 0, 0):
+                    stroke = drawing.get("color", (0, 0, 0))
+                    stroke_color = tuple(stroke)
+                    line_width = drawing.get("width", 1.0)
+
+            # 根据路径类型确定 ShapeType，这里简单以第一个操作决定
+            shape_type = ShapeType.POLYGON
+            if points:
+                shape_item = ShapeItem(
+                    shape_type=shape_type,
+                    rect=shape_rect,
+                    points=points,
+                    fill_color=fill_color,
+                    stroke_color=stroke_color,
+                    stroke_width=line_width,
+                )
+                page.add_item(shape_item)
+        except Exception as e:
+            logger.debug("处理矢量图形时出错: %s", e)
+
+    logger.debug("提取矢量图形完成，共添加 %d 个 ShapeItem。",
+                 len(page.get_items_of_type(ShapeItem)))
+
+
+# ----------------------------------------------------------------------
+# 链接提取
+# ----------------------------------------------------------------------
+def _extract_links(page: Page, fitz_page: fitz.Page) -> None:
+    """提取页面上的超链接和内部跳转链接，创建 LinkItem。"""
+    try:
+        links = fitz_page.get_links()
+    except Exception as e:
+        logger.warning("提取链接失败: %s", e)
+        return
+
+    for link in links:
+        try:
+            kind = link.get("kind")
+            rect = link.get("from")
+            if rect is None:
+                continue
+            width = rect.x1 - rect.x0
+            height = rect.y1 - rect.y0
+            link_rect = Rect(rect.x0, rect.y0, width, height)
+
+            if kind == fitz.LINK_URI:
+                url = link.get("uri", "")
+                if url:
+                    link_item = LinkItem(url=url, rect=link_rect)
+                    page.add_item(link_item)
+            elif kind == fitz.LINK_GOTO:
+                target_page = link.get("page")
+                if target_page is not None:
+                    link_item = LinkItem(page_link=target_page, rect=link_rect)
+                    page.add_item(link_item)
+            # 其他链接类型暂忽略
+        except Exception as e:
+            logger.debug("处理链接时出错: %s", e)
+
+    logger.debug("提取链接完成，共添加 %d 个 LinkItem。",
+                 len(page.get_items_of_type(LinkItem)))
+
+
+# ----------------------------------------------------------------------
+# 表单域提取
+# ----------------------------------------------------------------------
+def _extract_form_fields(page: Page, fitz_page: fitz.Page) -> None:
+    """提取页面上的表单域（widget），创建 FormFieldItem。"""
+    try:
+        widgets = fitz_page.widgets()
+    except Exception as e:
+        logger.warning("提取表单域失败: %s", e)
+        return
+
+    for widget in widgets:
+        try:
+            rect = widget.rect
+            width = rect.x1 - rect.x0
+            height = rect.y1 - rect.y0
+            field_rect = Rect(rect.x0, rect.y0, width, height)
+
+            # 映射 field_type
+            w_type = widget.field_type
+            field_type_str = "text"
+            if w_type == fitz.PDF_WIDGET_TYPE_TEXT:
+                field_type_str = "text"
+            elif w_type == fitz.PDF_WIDGET_TYPE_CHECKBOX:
+                field_type_str = "checkbox"
+            elif w_type == fitz.PDF_WIDGET_TYPE_RADIOBUTTON:
+                field_type_str = "radio"
+            elif w_type == fitz.PDF_WIDGET_TYPE_COMBOBOX:
+                field_type_str = "combobox"
+            elif w_type == fitz.PDF_WIDGET_TYPE_LISTBOX:
+                field_type_str = "listbox"
+            elif w_type == fitz.PDF_WIDGET_TYPE_SIGNATURE:
+                field_type_str = "signature"
+            else:
+                field_type_str = "text"
+
+            field_name = widget.field_name or ""
+            field_value = widget.field_value or ""
+
+            form_item = FormFieldItem(
+                field_type=field_type_str,
+                rect=field_rect,
+                field_name=field_name,
+                default_value=field_value,
+            )
+            page.add_item(form_item)
+        except Exception as e:
+            logger.debug("处理表单域时出错: %s", e)
+
+    logger.debug("提取表单域完成，共添加 %d 个 FormFieldItem。",
+                 len(page.get_items_of_type(FormFieldItem)))

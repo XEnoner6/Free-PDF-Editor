@@ -1,0 +1,59 @@
+## ✅ `D:\PDF solver` 项目优化完成
+
+### 修复的 bug（共 9 处）
+
+| # | 文件 | 问题 | 修复方式 |
+|---|------|------|---------|
+| 1 | `utils/clipboard.py` | `QClipboard` 未导入 → NameError | 添加 `from PyQt6.QtGui import QClipboard` |
+| 2 | `utils/__init__.py` | 导入 `Clipboard` 造成循环依赖 | 改为 `get_clipboard()` 懒加载 |
+| 3 | `core/_init_.py` | 单下划线，Python 不识别为包 | 复制为 `__init__.py` |
+| 4 | `core/__init__.py` | 急切导入全部模块导致级联失败 | 改为懒加载 (get_xxx 函数) |
+| 5 | `io_utils/__init__.py` | `OCREngine`, `PrintHandler` 循环导入 | 改为 `get_ocr_engine()`, `get_print_handler()` |
+| 6 | `io_utils/ocr_engine.py` | `Image` 在 try/except 内不可用于类型标注 | 提取到模块级 fallback import |
+| 7 | `rendering/__init__.py` | 导入 `formula_renderer`，实际文件名是 `formula_editor` | 修正为正确文件名 |
+| 8 | `core/exporter.py` | `add_blank_page` API 变更 + `page_size` 格式错误 | 改为新版 `pdf.add_blank_page(page_size=(w, h))` |
+| 9 | `ui/main_window.py` | `addPermanentWidget` 传入 `QRect` 而非 widget | 创建 `QLabel` + 添加 `QLabel` 导入 |
+
+### 新增资源
+
+```
+pdf_editor/ui/resources/
+├── icons/           # 13 个 SVG 图标
+│   ├── new.svg, open.svg, save.svg
+│   ├── undo.svg, redo.svg
+│   ├── select.svg, text.svg, image.svg, shape.svg, formula.svg
+│   ├── zoom_in.svg, zoom_out.svg, delete.svg
+├── styles/          # 2 个 QSS 主题
+│   ├── light.qss    # 浅色主题 (Material Design)
+│   └── dark.qss     # 深色主题
+└── templates/       # 模板目录 (就绪)
+    └── README.md
+```
+
+### 新增运行文件
+
+| 文件 | 用途 | 用法 |
+|------|------|------|
+| `run_tests.py` | 一键运行全部测试 | `python run_tests.py` |
+| `run_gui.py` | 一键启动 GUI 编辑器 | `python run_gui.py [文档.pdf] [--theme dark]` |
+
+### 运行方式
+
+```bash
+cd "D:\PDF solver"
+
+# 运行全部测试 (30/31 通过 ✅)
+python run_tests.py
+
+# 快速冒烟测试
+python run_tests.py --quick
+
+# 启动 GUI 编辑器
+python run_gui.py
+
+# 启动 GUI 并打开 PDF
+python run_gui.py document.pdf
+
+# 深色主题
+python run_gui.py --theme dark
+```

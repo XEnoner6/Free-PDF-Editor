@@ -1,0 +1,515 @@
+"""
+内容项模型：定义页面上所有可编辑对象的基类和具体子类。
+
+每个内容项都包含公共属性（位置、大小、旋转、透明度等）以及
+特定于类型的属性（文本、图像数据、路径点、LaTeX 源码等）。
+"""
+
+from __future__ import annotations
+import copy
+import math
+from abc import ABC, abstractmethod
+from typing import Any, Dict, List, Optional, Tuple, Union
+from dataclasses import dataclass, field
+from enum import Enum, auto
+
+from ..utils.geometry import Rect, Point, Matrix
+
+
+# ----------------------------------------------------------------------
+# 枚举与辅助类型
+# ----------------------------------------------------------------------
+class TextAlignment(Enum):
+    LEFT = auto()
+    CENTER = auto()
+    RIGHT = auto()
+    JUSTIFY = auto()
+
+
+class ShapeType(Enum):
+    LINE = "line"
+    RECTANGLE = "rectangle"
+    ELLIPSE = "ellipse"
+    POLYGON = "polygon"
+    CURVE = "curve"  # 贝塞尔曲线
+
+
+class AnnotationType(Enum):
+    HIGHLIGHT = "highlight"
+    UNDERLINE = "underline"
+    STRIKEOUT = "strikeout"
+    NOTE = "note"
+    FREEHAND = "freehand"
+
+
+# ----------------------------------------------------------------------
+# 基类
+# ----------------------------------------------------------------------
+class ContentItem(ABC):
+    """
+    所有可编辑内容的抽象基类。
+
+    子类必须实现 to_operators() 方法，返回用于绘制自身的 PDF 内容操作符列表。
+    属性更改后，调用者应标记文档为已修改。
+    """
+
+    def __init__(self, **kwargs):
+        # 公共属性
+        self._rect: Rect = kwargs.get("rect", Rect(0, 0, 100, 100))  # 位置和大小
+        self.rotation: float = kwargs.get("rotation", 0.0)            # 旋转角度（度）
+        self.opacity: float = kwargs.get("opacity", 1.0)              # 0.0 - 1.0
+        self.visible: bool = kwargs.get("visible", True)
+        self.locked: bool = kwargs.get("locked", False)
+        self.name: str = kwargs.get("name", "")                       # 可选名称
+        self.custom_data: Dict[str, Any] = kwargs.get("custom_data", {})
+
+    @property
+    def rect(self) -> Rect:
+        return self._rect
+
+    @rect.setter
+    def rect(self, value: Rect):
+        self._rect = value
+
+    @property
+    def position(self) -> Point:
+        return Point(self._rect.x, self._rect.y)
+
+    @position.setter
+    def position(self, value: Point):
+        self._rect = Rect(value.x, value.y, self._rect.width, self._rect.height)
+
+    @property
+    def size(self) -> Tuple[float, float]:
+        return (self._rect.width, self._rect.height)
+
+    @size.setter
+    def size(self, value: Tuple[float, float]):
+        w, h = value
+        self._rect = Rect(self._rect.x, self._rect.y, w, h)
+
+    @property
+    def center(self) -> Point:
+        return self._rect.center
+
+    @center.setter
+    def center(self, value: Point):
+        self._rect.center = value
+
+    # ------------------------------------------------------------------
+    # 抽象方法
+    # ------------------------------------------------------------------
+    @abstractmethod
+    def to_operators(self) -> List[str]:
+        """返回用于绘制本对象的 PDF 内容操作符列表（字符串形式）。"""
+        ...
+
+    @abstractmethod
+    def contains_point(self, point: Point) -> bool:
+        """判断给定点是否在本对象范围内（用于鼠标选择）。"""
+        ...
+
+    # ------------------------------------------------------------------
+    # 通用方法
+    # ------------------------------------------------------------------
+    def copy(self) -> "ContentItem":
+        """深拷贝本对象，便于页面复制等操作。"""
+        # 注意：子类如果有复杂对象（如路径列表）需要重写此方法
+        return copy.deepcopy(self)
+
+    def get_transformed_rect(self) -> Rect:
+        """返回应用旋转后的包围盒（简化实现：假设旋转围绕中心）。"""
+        # 若无旋转，直接返回 rect
+        if self.rotation == 0:
+            return self._rect
+        # 计算旋转后的四个角点，并求新的包围盒
+        corners = self._rect.corners
+        rad = math.radians(self.rotation)
+        cos_a = math.cos(rad)
+        sin_a = math.sin(rad)
+        cx, cy = self._rect.center.x, self._rect.center.y
+        transformed = []
+        for x, y in corners:
+            # 绕中心旋转
+            x_rel = x - cx
+            y_rel = y - cy
+            x_new = cx + x_rel * cos_a - y_rel * sin_a
+            y_new = cy + x_rel * sin_a + y_rel * cos_a
+            transformed.append((x_new, y_new))
+        xs = [p[0] for p in transformed]
+        ys = [p[1] for p in transformed]
+        return Rect(min(xs), min(ys), max(xs)-min(xs), max(ys)-min(ys))
+
+    def to_dict(self) -> dict:
+        """序列化为字典，用于项目文件存储（可选）。"""
+        return {
+            "type": self.__class__.__name__,
+            "rect": self._rect.to_tuple(),
+            "rotation": self.rotation,
+            "opacity": self.opacity,
+            "visible": self.visible,
+            "locked": self.locked,
+            "name": self.name,
+            "custom_data": self.custom_data,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "ContentItem":
+        """从字典创建对象（子类需重写以处理特有属性）。"""
+        # 基类无法直接实例化，此方法应由子类调用
+        raise NotImplementedError
+
+    def __repr__(self):
+        return f"<{self.__class__.__name__} name='{self.name}' rect={self._rect}>"
+
+
+# ----------------------------------------------------------------------
+# 文本项
+# ----------------------------------------------------------------------
+class TextItem(ContentItem):
+    """
+    代表页面上的一个文本块。
+
+    支持字体、大小、颜色、对齐等属性，内容为纯文本（可扩展为富文本）。
+    """
+
+    def __init__(self, text: str = "", **kwargs):
+        super().__init__(**kwargs)
+        self.text: str = text
+        self.font_name: str = kwargs.get("font_name", "Helvetica")
+        self.font_size: float = kwargs.get("font_size", 12.0)
+        self.font_color: Tuple[float, float, float] = kwargs.get("font_color", (0, 0, 0))  # RGB 0-1
+        self.bold: bool = kwargs.get("bold", False)
+        self.italic: bool = kwargs.get("italic", False)
+        self.alignment: TextAlignment = kwargs.get("alignment", TextAlignment.LEFT)
+        self.line_spacing: float = kwargs.get("line_spacing", 1.2)
+        self.auto_size: bool = kwargs.get("auto_size", False)  # 是否根据文本自动调整矩形大小
+        # ── 原始 PDF 字体资源追踪 ──
+        # 保存原始 PDF 中的字体资源键（如 "/FT9"），用于保存时直接复用
+        self.pdf_font_key: Optional[str] = kwargs.get("pdf_font_key", None)
+        # 原始 PDF BaseFont 名称（如 "YMVEVT+MicrosoftYaHei"）
+        self.pdf_base_font: Optional[str] = kwargs.get("pdf_base_font", None)
+        # 字体子类型: "Type0" / "TrueType" / "Type1"
+        self.font_subtype: Optional[str] = kwargs.get("font_subtype", None)
+        # 字体编码: "Identity-H" / "WinAnsiEncoding" / "GBK-EUC-H"
+        self.font_encoding: Optional[str] = kwargs.get("font_encoding", None)
+
+    def to_operators(self) -> List[str]:
+        """
+        生成 PDF 文本绘制操作符（简化版，实际由 pdf_writer 调用时整合）。
+        这里仅返回描述性字符串，真正生成由 pdf_writer.generate_content_stream 负责。
+        """
+        # 实际项目中会返回绘图指令，这里为了占位返回空列表
+        return []
+
+    def contains_point(self, point: Point) -> bool:
+        # 考虑旋转的包围盒
+        bbox = self.get_transformed_rect()
+        return bbox.contains(point)
+
+    def copy(self) -> "TextItem":
+        return copy.deepcopy(self)
+
+    def to_dict(self) -> dict:
+        d = super().to_dict()
+        d.update({
+            "text": self.text,
+            "font_name": self.font_name,
+            "font_size": self.font_size,
+            "font_color": self.font_color,
+            "bold": self.bold,
+            "italic": self.italic,
+            "alignment": self.alignment.name,
+            "line_spacing": self.line_spacing,
+            "auto_size": self.auto_size,
+        })
+        return d
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "TextItem":
+        item = cls(text=data.get("text", ""))
+        item._rect = Rect.from_tuple(data.get("rect", (0,0,100,20)))
+        item.rotation = data.get("rotation", 0)
+        item.opacity = data.get("opacity", 1.0)
+        item.font_name = data.get("font_name", "Helvetica")
+        item.font_size = data.get("font_size", 12)
+        item.font_color = data.get("font_color", (0,0,0))
+        item.bold = data.get("bold", False)
+        item.italic = data.get("italic", False)
+        item.alignment = TextAlignment[data.get("alignment", "LEFT")]
+        item.line_spacing = data.get("line_spacing", 1.2)
+        item.auto_size = data.get("auto_size", False)
+        return item
+
+
+# ----------------------------------------------------------------------
+# 图像项
+# ----------------------------------------------------------------------
+class ImageItem(ContentItem):
+    """
+    嵌入的图像。图像数据可以是文件路径或已解码的像素流。
+    缩放到 rect 大小，可保持宽高比或拉伸。
+    """
+
+    def __init__(self, image_data: Union[str, bytes], **kwargs):
+        """
+        Args:
+            image_data: 图像文件路径（str）或图像数据字节（bytes）。
+        """
+        super().__init__(**kwargs)
+        self.image_data: Union[str, bytes] = image_data  # 路径或原始字节
+        self.keep_aspect_ratio: bool = kwargs.get("keep_aspect_ratio", True)
+        self.clip_rect: Optional[Rect] = kwargs.get("clip_rect", None)  # 裁剪矩形（相对本对象）
+        # 原始图像尺寸（在加载时设置）
+        self.original_size: Tuple[int, int] = kwargs.get("original_size", (100, 100))
+
+    def to_operators(self) -> List[str]:
+        # 由 pdf_writer 处理图像嵌入和 Do 操作符
+        return []
+
+    def contains_point(self, point: Point) -> bool:
+        # 简单矩形判断（不考虑裁剪）
+        bbox = self.get_transformed_rect()
+        return bbox.contains(point)
+
+    def copy(self) -> "ImageItem":
+        return copy.deepcopy(self)
+
+    def to_dict(self) -> dict:
+        d = super().to_dict()
+        d.update({
+            "image_path": self.image_data if isinstance(self.image_data, str) else "",
+            "image_bytes_len": len(self.image_data) if isinstance(self.image_data, bytes) else 0,
+            "keep_aspect_ratio": self.keep_aspect_ratio,
+            "clip_rect": self.clip_rect.to_tuple() if self.clip_rect else None,
+            "original_size": self.original_size,
+        })
+        return d
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "ImageItem":
+        image_data = data.get("image_path", "") or data.get("image_data", b"")
+        item = cls(image_data=image_data)
+        item._rect = Rect.from_tuple(data.get("rect", (0, 0, 100, 100)))
+        item.rotation = data.get("rotation", 0)
+        item.opacity = data.get("opacity", 1.0)
+        item.keep_aspect_ratio = data.get("keep_aspect_ratio", True)
+        item.original_size = tuple(data.get("original_size", (100, 100)))
+        return item
+
+
+# ----------------------------------------------------------------------
+# 形状项（矢量图形）
+# ----------------------------------------------------------------------
+class ShapeItem(ContentItem):
+    """
+    可编辑的矢量形状，支持直线、矩形、椭圆、多边形和贝塞尔曲线。
+    形状由一系列点（路径）定义，配合 fill/stroke 属性。
+    """
+
+    def __init__(self, shape_type: ShapeType = ShapeType.RECTANGLE, **kwargs):
+        super().__init__(**kwargs)
+        self.shape_type: ShapeType = shape_type
+        # 路径点列表（相对对象的局部坐标系，原点为对象矩形左上角）
+        self.points: List[Point] = kwargs.get("points", [])
+        self.closed: bool = kwargs.get("closed", True)
+        self.fill_color: Optional[Tuple[float, float, float]] = kwargs.get("fill_color", None)
+        self.stroke_color: Tuple[float, float, float] = kwargs.get("stroke_color", (0, 0, 0))
+        self.stroke_width: float = kwargs.get("stroke_width", 1.0)
+        self.line_style: str = kwargs.get("line_style", "solid")  # solid, dashed, dotted
+
+    def to_operators(self) -> List[str]:
+        return []
+
+    def contains_point(self, point: Point) -> bool:
+        # 简化：使用变换后的包围盒判断（对于多边形/曲线，可用更精确的路径测试，此处略）
+        bbox = self.get_transformed_rect()
+        return bbox.contains(point)
+
+    @property
+    def is_fillable(self) -> bool:
+        return self.shape_type in (ShapeType.RECTANGLE, ShapeType.ELLIPSE, ShapeType.POLYGON)
+
+    def copy(self) -> "ShapeItem":
+        return copy.deepcopy(self)
+
+    def to_dict(self) -> dict:
+        d = super().to_dict()
+        d.update({
+            "shape_type": self.shape_type.value,
+            "points": [(p.x, p.y) for p in self.points],
+            "closed": self.closed,
+            "fill_color": self.fill_color,
+            "stroke_color": self.stroke_color,
+            "stroke_width": self.stroke_width,
+            "line_style": self.line_style,
+        })
+        return d
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "ShapeItem":
+        shape_type = ShapeType(data.get("shape_type", "rectangle"))
+        item = cls(shape_type=shape_type)
+        item._rect = Rect.from_tuple(data.get("rect", (0, 0, 100, 100)))
+        item.rotation = data.get("rotation", 0)
+        item.opacity = data.get("opacity", 1.0)
+        pts = data.get("points", [])
+        item.points = [Point(p[0], p[1]) for p in pts]
+        item.closed = data.get("closed", True)
+        item.fill_color = tuple(data.get("fill_color")) if data.get("fill_color") else None
+        item.stroke_color = tuple(data.get("stroke_color", (0, 0, 0)))
+        item.stroke_width = data.get("stroke_width", 1.0)
+        item.line_style = data.get("line_style", "solid")
+        return item
+
+
+# ----------------------------------------------------------------------
+# 公式项
+# ----------------------------------------------------------------------
+class FormulaItem(ContentItem):
+    """
+    用 LaTeX 源码表示的数学公式。
+
+    渲染由 rendering.formula_renderer 完成，生成矢量路径或嵌入图像。
+    本对象存储 LaTeX 源码及渲染后的数据（可选）。
+    """
+
+    def __init__(self, latex_source: str = "", **kwargs):
+        super().__init__(**kwargs)
+        self.latex_source: str = latex_source
+        self.font_size: float = kwargs.get("font_size", 14.0)
+        self.color: Tuple[float, float, float] = kwargs.get("color", (0, 0, 0))
+        # 渲染后的矢量数据（SVG 路径或 PDF 操作符），由渲染器填充
+        self.rendered_data: Optional[Union[str, bytes]] = None
+
+    def to_operators(self) -> List[str]:
+        # 实际绘制由 pdf_writer 使用 rendered_data 完成
+        return []
+
+    def contains_point(self, point: Point) -> bool:
+        bbox = self.get_transformed_rect()
+        return bbox.contains(point)
+
+    def copy(self) -> "FormulaItem":
+        return copy.deepcopy(self)
+
+    def to_dict(self) -> dict:
+        d = super().to_dict()
+        d.update({
+            "latex_source": self.latex_source,
+            "font_size": self.font_size,
+            "color": self.color,
+        })
+        return d
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "FormulaItem":
+        item = cls(latex_source=data.get("latex_source", ""))
+        item._rect = Rect.from_tuple(data.get("rect", (0, 0, 100, 30)))
+        item.rotation = data.get("rotation", 0)
+        item.opacity = data.get("opacity", 1.0)
+        item.font_size = data.get("font_size", 14.0)
+        item.color = tuple(data.get("color", (0, 0, 0)))
+        return item
+
+
+# ----------------------------------------------------------------------
+# 注释项（高亮、下划线等）
+# ----------------------------------------------------------------------
+class AnnotationItem(ContentItem):
+    """代表文本标记注释（高亮、下划线、删除线）和便签笔记。"""
+
+    def __init__(self, ann_type: AnnotationType = AnnotationType.HIGHLIGHT, **kwargs):
+        super().__init__(**kwargs)
+        self.annotation_type: AnnotationType = ann_type
+        self.color: Tuple[float, float, float] = kwargs.get("color", (1, 1, 0))  # 默认黄色高亮
+        # 如果是便签，存储文本内容
+        self.note_text: str = kwargs.get("note_text", "")
+        # 如果是自由画笔，存储路径点
+        self.freehand_points: List[Point] = kwargs.get("freehand_points", [])
+
+    def to_operators(self) -> List[str]:
+        return []
+
+    def contains_point(self, point: Point) -> bool:
+        bbox = self.get_transformed_rect()
+        return bbox.contains(point)
+
+    def copy(self) -> "AnnotationItem":
+        return copy.deepcopy(self)
+
+
+# ----------------------------------------------------------------------
+# 表单域项（简化）
+# ----------------------------------------------------------------------
+class FormFieldItem(ContentItem):
+    """表示 PDF 表单域（文本框、复选框等），简化为占位符。"""
+
+    def __init__(self, field_type: str = "text", **kwargs):
+        super().__init__(**kwargs)
+        self.field_type: str = field_type  # text, checkbox, radio, signature
+        self.field_name: str = kwargs.get("field_name", "")
+        self.default_value: str = kwargs.get("default_value", "")
+
+    def to_operators(self) -> List[str]:
+        return []
+
+    def contains_point(self, point: Point) -> bool:
+        bbox = self.get_transformed_rect()
+        return bbox.contains(point)
+
+
+# ----------------------------------------------------------------------
+# 超链接项
+# ----------------------------------------------------------------------
+class LinkItem(ContentItem):
+    """表示一个可点击的超链接区域（矩形）。"""
+
+    def __init__(self, url: str = "", page_link: Optional[int] = None, **kwargs):
+        super().__init__(**kwargs)
+        self.url: str = url
+        self.page_link: Optional[int] = page_link  # 内部页面跳转
+        self.border_color: Optional[Tuple[float, float, float]] = None
+        self.border_width: float = 0.0
+
+    def to_operators(self) -> List[str]:
+        return []
+
+    def contains_point(self, point: Point) -> bool:
+        bbox = self.get_transformed_rect()
+        return bbox.contains(point)
+
+
+# ----------------------------------------------------------------------
+# 表格项
+# ----------------------------------------------------------------------
+class TableItem(ContentItem):
+    """可编辑的表格，包含行列数据。"""
+
+    def __init__(self, rows: int = 3, cols: int = 3, **kwargs):
+        super().__init__(**kwargs)
+        self.rows: int = rows
+        self.cols: int = cols
+        self.cell_data: List[List[str]] = [
+            ["" for _ in range(cols)] for _ in range(rows)
+        ]
+        self.header_row: bool = kwargs.get("header_row", True)
+        self.border_color: Tuple[float, float, float] = kwargs.get("border_color", (0.3, 0.3, 0.3))
+        self.border_width: float = kwargs.get("border_width", 0.5)
+        self.cell_padding: float = kwargs.get("cell_padding", 4.0)
+
+    def to_operators(self) -> List[str]:
+        return []
+
+    def contains_point(self, point: Point) -> bool:
+        bbox = self.get_transformed_rect()
+        return bbox.contains(point)
+
+    def copy(self) -> "TableItem":
+        new = TableItem(rows=self.rows, cols=self.cols)
+        new._rect = self._rect
+        new.cell_data = [row[:] for row in self.cell_data]
+        new.header_row = self.header_row
+        new.border_color = self.border_color
+        new.border_width = self.border_width
+        return new

@@ -1,0 +1,14 @@
+### requirements.txt
+# 核心依赖
+PyMuPDF>=1.23.0,<2.0.0        # PDF 解析与渲染
+pikepdf>=8.0.0,<9.0.0         # 底层 PDF 对象编辑与增量保存
+Pillow>=10.0.0,<11.0.0        # 图片处理
+matplotlib>=3.7.0,<4.0.0      # LaTeX 公式渲染（需系统安装 LaTeX）
+PyQt6>=6.5.0,<7.0.0           # 图形用户界面
+
+# 可选依赖
+pytesseract>=0.3.10,<1.0.0    # OCR 文字提取（扫描件）
+sympy>=1.12,<2.0              # 数学表达式解析（备用）
+reportlab>=4.0,<5.0           # PDF 全量重写与新建文档辅助
+fonttools>=4.40.0             # 字体子集化（可选）
+pyenchant>=3.2.0              # 拼写检查（可选）

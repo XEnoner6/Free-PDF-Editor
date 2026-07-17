@@ -1,0 +1,17 @@
+/* ══════════════════════════════════════════
+   PDF Editor — Light Theme (light.qss)
+   ══════════════════════════════════════════ */
+QMainWindow { background-color: #f5f5f5; }
+QMenuBar { background-color: #ffffff; border-bottom: 1px solid #e0e0e0; }
+QMenuBar::item:selected { background-color: #e3f2fd; border-radius: 4px; }
+QToolBar { background-color: #ffffff; border-bottom: 1px solid #e0e0e0; spacing: 4px; padding: 4px; }
+QToolButton { border: 1px solid transparent; border-radius: 4px; padding: 6px; }
+QToolButton:hover { background-color: #e3f2fd; border-color: #bbdefb; }
+QToolButton:checked { background-color: #bbdefb; border-color: #90caf9; }
+QStatusBar { background-color: #ffffff; border-top: 1px solid #e0e0e0; color: #616161; }
+QLineEdit, QSpinBox, QDoubleSpinBox, QComboBox { border: 1px solid #e0e0e0; border-radius: 4px; padding: 4px 8px; background: #ffffff; }
+QLineEdit:focus, QSpinBox:focus, QComboBox:focus { border-color: #1976d2; }
+QPushButton { background-color: #1976d2; color: white; border: none; border-radius: 4px; padding: 6px 16px; font-weight: bold; }
+QPushButton:hover { background-color: #1565c0; }
+QSplitter::handle { background-color: #e0e0e0; }
+QDockWidget::title { background: #f5f5f5; padding: 4px 8px; }
