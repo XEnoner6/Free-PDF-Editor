@@ -661,10 +661,21 @@ class MainWindow(QMainWindow):
         try:
             if self.document.file_path:
                 self.document.save()
+                # 保存后刷新：fitz背景已更新，重置覆盖层透明度
+                self._post_save_refresh()
             else:
                 self._file_save_as()
         except Exception as e:
             QMessageBox.critical(self, "保存失败", str(e))
+
+    def _post_save_refresh(self):
+        """保存后刷新：fitz背景已更新，所有覆盖层恢复透明，
+        编辑修改的内容由fitz背景渲染显示。"""
+        for page in self.document.pages:
+            for item in page.content_items:
+                item.opacity = 0.0
+        self.canvas._page_images_dirty = True
+        self.canvas.update_view()
 
     def _file_save_as(self):
         if self.document is None:
@@ -677,6 +688,7 @@ class MainWindow(QMainWindow):
                 self.document.save_as(file_path)
                 RecentFilesManager.instance().add_file(file_path)
                 self._update_title()
+                self._post_save_refresh()
             except Exception as e:
                 QMessageBox.critical(self, "保存失败", str(e))
 

@@ -252,20 +252,29 @@ class Document:
     def _apply_edits_to_pikepdf(self) -> bool:
         """
         将我们内部的页面修改同步回底层的 pikepdf.Pdf 对象。
-        这个方法在增量保存前调用，将 TextItem、ImageItem 等的改动
-        转换为对 pikepdf 页对象内容流的修改。
 
         Returns:
             True 表示成功应用，可以进行增量保存；False 表示必须走全量保存。
+            
+        注意：增量保存会重新生成内容流，若文档含中文/CJK 文本，
+        字体资源不兼容，必须走全量导出。
         """
         if self.pdf is None or len(self.pages) != len(self.pdf.pages):
-            # 如果页面数量不匹配，说明页面被添加或删除，需要重建底层 PDF
             logger.warning("页面数量不匹配，增量保存不可用，将使用全量保存。")
             return False
 
+        # 检测非 ASCII 文本：增量保存不支持 CJK 字体映射
+        from .content_items import TextItem
+        for page in self.pages:
+            for item in page.content_items:
+                if isinstance(item, TextItem):
+                    for ch in item.text:
+                        if ord(ch) > 127:
+                            logger.info("检测到非 ASCII 文本，使用全量导出以正确编码。")
+                            return False
+
         for i, page in enumerate(self.pages):
             pike_page = self.pdf.pages[i]
-            # 调用页面的方法，根据当前内容项重写内容流
             page.apply_to_pikepdf(pike_page, self.pdf)
         return True
 

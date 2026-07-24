@@ -18,6 +18,39 @@ PDF Editor — 一键启动 GUI 图形界面
 import sys
 import os
 from pathlib import Path
+from typing import Optional
+
+# ── Python 版本检测 + 自动环境修复 ──
+if sys.version_info < (3, 8):
+    # 尝试找到正确的 conda 环境 Python
+    base = Path(sys.executable).parent  # sys.executable 的父目录 = Anaconda 根目录
+    candidates = [
+        base / "envs" / "pdf_editor" / "python.exe",
+        base / "envs" / "hermes" / "python.exe",
+    ]
+    for candidate in candidates:
+        if candidate.exists():
+            print(f"[启动器] 当前 Python {sys.version_info.major}.{sys.version_info.minor} 太旧，"
+                  f"自动切换到 {candidate}")
+            import subprocess
+            # 使用 Popen 启动 GUI 后退出当前进程（不等待子进程）
+            subprocess.Popen(
+                [str(candidate), __file__] + sys.argv[1:],
+                cwd=Path(__file__).parent,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            sys.exit(0)
+    # 都不存在则报错
+    sys.exit(
+        f"\n  Python {sys.version.split()[0]} 太旧 (需要 3.8+)\n"
+        f"  当前: {sys.executable}\n\n"
+        f"  运行方式:\n"
+        f"    D:\\Anaconda\\envs\\pdf_editor\\python.exe run_gui.py\n"
+        f"  或安装 Python 3.8+:\n"
+        f"    winget install Python.Python.3.11\n"
+    )
 
 # 抑制 Qt/QPA DirectWrite 字体回退警告（非功能性，仅 Windows GUI 下出现）
 os.environ.setdefault("QT_LOGGING_RULES", "qt.qpa.fonts=false;qt.qpa.fonts.warning=false")
@@ -74,7 +107,7 @@ def load_stylesheet(name: str = "default") -> str:
     return ""
 
 
-def launch_gui(filepath: str | None = None, theme: str = "default"):
+def launch_gui(filepath: Optional[str] = None, theme: str = "default"):
     """
     启动 PDF Editor 图形界面。
 

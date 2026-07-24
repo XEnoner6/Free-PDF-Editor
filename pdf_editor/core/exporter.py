@@ -27,6 +27,23 @@ class PDFExporter:
     适用于全量保存或另存为操作。
     """
 
+    import unicodedata, re
+
+    @staticmethod
+    def _is_cjk_text(text: str) -> bool:
+        """检测文本是否包含 CJK 字符（中日韩统一表意文字）。"""
+        for ch in text:
+            cp = ord(ch)
+            if (0x4E00 <= cp <= 0x9FFF or   # CJK Unified
+                0x3400 <= cp <= 0x4DBF or   # CJK Ext-A
+                0x20000 <= cp <= 0x2A6DF or # CJK Ext-B
+                0xF900 <= cp <= 0xFAFF or   # CJK Compat
+                0x3040 <= cp <= 0x309F or   # Hiragana
+                0x30A0 <= cp <= 0x30FF or   # Katakana
+                0xAC00 <= cp <= 0xD7AF):    # Hangul
+                return True
+        return False
+
     # 字体名称映射：显示名称 → PDF 标准 Type1 字体名
     _FONT_MAP_DISPLAY_TO_PDF = {
         "Arial": "Helvetica",
@@ -58,6 +75,188 @@ class PDFExporter:
         self._embedded_images: Dict[str, Stream] = {}
         self._image_counter = 0
         self._font_counter = 0
+        # 保存原始 PDF 引用，用于复制字体资源
+        self._source_pdf = document.pdf if document.pdf and len(document.pdf.pages) > 0 else None
+        # 缓存已复制的字体：{original_font_name: new_font_key}
+        self._copied_fonts: Dict[str, Stream] = {}
+
+    def _try_copy_original_font(self, item, page, fonts) -> Optional[str]:
+        """尝试从原始 PDF 复制 CJK 字体。成功返回字体键名，失败返回 None。"""
+        if self._source_pdf is None:
+            return None
+        try:
+            # 查找该页面在原始 PDF 中的索引
+            page_idx = None
+            for i, p in enumerate(self.document.pages):
+                if p is page:
+                    page_idx = i
+                    break
+            if page_idx is None or page_idx >= len(self._source_pdf.pages):
+                return None
+
+            src_page = self._source_pdf.pages[page_idx]
+            if Name("/Resources") not in src_page:
+                return None
+            src_res = src_page.Resources
+            if Name("/Font") not in src_res:
+                return None
+            src_fonts = src_res.Font
+
+            # 获取 item 中存储的原始字体名
+            orig_font_key = getattr(item, 'font_name', '')
+            if not orig_font_key or orig_font_key in ('Helvetica', 'Arial', 'Times New Roman'):
+                return None
+
+            # 查找匹配的字体（通常以 CIDFont+ 或类似前缀开头）
+            matched_key = None
+            for k in src_fonts:
+                font_obj = src_fonts[k]
+                base = font_obj.get(Name("/BaseFont"), "")
+                base_str = str(base).lstrip("/")
+                # 匹配：原始字体名可能包含在 BaseFont 中
+                if orig_font_key.lower() in base_str.lower() or base_str.lower() in orig_font_key.lower():
+                    matched_key = k
+                    break
+
+            if matched_key is None:
+                # 回退：取第一个 CID 字体
+                for k in src_fonts:
+                    font_obj = src_fonts[k]
+                    if font_obj.get(Name("/Subtype")) == Name("/Type0"):
+                        matched_key = k
+                        break
+
+            if matched_key is None:
+                return None
+
+            cache_key = f"copied:{str(matched_key)}"
+            if cache_key in self._copied_fonts:
+                return self._copied_fonts[cache_key]
+
+            # 复制字体对象到新 PDF
+            font_obj = src_fonts[matched_key]
+            copied = self.pdf.copy_foreign(font_obj)
+            
+            # 修复 CIDToGIDMap：原字体可能使用非 Unicode 字形索引，
+            # 需要用 fontTools 从嵌入字体中提取 Unicode cmap 并构建正确的映射
+            self._fix_cid_to_gid_map(copied)
+            
+            fkey = f"/FCJK{self._font_counter}"
+            self._font_counter += 1
+            fonts[Name(fkey)] = copied
+            self._copied_fonts[cache_key] = fkey
+            logger.debug(f"已复制原始字体 {matched_key} → {fkey}")
+            return fkey
+        except Exception as e:
+            logger.debug(f"复制原始字体失败: {e}")
+            return None
+
+    def _fix_cid_to_gid_map(self, font_obj) -> None:
+        """修复 CID 字体的 CIDToGIDMap，确保 Identity-H 编码能正确映射字形。
+        从嵌入的 TrueType 字体文件中提取 Unicode cmap 并构建正确的映射数组。"""
+        try:
+            from fontTools.ttLib import TTFont
+            import io, struct
+
+            descendant_fonts = font_obj.get(Name("/DescendantFonts"))
+            if not descendant_fonts or len(descendant_fonts) == 0:
+                return
+            desc = descendant_fonts[0]
+            fd = desc.get(Name("/FontDescriptor"))
+            if fd is None:
+                return
+            font_file = fd.get(Name("/FontFile2"))
+            if font_file is None:
+                return
+
+            font_data = font_file.read_bytes()
+            tt = TTFont(io.BytesIO(font_data))
+            cmap = tt.getBestCmap()
+            if not cmap:
+                tt.close()
+                return
+
+            max_cid = max(cmap.keys()) if cmap else 0
+            if max_cid > 0xFFFF:
+                tt.close()
+                return
+
+            map_data = bytearray((max_cid + 1) * 2)
+            for cp in range(max_cid + 1):
+                gid = cmap.get(cp, 0)
+                struct.pack_into('>H', map_data, cp * 2, gid)
+
+            cid_map_stream = pikepdf.Stream(self.pdf, bytes(map_data))
+            desc[Name("/CIDToGIDMap")] = cid_map_stream
+            tt.close()
+            logger.debug(f"已修复 CIDToGIDMap: max_cid={max_cid}")
+        except Exception as e:
+            logger.debug(f"修复 CIDToGIDMap 失败: {e}")
+
+    def _embed_cjk_font(self, page) -> Optional[Dictionary]:
+        """嵌入子集化的系统 CJK 字体（SimHei），返回 CID Type0 字体字典。"""
+        try:
+            from fontTools.ttLib import TTFont
+            from fontTools.subset import Subsetter
+            import io, os as _os
+
+            from .content_items import TextItem
+            chars = set()
+            for item in page.content_items:
+                if isinstance(item, TextItem) and self._is_cjk_text(item.text):
+                    chars.update(item.text)
+            if not chars:
+                return None
+
+            font_path = "C:/Windows/Fonts/simhei.ttf"
+            if not _os.path.exists(font_path):
+                return None
+
+            tt = TTFont(font_path)
+            subsetter = Subsetter()
+            subsetter.populate(unicodes=[ord(c) for c in chars])
+            subsetter.subset(tt)
+
+            buf = io.BytesIO()
+            tt.save(buf)
+            font_bytes = buf.getvalue()
+            tt.close()
+
+            cid_font = Dictionary()
+            cid_font[Name("/Type")] = Name("/Font")
+            cid_font[Name("/Subtype")] = Name("/Type0")
+            cid_font[Name("/BaseFont")] = Name("/SimHei")
+            cid_font[Name("/Encoding")] = Name("/Identity-H")
+            descendant = Dictionary()
+            descendant[Name("/Type")] = Name("/Font")
+            descendant[Name("/Subtype")] = Name("/CIDFontType2")
+            descendant[Name("/BaseFont")] = Name("/SimHei")
+            cid_info = Dictionary()
+            cid_info[Name("/Registry")] = pikepdf.String("Adobe")
+            cid_info[Name("/Ordering")] = pikepdf.String("Identity")
+            cid_info[Name("/Supplement")] = 0
+            descendant[Name("/CIDSystemInfo")] = cid_info
+            descendant[Name("/DW")] = 1000
+            cid_font[Name("/DescendantFonts")] = pikepdf.Array([descendant])
+            fd = Dictionary()
+            fd[Name("/Type")] = Name("/FontDescriptor")
+            fd[Name("/FontName")] = Name("/SimHei")
+            fd[Name("/Flags")] = 4
+            fd[Name("/FontBBox")] = pikepdf.Array([-500, -200, 1500, 1000])
+            fd[Name("/StemV")] = 80
+            fd[Name("/ItalicAngle")] = 0
+            fd[Name("/Ascent")] = 880
+            fd[Name("/Descent")] = -120
+            font_stream = pikepdf.Stream(self.pdf, font_bytes)
+            font_stream.stream_dict[Name("/Length1")] = len(font_bytes)
+            fd[Name("/FontFile2")] = font_stream
+            descendant[Name("/FontDescriptor")] = fd
+
+            logger.debug(f"已嵌入 CJK 子集字体: {len(chars)} 字符, {len(font_bytes)} 字节")
+            return cid_font
+        except Exception as e:
+            logger.debug(f"嵌入 CJK 字体失败: {e}")
+            return None
 
     def export(self, file_path: Path) -> None:
         logger.info(f"开始全量导出到 {file_path}")
@@ -132,18 +331,64 @@ class PDFExporter:
                 font_display = getattr(item, "font_name", "Helvetica") or "Helvetica"
                 bold = getattr(item, "bold", False)
                 italic = getattr(item, "italic", False)
-                pdf_font = self._get_pdf_font_name(font_display, bold, italic)
-                if pdf_font not in font_key_cache:
-                    fkey = f"/F{font_idx}"
-                    font_idx += 1
-                    font_key_cache[pdf_font] = fkey
-                    if Name(fkey) not in fonts:
-                        fonts[Name(fkey)] = Dictionary(
-                            Type=Name("/Font"),
-                            Subtype=Name("/Type1"),
-                            BaseFont=Name(f"/{pdf_font}"),
-                        )
-                info["font"] = font_key_cache[pdf_font]
+                text = getattr(item, "text", "")
+                is_cjk = self._is_cjk_text(text) or self._is_cjk_text(font_display)
+
+                if is_cjk:
+                    # ── CJK 文本：嵌入子集系统字体（最可靠）──
+                    cjk_key = "CJK:embedded"
+                    if cjk_key not in font_key_cache:
+                        fkey = f"/F{font_idx}"
+                        font_idx += 1
+                        font_key_cache[cjk_key] = fkey
+                        cid_font = self._embed_cjk_font(page)
+                        if cid_font is None:
+                            # 回退：标准 CID Type0（Acrobat 可用）
+                            cjk_base = "STSong-Light"
+                            cid_font = Dictionary()
+                            cid_font[Name("/Type")] = Name("/Font")
+                            cid_font[Name("/Subtype")] = Name("/Type0")
+                            cid_font[Name("/BaseFont")] = Name(f"/{cjk_base}")
+                            cid_font[Name("/Encoding")] = Name("/Identity-H")
+                            descendant = Dictionary()
+                            descendant[Name("/Type")] = Name("/Font")
+                            descendant[Name("/Subtype")] = Name("/CIDFontType2")
+                            descendant[Name("/BaseFont")] = Name(f"/{cjk_base}")
+                            cid_info = Dictionary()
+                            cid_info[Name("/Registry")] = pikepdf.String("Adobe")
+                            cid_info[Name("/Ordering")] = pikepdf.String("GB1")
+                            cid_info[Name("/Supplement")] = 0
+                            descendant[Name("/CIDSystemInfo")] = cid_info
+                            descendant[Name("/DW")] = 1000
+                            cid_font[Name("/DescendantFonts")] = pikepdf.Array([descendant])
+                            fd = Dictionary()
+                            fd[Name("/Type")] = Name("/FontDescriptor")
+                            fd[Name("/FontName")] = Name(f"/{cjk_base}")
+                            fd[Name("/Flags")] = 4
+                            fd[Name("/FontBBox")] = pikepdf.Array([-500, -200, 1500, 1000])
+                            fd[Name("/StemV")] = 80
+                            fd[Name("/ItalicAngle")] = 0
+                            fd[Name("/Ascent")] = 880
+                            fd[Name("/Descent")] = -120
+                            descendant[Name("/FontDescriptor")] = fd
+                        fonts[Name(fkey)] = cid_font
+                    info["font"] = font_key_cache[cjk_key]
+                    info["is_cid"] = True
+                else:
+                    # ── 拉丁文本：使用 Type1 字体 ──
+                    pdf_font = self._get_pdf_font_name(font_display, bold, italic)
+                    if pdf_font not in font_key_cache:
+                        fkey = f"/F{font_idx}"
+                        font_idx += 1
+                        font_key_cache[pdf_font] = fkey
+                        if Name(fkey) not in fonts:
+                            fonts[Name(fkey)] = Dictionary(
+                                Type=Name("/Font"),
+                                Subtype=Name("/Type1"),
+                                BaseFont=Name(f"/{pdf_font}"),
+                            )
+                    info["font"] = font_key_cache[pdf_font]
+                    info["is_cid"] = False
 
             elif cls_name == "ImageItem":
                 ikey = f"/Im{self._image_counter}"

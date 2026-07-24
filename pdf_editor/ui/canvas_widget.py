@@ -156,6 +156,8 @@ class CanvasWidget(QWidget):
             self.text_editor.set_text(self._editing_text_item, new_text)
             # 重新测量并更新 rect 以适应新文本长度
             self._update_text_item_rect(self._editing_text_item)
+            # WPS风格：编辑后使覆盖层可见，替换原PDF文字显示
+            self._editing_text_item.opacity = 1.0
             self._page_images_dirty = True
             self._mark_modified()
         self._inline_editor.deleteLater()
@@ -376,16 +378,19 @@ class CanvasWidget(QWidget):
         return Point(px, py)
 
     def _to_page_coord(self, view_pos: QPointF) -> Tuple[int, Point]:
-        """视口坐标 → (page_index, 页面内坐标)，含水平滚动。"""
+        """视口坐标 → (page_index, 页面内坐标)，含水平滚动和渲染原点补偿。"""
         self._clamp_scroll()  # 确保 _scroll_x 反映实际居中状态
         doc_pos = self._to_doc_coord(view_pos)
         idx = self._get_page_at_y(doc_pos.y)
         page_y = self._page_y_offset(idx)
         pw = self._page_dims(self._document.pages[idx])[0] if self._document else 595
         page_x = self._page_x_offset(pw)
+        # 补偿渲染原点偏移（与 paintEvent 和选择覆盖层保持一致）
+        ox, oy = getattr(self._document.pages[idx], '_render_origin', (0.0, 0.0))
+        page_x_offset = page_x - ox * self._zoom
         # 页面内坐标 = 视口坐标减去页面左上角在视口中的位置，再除以zoom
-        px = (view_pos.x() - page_x) / self._zoom
-        py = (view_pos.y() - (page_y * self._zoom - self._scroll_y)) / self._zoom
+        px = (view_pos.x() - page_x_offset) / self._zoom
+        py = (view_pos.y() - (page_y * self._zoom - self._scroll_y) + oy * self._zoom) / self._zoom
         return idx, Point(px, py)
 
     # ── 滚动 ──
@@ -423,7 +428,8 @@ class CanvasWidget(QWidget):
     def paintEvent(self, event: QPaintEvent):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        painter.fillRect(self.rect(), QColor(190, 190, 195))
+        # WPS风格画布背景：中性灰
+        painter.fillRect(self.rect(), QColor(185, 185, 190))
 
         if not self._document or not self._renderer:
             return
@@ -463,31 +469,33 @@ class CanvasWidget(QWidget):
             if img and not img.isNull():
                 painter.save()
                 pw_px_img = img.width()
+                ph_px_img = img.height()
                 view_w = self.width()
                 if pw_px_img <= view_w:
                     # 页面适配视口：总空白 / 2 = 精确左右边距
                     x = (view_w - pw_px_img) / 2.0
-                    # 验证左右边距相等（记录异常）
-                    right_edge = x + pw_px_img
-                    left_margin = x
-                    right_margin = view_w - right_edge
-                    if abs(left_margin - right_margin) > 1.0:
-                        logger.warning(
-                            f"居中偏差: zoom={self._zoom:.2f} view={view_w} img={pw_px_img} "
-                            f"left={left_margin:.1f} right={right_margin:.1f}"
-                        )
                 else:
                     # 页面超宽：使用水平滚动
                     x = -self._scroll_x
+
+                # ── WPS风格页面阴影（右下偏移） ──
+                shadow_offset = max(2, int(3 * self._zoom))
+                shadow_rect = QRectF(x + shadow_offset, page_top + shadow_offset,
+                                     pw_px_img, ph_px_img)
+                painter.fillRect(shadow_rect, QColor(0, 0, 0, 30))
+
+                # ── 绘制页面图像 ──
                 painter.drawImage(QPointF(x, page_top), img)
                 painter.restore()
 
-            # 绘制页面分隔阴影
-            painter.fillRect(
-                QRectF(0, y_offset * self._zoom + ph * self._zoom - self._scroll_y,
-                       self.width(), PAGE_GAP),
-                QColor(210, 210, 215)
-            )
+            # ── WPS风格页面间距阴影（渐变效果） ──
+            gap_y = y_offset * self._zoom + ph * self._zoom - self._scroll_y
+            for gy in range(int(gap_y), int(gap_y + PAGE_GAP)):
+                alpha = int(60 * (1 - (gy - gap_y) / PAGE_GAP))
+                painter.fillRect(
+                    QRectF(0, gy, self.width(), 1),
+                    QColor(160, 160, 165, max(0, alpha))
+                )
 
             y_offset += ph + PAGE_GAP / self._zoom
 
@@ -519,6 +527,9 @@ class CanvasWidget(QWidget):
 
             painter.save()
             painter.translate(x_center, page_y * self._zoom - self._scroll_y)
+            # 补偿渲染原点偏移（当内容超出 media_box 时）
+            ox, oy = getattr(self._document.pages[page_idx], '_render_origin', (0.0, 0.0))
+            painter.translate(-ox * self._zoom, -oy * self._zoom)
             painter.scale(self._zoom, self._zoom)
 
             # 绘制该项的精确选择框和控制点
@@ -540,6 +551,9 @@ class CanvasWidget(QWidget):
                 x_center = self._page_x_offset(pw)
                 painter.save()
                 painter.translate(x_center, page_y * self._zoom - self._scroll_y)
+                # 补偿渲染原点偏移
+                ox, oy = getattr(self._document.pages[page_idx], '_render_origin', (0.0, 0.0))
+                painter.translate(-ox * self._zoom, -oy * self._zoom)
                 painter.scale(self._zoom, self._zoom)
 
                 pen = QPen(QColor(0, 120, 215, 120), 1.5 / self._zoom, Qt.PenStyle.DashLine)
@@ -613,6 +627,9 @@ class CanvasWidget(QWidget):
         pw = self._page_dims(self._document.pages[self._box_page_index])[0]
         px = self._page_x_offset(pw)
         painter.translate(px, page_y * self._zoom - self._scroll_y)
+        # 补偿渲染原点偏移
+        ox, oy = getattr(self._document.pages[self._box_page_index], '_render_origin', (0.0, 0.0))
+        painter.translate(-ox * self._zoom, -oy * self._zoom)
         painter.scale(self._zoom, self._zoom)
         pen = QPen(QColor(0, 120, 215, 200), 1.5, Qt.PenStyle.DashLine)
         painter.setPen(pen)
@@ -819,43 +836,43 @@ class CanvasWidget(QWidget):
             elif action == copy_act:
                 self._select_and_copy(hit)
             elif action == bring_fwd:
-                self._reorder_item(page, hit, 1)
+                self._reorder_item(page, hit, 1); hit.opacity = 1.0
             elif action == send_back:
-                self._reorder_item(page, hit, -1)
+                self._reorder_item(page, hit, -1); hit.opacity = 1.0
             elif isinstance(hit, TextItem) and action == edit_act:
                 self._start_inline_edit(hit)
             elif action == align_left and isinstance(hit, TextItem):
-                hit.alignment = TextAlignment.LEFT
+                hit.alignment = TextAlignment.LEFT; hit.opacity = 1.0
                 self._page_images_dirty = True; self._mark_modified()
             elif action == align_center and isinstance(hit, TextItem):
-                hit.alignment = TextAlignment.CENTER
+                hit.alignment = TextAlignment.CENTER; hit.opacity = 1.0
                 self._page_images_dirty = True; self._mark_modified()
             elif action == align_right and isinstance(hit, TextItem):
-                hit.alignment = TextAlignment.RIGHT
+                hit.alignment = TextAlignment.RIGHT; hit.opacity = 1.0
                 self._page_images_dirty = True; self._mark_modified()
             elif action == align_justify and isinstance(hit, TextItem):
-                hit.alignment = TextAlignment.JUSTIFY
+                hit.alignment = TextAlignment.JUSTIFY; hit.opacity = 1.0
                 self._page_images_dirty = True; self._mark_modified()
             elif isinstance(hit, TextItem) and action == bold_act:
-                hit.bold = not hit.bold
+                hit.bold = not hit.bold; hit.opacity = 1.0
                 self._page_images_dirty = True; self._mark_modified()
             elif isinstance(hit, TextItem) and action == italic_act:
-                hit.italic = not hit.italic
+                hit.italic = not hit.italic; hit.opacity = 1.0
                 self._page_images_dirty = True; self._mark_modified()
             elif action == rot90:
-                hit.rotation = (hit.rotation + 90) % 360
+                hit.rotation = (hit.rotation + 90) % 360; hit.opacity = 1.0
                 self._page_images_dirty = True
                 self._mark_modified()
             elif action == rot180:
-                hit.rotation = (hit.rotation + 180) % 360
+                hit.rotation = (hit.rotation + 180) % 360; hit.opacity = 1.0
                 self._page_images_dirty = True
                 self._mark_modified()
             elif action == rot270:
-                hit.rotation = (hit.rotation + 270) % 360
+                hit.rotation = (hit.rotation + 270) % 360; hit.opacity = 1.0
                 self._page_images_dirty = True
                 self._mark_modified()
             elif action == rot_reset:
-                hit.rotation = 0.0
+                hit.rotation = 0.0; hit.opacity = 1.0
                 self._page_images_dirty = True
                 self._mark_modified()
             elif action == rot_custom:
@@ -864,13 +881,14 @@ class CanvasWidget(QWidget):
                     self, "旋转", "角度:", hit.rotation, 0.0, 360.0, 1
                 )
                 if ok:
-                    hit.rotation = angle
+                    hit.rotation = angle; hit.opacity = 1.0
                     self._page_images_dirty = True
                     self._mark_modified()
             elif decomposite_act and action == decomposite_act:
                 from ..core.decomposer import PDFDecomposer
                 pi = page.content_items.index(hit)
                 PDFDecomposer.decomposite_single_element(page, pi)
+                # 分解后的新元素默认 opacity=1.0（由 TextItem 默认值保证）
                 self._page_images_dirty = True
                 self._mark_modified()
             self.update_view()

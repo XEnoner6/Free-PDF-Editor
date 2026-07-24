@@ -170,6 +170,7 @@ def _extract_text_blocks(page: Page, fitz_page: fitz.Page) -> None:
                     font_color=(r, g, b),
                     bold=bold,
                     italic=italic,
+                    opacity=0.0,  # WPS风格：原文由fitZ背景渲染，覆盖层透明仅作命中
                 )
                 page.add_item(text_item)
 
@@ -350,6 +351,7 @@ def _extract_images(page: Page, fitz_page: fitz.Page,
                     rect=item_rect,
                     original_size=(orig_w, orig_h),
                     keep_aspect_ratio=False,
+                    opacity=0.0,  # WPS风格：原图由fitz背景渲染
                 )
                 page.add_item(image_item)
         except Exception as e:
@@ -423,6 +425,7 @@ def _extract_shapes(page: Page, fitz_page: fitz.Page) -> None:
                     fill_color=fill_color,
                     stroke_color=stroke_color,
                     stroke_width=line_width,
+                    opacity=0.0,  # WPS风格：原图形由fitz背景渲染
                 )
                 page.add_item(shape_item)
         except Exception as e:

@@ -47,14 +47,16 @@ class PageRenderer:
     def __init__(self, cache: Optional[object] = None):
         self._cache = cache
         self._default_font = QFont("Arial", 12)
-        # 渲染模式: 默认纯编辑模式（白底+内容项），修改即所见
+        # 渲染模式: 默认混合模式，编辑修改立即可见
         # "edit" = 纯编辑模式（白底+内容项），"preview" = fitz原始渲染
-        # "edit_with_bg" = 混合模式（原始PDF背景 + 内容项覆盖层）
-        self.render_mode: str = "edit"
-        self.show_original_bg: bool = False
-        # 文本覆盖层开启，编辑修改立即可见
+        # "edit_with_bg" = WPS风格混合模式（原始PDF背景 + 内容项覆盖层）
+        self.render_mode: str = "edit_with_bg"
+        self.show_original_bg: bool = True  # WPS风格：默认显示原PDF背景
+        # 文本覆盖层开启，编辑修改立即可见，背景文字确保WPS一致显示
         self.draw_text_overlay: bool = True
         self.draw_image_overlay: bool = True
+        # 跟踪渲染原点偏移（当内容项超出 media_box 时）
+        self._page_origin: tuple = (0.0, 0.0)
 
     def render_page(self, page: Page, zoom: float = 1.0,
                     mode: Optional[str] = None) -> QImage:
@@ -82,8 +84,9 @@ class PageRenderer:
         width_pt = max_x - min_x
         height_pt = max_y - min_y
         
-        # 将实际渲染尺寸存入 page，供 canvas 居中计算使用
+        # 将实际渲染尺寸和原点存入 page，供 canvas 居中与选择覆盖层使用
         page._render_size = (width_pt, height_pt)
+        page._render_origin = (min_x, min_y)
         
         img_width = max(1, int(width_pt * zoom))
         img_height = max(1, int(height_pt * zoom))
@@ -103,8 +106,8 @@ class PageRenderer:
         try:
             # 将内容绘制偏移到渲染区域内
             self._draw_content_items(painter, page.content_items, zoom)
-            if self.draw_text_overlay:
-                self._draw_item_bounds(painter, page.content_items, zoom)
+            # 仅绘制可见覆盖层项的边界（opacity>0.5），透明项不画虚线框
+            self._draw_item_bounds(painter, page.content_items, zoom)
         finally:
             painter.end()
         return base
@@ -116,26 +119,23 @@ class PageRenderer:
         利用 PyMuPDF 渲染底层 PDF 页面。
 
         优先使用 page._fitz_page（从 Document.open 注入）；
-        若不可用则渲染空白背景，后续由内容项覆盖层补充显示。
-        
-        关键：使用完整的 MediaBox 作为渲染区域，确保与内容项坐标一致。
-        当 CropBox 原点非零时，若按 CropBox 渲染会导致背景与内容项偏移。
+        若不可用则渲染空白背景。
+
+        关键：使用完整 MediaBox 作为渲染区域，渲染结果放置在
+        扩展画布的 (ox, oy) 偏移处，确保背景与内容项对齐。
         """
         base = QImage(width, height, QImage.Format.Format_ARGB32_Premultiplied)
         base.fill(Qt.GlobalColor.white)
 
-        # 尝试获取原始 PDF 页面渲染
         fitz_page = getattr(page, "_fitz_page", None)
         if fitz_page is None:
             logger.debug("没有可用的 fitz.Page，将渲染空白背景 + 内容覆盖层")
             return base
 
         try:
-            # 使用 PyMuPDF 渲染到像素缓冲区
             with suppress_mupdf_errors():
                 mat = fitz.Matrix(zoom, zoom)
-                # 使用完整的 media_box 作为裁剪区域，确保与内容项坐标对齐
-                # 避免 CropBox 原点偏移导致的显示错位
+                # 渲染完整 MediaBox 区域
                 if page.media_box:
                     clip = fitz.Rect(
                         page.media_box[0], page.media_box[1],
@@ -144,25 +144,30 @@ class PageRenderer:
                 else:
                     clip = None
                 pix = fitz_page.get_pixmap(matrix=mat, alpha=False, clip=clip)
-            # 将 fitz pixmap 转换为 QImage
+
+            # 转换为 QImage
             qimg = QImage(
-                pix.samples,
-                pix.width,
-                pix.height,
-                pix.stride,
+                pix.samples, pix.width, pix.height, pix.stride,
                 QImage.Format.Format_RGB888,
             )
             if qimg.isNull():
                 logger.warning("fitz 渲染结果为空，使用空白背景")
                 return base
-            # 深拷贝，避免 fitz 缓冲区释放导致悬空指针
-            base = qimg.copy()
-            # 如果实际渲染尺寸与预期不同，记录警告
-            if base.width() != width or base.height() != height:
-                logger.debug(
-                    "渲染尺寸与预期不同: 预期 (%d, %d), 实际 (%d, %d)",
-                    width, height, base.width(), base.height()
-                )
+
+            # 将 fitz 渲染定位到扩展画布的正确偏移位置
+            # fitz 渲染使用 media_box 原点；扩展画布从 (ox, oy) 开始
+            ox, oy = getattr(self, '_page_origin', (0.0, 0.0))
+            # 偏移 = media_box原点 - 扩展画布原点；media_box 通常为 (0,0)
+            mb_ox = page.media_box[0] if page.media_box else 0.0
+            mb_oy = page.media_box[1] if page.media_box else 0.0
+            offset_x = int((mb_ox - ox) * zoom)
+            offset_y = int((mb_oy - oy) * zoom)
+
+            # 绘制背景到扩展画布上
+            bg_painter = QPainter(base)
+            bg_painter.drawImage(QPointF(offset_x, offset_y), qimg)
+            bg_painter.end()
+
         except Exception as e:
             logger.warning("fitz 页面渲染失败: %s，使用空白背景", e)
 
@@ -174,13 +179,17 @@ class PageRenderer:
     def _draw_item_bounds(
         self, painter: QPainter, items: List[ContentItem], zoom: float
     ) -> None:
-        """为每个内容项绘制淡灰色虚线边框，提示可编辑区域。"""
+        """仅绘制 opacity>0.5 的内容项边界虚线框。
+        解析的原始项 opacity=0，不显示边界避免视觉噪点；
+        用户编辑/新增的项 opacity=1，显示边界提示可编辑。"""
         pen = QPen(QColor(180, 180, 180, 80), 0.5, Qt.PenStyle.DotLine)
         painter.setPen(pen)
         painter.setBrush(Qt.BrushStyle.NoBrush)
         ox, oy = getattr(self, '_page_origin', (0.0, 0.0))
         for item in items:
             if not item.visible:
+                continue
+            if item.opacity < 0.5:  # 透明项不画边界
                 continue
             rect = item.rect
             x = (rect.x - ox) * zoom
@@ -204,16 +213,12 @@ class PageRenderer:
         self, painter: QPainter, items: List[ContentItem], zoom: float
     ) -> None:
         """按 Z 序绘制所有内容项。
-        在 edit_with_bg 模式下，文本覆盖层默认关闭以避免与原始 PDF 文字重叠，
-        图像/形状覆盖层仍然绘制以支持用户添加的元素。
-        """
+        解析项的 opacity=0（由 fitz 背景渲染），跳过不绘制；
+        编辑/新增项的 opacity>0，正常绘制覆盖在 PDF 背景之上。"""
         for item in items:
             if not item.visible:
                 continue
-            # 混合模式下跳过文本覆盖层，避免与原 PDF 文字重叠
-            if isinstance(item, TextItem) and not self.draw_text_overlay:
-                continue
-            if isinstance(item, ImageItem) and not self.draw_image_overlay:
+            if item.opacity < 0.01:  # 近乎透明：由 fitz 背景渲染，跳过绘制
                 continue
             painter.save()
             try:
@@ -264,7 +269,7 @@ class PageRenderer:
     def _draw_text_item(
         self, painter: QPainter, item: TextItem, zoom: float
     ) -> None:
-        """绘制文本项 — 保证任意缩放可读，完整显示无裁切。"""
+        """绘制文本项 — WPS风格：编辑项先绘制白色底块覆盖原文，再绘新文字。"""
         w = item.rect.width * zoom
         h = item.rect.height * zoom
 
@@ -275,6 +280,20 @@ class PageRenderer:
         font.setItalic(item.italic)
         font.setStyleStrategy(QFont.StyleStrategy.PreferAntialias)
         painter.setFont(font)
+
+        # 测量实际渲染宽度
+        fm = painter.fontMetrics()
+        qt_w = fm.horizontalAdvance(item.text) + 8
+        qt_h = fm.height() + 4
+        render_w = max(w, qt_w)
+        render_h = max(h, qt_h)
+
+        # ── WPS 风格：先绘白色底块覆盖原文 ──
+        # 当 item.opacity>0.5 说明是用户编辑/新增项，需要盖住 PDF 原文
+        if item.opacity > 0.5:
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(Qt.GlobalColor.white)
+            painter.drawRect(QRectF(-2, -1, render_w + 4, render_h + 2))
 
         r, g, b = item.font_color
         painter.setPen(QPen(QColor.fromRgbF(r, g, b)))
@@ -290,13 +309,6 @@ class PageRenderer:
             align = (Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
                     | Qt.TextFlag.TextSingleLine)
 
-        # 测量实际渲染宽度，确保完整显示
-        fm = painter.fontMetrics()
-        qt_w = fm.horizontalAdvance(item.text) + 8
-        qt_h = fm.height() + 4
-
-        render_w = max(w, qt_w)
-        render_h = max(h, qt_h)
         rectf = QRectF(0, 0, render_w, render_h)
         painter.drawText(rectf, align, item.text)
 
