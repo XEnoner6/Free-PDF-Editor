@@ -64,7 +64,13 @@ class PrintDialog(QDialog):
         # 打印机信息（显示当前默认打印机，实际打印时会弹出系统对话框选择）
         printer_group = QGroupBox("打印机")
         printer_layout = QFormLayout(printer_group)
-        self._printer_label = QLabel(QPrinter.printerName())
+        # printerName 是实例方法；默认打印机名从一个临时 QPrinter 读取
+        try:
+            from PyQt6.QtPrintSupport import QPrinterInfo
+            name = QPrinterInfo.defaultPrinterName() or QPrinter().printerName()
+        except Exception:
+            name = ""
+        self._printer_label = QLabel(name or "（系统默认打印机）")
         printer_layout.addRow("名称:", self._printer_label)
         main_layout.addWidget(printer_group)
 
