@@ -910,6 +910,13 @@ class MainWindow(QMainWindow):
             if self.autosaver:
                 self.autosaver.stop()
                 self.autosaver.cleanup()
+            if self.document:
+                self.document.close()
+            for f in getattr(self, "_recovered_files", []):
+                try:
+                    f.unlink()
+                except OSError:
+                    pass
             event.accept()
         else:
             event.ignore()
@@ -1266,10 +1273,18 @@ class MainWindow(QMainWindow):
         old_value = getattr(item, prop_name)
         if old_value == new_value:
             return
-        from ..core.operators import ChangePropertyCommand
-        self.history.execute(ChangePropertyCommand(item, prop_name, old_value, new_value))
-        if prop_name in ("font_name", "font_size", "bold", "italic") and hasattr(item, "text"):
-            self.canvas._update_text_item_rect(item)
+        if prop_name in ("rect", "rotation"):
+            from ..core.operators import SetGeometryCommand
+            from ..utils.geometry import Rect
+            r = item.rect
+            old_rect = Rect(r.x, r.y, r.width, r.height)
+            new_rect = new_value if prop_name == "rect" else old_rect
+            new_rot = new_value if prop_name == "rotation" else item.rotation
+            self.history.execute(SetGeometryCommand(
+                [(item, old_rect, new_rect, item.rotation, new_rot)], "属性"))
+            self.canvas._refresh_selection_handles()
+        else:
+            self.canvas._set_props(item, "属性", **{prop_name: new_value})
         self.canvas._page_images_dirty = True
         self.canvas.update_view()
 
@@ -1512,7 +1527,7 @@ class MainWindow(QMainWindow):
         if self.autosaver:
             self.autosaver.stop()
         interval = self.config.get("autosave_interval", 300)
-        self.autosaver = AutoSaver(self.document, interval)
+        self.autosaver = AutoSaver(self.document, interval, temp_dir=str(self._recovery_dir()))
         self.autosaver.start()
         self.autosave_timer.stop()
 
@@ -1527,21 +1542,51 @@ class MainWindow(QMainWindow):
         else:
             self.autosave_timer.stop()
 
+    def _recovery_dir(self) -> Path:
+        """自动保存的恢复文件放在单独的文件夹里，不和用户自己的文件混在一起。"""
+        base = Path(self.config.get("temp_dir", os.path.expanduser("~")))
+        d = base / ".pdf_editor_recovery"
+        try:
+            d.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            import tempfile
+            d = Path(tempfile.gettempdir()) / "pdf_editor_recovery"
+            d.mkdir(parents=True, exist_ok=True)
+        return d
+
     def _check_recovery(self):
-        """检查是否存在崩溃恢复文件并询问用户。"""
-        temp_dir = Path(self.config.get("temp_dir", os.path.expanduser("~")))
+        """启动时发现上次异常退出留下的恢复文件，询问是否恢复。"""
+        temp_dir = self._recovery_dir()
         files = AutoSaver.list_recovery_files(temp_dir)
-        if files:
-            ret = QMessageBox.question(
-                self, "恢复文档",
-                "检测到未保存的恢复文件，是否恢复？",
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
-            )
-            if ret == QMessageBox.StandardButton.Yes:
-                doc = AutoSaver.recover_last_session(temp_dir)
-                if doc:
-                    self._reset_document()
-                    self.document = doc
-                    self._ensure_editors()
-                    self.canvas.set_document(self.document)
-                    self._update_title()
+        if not files:
+            return
+        ret = QMessageBox.question(
+            self, "恢复文档",
+            "上次没有正常关闭，发现自动保存的内容。是否恢复？\n\n选“否”将删除这些自动保存文件。",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
+        )
+        if ret != QMessageBox.StandardButton.Yes:
+            for f in files:
+                try:
+                    f.unlink()
+                except OSError:
+                    pass
+            return
+        doc = AutoSaver.recover_last_session(temp_dir)
+        if not doc:
+            QMessageBox.warning(self, "恢复文档", "恢复失败，自动保存的文件可能已损坏。")
+            return
+        self._reset_document()
+        self.document = doc
+        self.history.clear()
+        self.document.modified = True
+        self._ensure_editors()
+        self._start_autosave()
+        self.canvas.set_document(self.document)
+        self.thumbnails_widget.set_document(self.document, self.page_renderer)
+        self._page_signature = self._current_page_signature()
+        self._recovered_files = files
+        self._update_title()
+        self._update_actions_state()
+        self._update_page_label()
+        self.status.showMessage("已恢复上次未保存的内容，请用“另存为”保存", 8000)

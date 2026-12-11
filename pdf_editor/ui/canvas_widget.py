@@ -253,14 +253,14 @@ class CanvasWidget(QWidget):
                 self._remove_item(item)
             self.update_view()
             return
-        if new_text != item.text:
-            if self.text_editor:
-                self.text_editor.set_text(item, new_text)
-            else:
-                item.text = new_text
+        if is_new:
+            # 新建的文字框：文字和大小直接设好，不单独占一步撤销（撤销会直接删掉这个框）
+            item.text = new_text
             self._update_text_item_rect(item)
             self._page_images_dirty = True
             self._mark_modified()
+        elif new_text != item.text:
+            self._set_props(item, "编辑文字", text=new_text)
         self._selection.select(item, add_to_selection=False)
         self.selection_changed.emit()
         self.update_view()
@@ -413,11 +413,16 @@ class CanvasWidget(QWidget):
             return
         ay = anchor.y() if anchor is not None else self._view_h() / 2
         ax = anchor.x() if anchor is not None else self._view_w() / 2
-        # 锚点处的文档坐标（pt），缩放后仍保持在同一屏幕位置
-        doc_y = (self._scroll_y + ay) / old_zoom
+        # 记住锚点落在哪一页的哪个位置，缩放后让它停在屏幕同一处
+        # （页间距按像素固定，不能简单地按文档坐标等比换算）
+        idx, ppos = self._to_page_coord(QPointF(ax, ay))
         doc_x = (self._scroll_x + ax) / old_zoom
         self._zoom = zoom
-        self._scroll_y = doc_y * zoom - ay
+        if idx >= 0:
+            oy = getattr(self._document.pages[idx], '_render_origin', (0.0, 0.0))[1]
+            self._scroll_y = (self._page_y_offset(idx) + ppos.y - oy) * zoom - ay
+        else:
+            self._scroll_y = 0.0
         self._scroll_x = doc_x * zoom - ax
         old_keys = [k for k in self._cached_images if abs(k[1] - old_zoom) < 0.01]
         for k in old_keys:
@@ -562,6 +567,8 @@ class CanvasWidget(QWidget):
 
     def _to_page_coord(self, view_pos: QPointF) -> Tuple[int, Point]:
         """视口坐标 → (page_index, 页面内坐标)，含水平滚动和渲染原点补偿。"""
+        if not self._document or not self._document.pages:
+            return -1, Point(0, 0)
         self._clamp_scroll()  # 确保 _scroll_x 反映实际居中状态
         doc_pos = self._to_doc_coord(view_pos)
         idx = self._get_page_at_y(doc_pos.y)
@@ -964,12 +971,18 @@ class CanvasWidget(QWidget):
             if delta:
                 factor = 1.1 if delta > 0 else 1 / 1.1
                 self.zoom_by(factor, event.position())
-        elif event.modifiers() & Qt.KeyboardModifier.ShiftModifier or event.angleDelta().x():
-            dx = event.angleDelta().x() or delta
-            self._scroll_x -= dx
+        elif event.modifiers() & Qt.KeyboardModifier.ShiftModifier:
+            self._scroll_x -= event.angleDelta().x() or delta
             self.update_view()
         else:
-            self._scroll_y -= delta
+            # 触控板会同时给出横向和纵向位移，两个方向都要用上
+            pd = event.pixelDelta()
+            if not pd.isNull():
+                self._scroll_x -= pd.x()
+                self._scroll_y -= pd.y()
+            else:
+                self._scroll_x -= event.angleDelta().x()
+                self._scroll_y -= delta
             self.update_view()
         event.accept()
 
@@ -1046,6 +1059,7 @@ class CanvasWidget(QWidget):
             cmd.execute()
         self._page_images_dirty = True
         self._mark_modified()
+        self._refresh_selection_handles()
         self.selection_changed.emit()
         self.update_view()
 
@@ -1055,22 +1069,39 @@ class CanvasWidget(QWidget):
         self.update_view()
 
     # ── 上下文菜单 ──
+    def _refresh_selection_handles(self):
+        """对象移动/变形后，让控制点跟着更新位置。"""
+        if self._selection.selected_items:
+            self._selection.select_items(list(self._selection.selected_items))
+
     def _set_props(self, item, description: str, **props):
-        """修改对象属性并记入撤销历史。"""
-        from ..core.operators import ChangePropertyCommand, CompositeCommand
-        cmds = [ChangePropertyCommand(item, k, getattr(item, k), v)
-                for k, v in props.items() if getattr(item, k) != v]
-        if not cmds:
+        """修改对象属性并记入撤销历史。文字内容或字体变化时，文本框大小一并记录，撤销时一起恢复。"""
+        from ..core.operators import ChangePropertyCommand, CompositeCommand, SetGeometryCommand
+        changed = {k: v for k, v in props.items() if getattr(item, k) != v}
+        if not changed:
             return
+        cmds = [ChangePropertyCommand(item, k, getattr(item, k), v) for k, v in changed.items()]
+        if isinstance(item, TextItem) and set(changed) & {"text", "bold", "italic", "font_size", "font_name"}:
+            old_vals = {k: getattr(item, k) for k in changed}
+            old_rect = Rect(item.rect.x, item.rect.y, item.rect.width, item.rect.height)
+            for k, v in changed.items():
+                setattr(item, k, v)
+            self._update_text_item_rect(item)
+            new_rect = Rect(item.rect.x, item.rect.y, item.rect.width, item.rect.height)
+            for k, v in old_vals.items():
+                setattr(item, k, v)
+            item.rect = old_rect
+            if (new_rect.width, new_rect.height) != (old_rect.width, old_rect.height):
+                cmds.append(SetGeometryCommand([(item, old_rect, new_rect, item.rotation, item.rotation)],
+                                               description))
         cmd = cmds[0] if len(cmds) == 1 else CompositeCommand(cmds, description)
         if self.history is not None:
             self.history.execute(cmd)
         else:
             cmd.execute()
-        if isinstance(item, TextItem) and set(props) & {"bold", "italic", "font_size", "font_name"}:
-            self._update_text_item_rect(item)
         self._page_images_dirty = True
         self._mark_modified()
+        self._refresh_selection_handles()
         self.selection_changed.emit()
 
     def _show_context_menu(self, view_pos: QPointF):
@@ -1360,6 +1391,7 @@ class CanvasWidget(QWidget):
             if QApplication.keyboardModifiers() & Qt.KeyboardModifier.ShiftModifier:
                 angle = round(angle / 15.0) * 15.0 % 360
             self._drag_item.rotation = angle
+        self._refresh_selection_handles()
         self._page_images_dirty = True
 
     def _resize_item(self, dx, dy, keep_ratio: bool = False):
@@ -1605,6 +1637,9 @@ class CanvasWidget(QWidget):
                     item = FormulaItem.from_dict(data)
                 else:
                     continue
+                # 原文件里的对象平时透明（由背景显示），粘贴出来的副本要设为可见
+                if item.opacity < 0.01:
+                    item.opacity = 1.0
                 # 偏移位置避免重叠
                 item.rect = Rect(item.rect.x + 20, item.rect.y + 20,
                                  item.rect.width, item.rect.height)
@@ -1681,11 +1716,8 @@ class CanvasWidget(QWidget):
 
     def _edit_text_item(self, item: TextItem):
         new_text, ok = QInputDialog.getMultiLineText(self, "编辑文本", "内容:", item.text)
-        if ok and new_text and new_text != item.text and self.text_editor:
-            self.text_editor.set_text(item, new_text)
-            self._update_text_item_rect(item)
-            self._page_images_dirty = True
-            self._mark_modified()
+        if ok and new_text and new_text != item.text:
+            self._set_props(item, "编辑文字", text=new_text)
             self.update_view()
 
     def _mark_modified(self):

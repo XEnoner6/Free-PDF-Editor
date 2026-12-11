@@ -116,6 +116,11 @@ class Document:
             # 存储 fitz 页面引用，供 UI 渲染器和保存引擎使用
             if fitz_page is not None:
                 page._fitz_page = fitz_page
+                # 页面可能从父节点继承 /Rotate，以 PyMuPDF 算出的实际角度为准
+                try:
+                    page.rotation = int(fitz_page.rotation) % 360
+                except Exception:
+                    pass
             page._original_pike_page = pike_page
             annotate_text_with_fonts(page, pike_page)
             self.pages.append(page)
@@ -271,7 +276,7 @@ class Document:
         src_numbers = {}
         for page in self.pages:
             fp = getattr(page, "_fitz_page", None)
-            if fp is not None and self._fitz_doc is not None and fp.parent is self._fitz_doc:
+            if fp is not None and self._fitz_doc is not None and fp.parent == self._fitz_doc:
                 src_numbers[id(page)] = fp.number
 
         # 释放对原文件的占用（Windows 上不释放无法覆盖）
@@ -303,6 +308,14 @@ class Document:
             password = settings.owner_password or settings.user_password or None
         self._load(file_path, password)
         logger.info("保存成功。")
+
+    def write_copy(self, file_path: Union[str, Path]) -> None:
+        """把当前内容（含未保存的编辑）写成一份副本，不改变文档本身（自动保存、导出用）。"""
+        from .fitz_saver import render_document_bytes
+        file_path = Path(file_path)
+        tmp = file_path.with_name(file_path.name + ".tmp~")
+        tmp.write_bytes(render_document_bytes(self))
+        os.replace(tmp, file_path)
 
     def _reattach_sources(self, path: Path, src_numbers: dict) -> None:
         """保存失败后重新打开原文件，把各页重新接到原文件上，内存里的编辑全部保留。"""

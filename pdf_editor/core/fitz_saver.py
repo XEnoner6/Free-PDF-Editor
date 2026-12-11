@@ -620,31 +620,65 @@ def _metadata(document) -> Dict[str, str]:
     return meta
 
 
+def _same_doc(a, b) -> bool:
+    try:
+        return a is not None and b is not None and (a is b or a == b)
+    except Exception:
+        return False
+
+
 def build_output(document) -> "fitz.Document":
-    """按当前页面顺序组装输出文档（只改动过的地方会被重写）。"""
+    """按当前页面顺序组装输出文档（只改动过的地方会被重写）。
+
+    先把原文件整体复制进来再按新顺序挑选页面，这样页面之间的跳转链接、
+    表单等跨页结构都能保留；新增页、复制出来的页和来自别的文件的页再单独补上。
+    """
     out = fitz.open()
     src_doc = getattr(document, "_fitz_doc", None)
     index_map: Dict[int, int] = {}
+    pages = list(document.pages)
+    slot: List[int] = [-1] * len(pages)   # 每个页面在 out 中的位置
 
-    for idx, page in enumerate(document.pages):
+    used = set()
+    if src_doc is not None:
+        try:
+            out.insert_pdf(src_doc)
+            for idx, page in enumerate(pages):
+                src = getattr(page, "_fitz_page", None)
+                if src is not None and _same_doc(src.parent, src_doc) and src.number not in used:
+                    used.add(src.number)
+                    slot[idx] = src.number
+                    index_map[src.number] = idx
+        except Exception:
+            logger.exception("整体复制原文件失败，改为逐页复制。")
+            out.close()
+            out = fitz.open()
+            slot = [-1] * len(pages)
+            index_map.clear()
+
+    for idx, page in enumerate(pages):
+        if slot[idx] >= 0:
+            continue
         src = getattr(page, "_fitz_page", None)
-        fpage = None
+        placed = False
         if src is not None:
             try:
                 out.insert_pdf(src.parent, from_page=src.number, to_page=src.number)
-                fpage = out[out.page_count - 1]
-                if src_doc is not None and src.parent is src_doc:
-                    index_map[src.number] = idx
+                placed = True
             except Exception:
                 logger.exception("复制第 %d 页失败，改为空白页后写入内容。", idx + 1)
-                fpage = None
-        if fpage is None:
+        if not placed:
             w, h = _page_size(page)
-            fpage = out.new_page(width=w, height=h)
+            out.new_page(width=w, height=h)
+        slot[idx] = out.page_count - 1
 
+    if slot != list(range(out.page_count)):
+        out.select(slot)
+
+    for idx, page in enumerate(pages):
+        fpage = out[idx]
         apply_erasures(fpage, page)
         write_items(fpage, page)
-
         desired = int(page.rotation or 0) % 360
         if desired != fpage.rotation:
             fpage.set_rotation(desired)
@@ -657,7 +691,9 @@ def build_output(document) -> "fitz.Document":
                 level, title, pno = entry[0], entry[1], entry[2]
                 if pno - 1 in index_map:
                     toc.append([level, title, index_map[pno - 1] + 1])
-            if toc:
+            if not toc:
+                out.set_toc([])
+            else:
                 # 层级必须从 1 开始且逐级递增，修正可能断开的层级
                 fixed, prev = [], 0
                 for level, title, pno in toc:
