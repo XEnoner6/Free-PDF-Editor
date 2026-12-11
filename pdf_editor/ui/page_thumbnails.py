@@ -204,6 +204,9 @@ class PageThumbnailsWidget(QWidget):
             return self._thumb_cache[page_index]
         if not self._document or not self._renderer:
             return None
+        # 延时刷新可能在文档换掉 / 删页之后才触发，列表还没重建
+        if not 0 <= page_index < len(self._document.pages):
+            return None
         page = self._document.pages[page_index]
         try:
             from ..core.page_geometry import display_box, box_size
