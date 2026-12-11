@@ -22,7 +22,7 @@ from ..core.document import Document
 from ..core.page import Page
 from ..core.content_items import (
     ContentItem, TextItem, ImageItem, ShapeItem, FormulaItem,
-    AnnotationItem, FormFieldItem, LinkItem, TextAlignment
+    AnnotationItem, FormFieldItem, LinkItem, TableItem, TextAlignment
 )
 from ..core.operators import CommandHistory
 from ..core.text_editor import TextEditor

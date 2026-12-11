@@ -13,7 +13,7 @@ from PyQt6.QtGui import QAction, QIcon, QKeySequence
 from PyQt6.QtWidgets import (
     QMainWindow, QMenuBar, QMenu, QToolBar, QStatusBar, QLabel,
     QDockWidget, QMessageBox, QFileDialog, QApplication,
-    QPushButton, QSlider,
+    QPushButton, QSlider, QDialog,
 )
 
 from ..core.document import Document
@@ -868,7 +868,7 @@ class MainWindow(QMainWindow):
                     color=data["color"],
                 )
                 self.document.modified = True
-                self.canvas._page_image_dirty = True
+                self.canvas._page_images_dirty = True
                 self.canvas.update_view()
 
     def _insert_table(self):
@@ -1088,7 +1088,7 @@ class MainWindow(QMainWindow):
         insert_at = self.canvas._current_page_index + 1
         self.document.add_page(new_page, insert_at)
         self.document.modified = True
-        self.canvas._page_image_dirty = True
+        self.canvas._page_images_dirty = True
         self.thumbnails_widget.refresh()
         self.canvas.go_to_page(insert_at)
         self._update_actions_state()
@@ -1101,7 +1101,7 @@ class MainWindow(QMainWindow):
         self.document.delete_page(idx)
         self.document.modified = True
         new_idx = min(idx, self.document.page_count - 1)
-        self.canvas._page_image_dirty = True
+        self.canvas._page_images_dirty = True
         self.thumbnails_widget.refresh()
         self.canvas.go_to_page(new_idx)
         self._update_actions_state()
