@@ -1,0 +1,684 @@
+"""
+基于 PyMuPDF 的保存引擎（WPS / Acrobat 式“局部修改”）。
+
+原来的保存方式是根据解析出来的内容项重新生成整页内容流，会丢失原文件里的
+字体、矢量图形和排版，导致保存后走样。这里改成：
+
+1. 原样复制每一页（不改动未编辑的内容）；
+2. 只把“被改过 / 被删除”的原始内容所在区域抹掉（redaction，不留白块）；
+3. 再把改过的内容和新增的内容写上去。
+
+同一套“抹掉”逻辑也用于编辑画面的背景，因此所见即所得。
+"""
+
+import io
+import logging
+import math
+from pathlib import Path
+from typing import Callable, Dict, List, Optional, Tuple
+
+import fitz  # PyMuPDF
+
+from . import edit_tracking as et
+from .content_items import (
+    ContentItem, TextItem, ImageItem, ShapeItem, FormulaItem,
+    AnnotationItem, LinkItem, TableItem, FormFieldItem,
+    ShapeType, AnnotationType, TextAlignment,
+)
+
+logger = logging.getLogger(__name__)
+
+# 由 GUI 注入：把任意内容项画成 PNG（用于没有原生写法的类型兜底）。
+# 签名：fn(item, scale) -> Optional[bytes]
+_item_rasterizer: Optional[Callable[[ContentItem, float], Optional[bytes]]] = None
+
+
+def set_item_rasterizer(fn: Optional[Callable[[ContentItem, float], Optional[bytes]]]) -> None:
+    global _item_rasterizer
+    _item_rasterizer = fn
+
+
+# ----------------------------------------------------------------------
+# 常量（兼容不同 PyMuPDF 版本）
+# ----------------------------------------------------------------------
+_IMG_NONE = getattr(fitz, "PDF_REDACT_IMAGE_NONE", 0)
+_IMG_REMOVE = getattr(fitz, "PDF_REDACT_IMAGE_REMOVE", 1)
+_ART_NONE = getattr(fitz, "PDF_REDACT_LINE_ART_NONE", 0)
+_ART_IF_COVERED = getattr(fitz, "PDF_REDACT_LINE_ART_REMOVE_IF_COVERED", 1)
+_TEXT_REMOVE = getattr(fitz, "PDF_REDACT_TEXT_REMOVE", 0)
+_TEXT_NONE = getattr(fitz, "PDF_REDACT_TEXT_NONE", 1)
+
+_ALIGN = {
+    TextAlignment.LEFT: 0,
+    TextAlignment.CENTER: 1,
+    TextAlignment.RIGHT: 2,
+    TextAlignment.JUSTIFY: 3,
+}
+
+
+# ----------------------------------------------------------------------
+# 小工具
+# ----------------------------------------------------------------------
+def _frect(x: float, y: float, w: float, h: float) -> "fitz.Rect":
+    return fitz.Rect(x, y, x + w, y + h)
+
+
+def _item_frect(item: ContentItem) -> "fitz.Rect":
+    r = item.rect
+    return _frect(r.x, r.y, r.width, r.height)
+
+
+def _derotate(fpage: "fitz.Page", obj):
+    """内容项坐标来自 get_text 等（已按页面旋转显示），写入时要换回未旋转坐标。"""
+    if fpage.rotation:
+        return obj * fpage.derotation_matrix
+    return obj
+
+
+def _rotated_bbox(rect: "fitz.Rect", degrees: float) -> "fitz.Rect":
+    """矩形绕中心顺时针（屏幕坐标）旋转后的外接矩形。"""
+    if not degrees:
+        return fitz.Rect(rect)
+    cx, cy = (rect.x0 + rect.x1) / 2, (rect.y0 + rect.y1) / 2
+    a = math.radians(degrees)
+    ca, sa = math.cos(a), math.sin(a)
+    xs, ys = [], []
+    for x, y in ((rect.x0, rect.y0), (rect.x1, rect.y0), (rect.x1, rect.y1), (rect.x0, rect.y1)):
+        dx, dy = x - cx, y - cy
+        xs.append(cx + dx * ca - dy * sa)
+        ys.append(cy + dx * sa + dy * ca)
+    return fitz.Rect(min(xs), min(ys), max(xs), max(ys))
+
+
+def _morph_for(rect: "fitz.Rect", degrees: float):
+    if not degrees or abs(degrees % 360) < 0.01:
+        return None
+    center = fitz.Point((rect.x0 + rect.x1) / 2, (rect.y0 + rect.y1) / 2)
+    return (center, fitz.Matrix(degrees))
+
+
+def _rgb(color) -> Optional[Tuple[float, float, float]]:
+    if color is None:
+        return None
+    try:
+        r, g, b = color[:3]
+        if max(r, g, b) > 1.0:  # 0-255 → 0-1
+            return (r / 255.0, g / 255.0, b / 255.0)
+        return (float(r), float(g), float(b))
+    except Exception:
+        return None
+
+
+def _is_cjk_char(ch: str) -> bool:
+    o = ord(ch)
+    return (
+        0x2E80 <= o <= 0x9FFF or 0xAC00 <= o <= 0xD7AF or 0xF900 <= o <= 0xFAFF
+        or 0xFF00 <= o <= 0xFFEF or 0x3000 <= o <= 0x303F or 0x20000 <= o <= 0x2FA1F
+    )
+
+
+def _has_non_latin(text: str) -> bool:
+    return any(ord(ch) > 255 for ch in text)
+
+
+def pick_font(text: str, font_name: str, bold: bool, italic: bool) -> str:
+    """为写入的文字选择 PyMuPDF 内置字体。中文用内置 CJK 字体，保证不乱码。"""
+    name = (font_name or "").lower()
+    if _has_non_latin(text):
+        sans_hints = ("hei", "黑", "yahei", "雅黑", "sans", "gothic", "dengxian", "等线", "arial", "helvetica")
+        return "china-s" if any(h in name for h in sans_hints) else "china-ss"
+    if any(h in name for h in ("times", "serif", "roman", "song", "宋", "georgia", "cambria")) and "sans" not in name:
+        family = ("tiro", "tibo", "tiit", "tibi")
+    elif any(h in name for h in ("courier", "mono", "consol")):
+        family = ("cour", "cobo", "coit", "cobi")
+    else:
+        family = ("helv", "hebo", "heit", "hebi")
+    return family[(1 if bold else 0) + (2 if italic else 0)]
+
+
+def _text_width(line: str, fontname: str, fontsize: float) -> float:
+    try:
+        return fitz.get_text_length(line, fontname=fontname, fontsize=fontsize)
+    except Exception:
+        pass
+    try:
+        return fitz.Font(fontname).text_length(line, fontsize=fontsize)
+    except Exception:
+        pass
+    return sum(1.0 if _is_cjk_char(c) else 0.55 for c in line) * fontsize
+
+
+def _image_bytes(data) -> Optional[bytes]:
+    if data is None:
+        return None
+    if isinstance(data, (bytes, bytearray)):
+        return bytes(data)
+    try:
+        return Path(str(data)).read_bytes()
+    except Exception:
+        logger.warning("无法读取图片: %s", data)
+        return None
+
+
+def _rotate_png(data: bytes, degrees: float) -> Optional[bytes]:
+    """把图片顺时针旋转任意角度（透明背景），返回 PNG 字节。"""
+    try:
+        from PIL import Image
+    except ImportError:
+        return None
+    try:
+        img = Image.open(io.BytesIO(data)).convert("RGBA")
+        # PIL 的 rotate 为逆时针，这里取负值得到顺时针
+        img = img.rotate(-degrees, expand=True, resample=Image.BICUBIC)
+        buf = io.BytesIO()
+        img.save(buf, format="PNG")
+        return buf.getvalue()
+    except Exception as e:
+        logger.warning("旋转图片失败: %s", e)
+        return None
+
+
+# ----------------------------------------------------------------------
+# 抹除原始内容
+# ----------------------------------------------------------------------
+def _apply_redactions(fpage: "fitz.Page", images: int, graphics: int, text: int) -> None:
+    """调用 apply_redactions，兼容旧版本 PyMuPDF 不支持的参数。"""
+    try:
+        fpage.apply_redactions(images=images, graphics=graphics, text=text)
+        return
+    except TypeError:
+        pass
+    if text == _TEXT_NONE:
+        logger.warning("当前 PyMuPDF 版本不支持只抹图片/图形而保留文字，"
+                       "建议升级到 1.24.2 以上（pip install -U PyMuPDF）。")
+    try:
+        fpage.apply_redactions(images=images, graphics=graphics)
+    except TypeError:
+        fpage.apply_redactions(images=images)
+
+
+def _add_redact(fpage: "fitz.Page", rect: "fitz.Rect") -> None:
+    if rect.is_empty or rect.is_infinite:
+        return
+    fpage.add_redact_annot(_derotate(fpage, rect), fill=False, cross_out=False)
+
+
+def apply_erasures(fpage: "fitz.Page", page) -> int:
+    """在 fitz 页面上抹掉被修改 / 删除的原始内容，返回抹掉的数量。"""
+    items = et.erased_originals(page)
+    if not items:
+        return 0
+
+    texts: List[fitz.Rect] = []
+    images: List[fitz.Rect] = []
+    shapes: List[fitz.Rect] = []
+    links: List[fitz.Rect] = []
+    for item in items:
+        r = et.original_rect(item)
+        if r is None:
+            continue
+        rect = _frect(*r)
+        if isinstance(item, TextItem):
+            # 文字按“字符框与抹除区相交”删除。稍微向内收，避免误删上下相邻行。
+            dy = rect.height * 0.2
+            dx = min(0.5, rect.width * 0.05)
+            texts.append(fitz.Rect(rect.x0 + dx, rect.y0 + dy, rect.x1 - dx, rect.y1 - dy))
+        elif isinstance(item, ImageItem):
+            images.append(rect)
+        elif isinstance(item, ShapeItem):
+            w = max(1.0, float(getattr(item, "stroke_width", 1.0) or 1.0)) * 3
+            shapes.append(fitz.Rect(rect.x0 - w, rect.y0 - w, rect.x1 + w, rect.y1 + w))
+        elif isinstance(item, LinkItem):
+            links.append(rect)
+
+    count = 0
+    # 1) 文字：只删文字，图片和图形保持不动
+    if texts:
+        for rect in texts:
+            _add_redact(fpage, rect)
+        _apply_redactions(fpage, images=_IMG_NONE, graphics=_ART_NONE, text=_TEXT_REMOVE)
+        count += len(texts)
+    # 2) 图片：只删图片
+    if images:
+        for rect in images:
+            _add_redact(fpage, rect)
+        _apply_redactions(fpage, images=_IMG_REMOVE, graphics=_ART_NONE, text=_TEXT_NONE)
+        count += len(images)
+    # 3) 矢量图形：只删完全落在区域内的图形
+    if shapes:
+        for rect in shapes:
+            _add_redact(fpage, rect)
+        _apply_redactions(fpage, images=_IMG_NONE, graphics=_ART_IF_COVERED, text=_TEXT_NONE)
+        count += len(shapes)
+    # 4) 链接
+    if links:
+        for link in list(fpage.get_links()):
+            frm = link.get("from")
+            if frm is None:
+                continue
+            for rect in links:
+                if abs(frm.x0 - rect.x0) < 1 and abs(frm.y0 - rect.y0) < 1:
+                    try:
+                        fpage.delete_link(link)
+                    except Exception:
+                        pass
+                    count += 1
+                    break
+    return count
+
+
+# ----------------------------------------------------------------------
+# 写入内容项
+# ----------------------------------------------------------------------
+def _write_text(fpage: "fitz.Page", item: TextItem) -> None:
+    text = item.text or ""
+    if not text.strip():
+        return
+    size = float(item.font_size or 11)
+    fontname = pick_font(text, item.font_name, item.bold, item.italic)
+    color = _rgb(item.font_color) or (0, 0, 0)
+    op = et.effective_opacity(item)
+    align = _ALIGN.get(item.alignment, 0)
+
+    lines = text.split("\n")
+    need_w = max(_text_width(ln, fontname, size) for ln in lines) + 2
+    need_h = len(lines) * size * max(1.0, float(item.line_spacing or 1.2)) + size * 0.4
+
+    rect = _item_frect(item)
+    if need_w > rect.width:
+        extra = need_w - rect.width
+        if align == 1:
+            rect.x0 -= extra / 2
+            rect.x1 += extra / 2
+        elif align == 2:
+            rect.x0 -= extra
+        else:
+            rect.x1 += extra
+    if need_h > rect.height:
+        rect.y1 = rect.y0 + need_h
+
+    morph = _morph_for(rect, item.rotation)
+    target = _derotate(fpage, rect)
+    kwargs = dict(
+        fontname=fontname, fontsize=size, color=color, align=align,
+        rotate=fpage.rotation, morph=morph,
+        lineheight=float(item.line_spacing) if item.line_spacing else None,
+        fill_opacity=op, stroke_opacity=op,
+    )
+    rc = fpage.insert_textbox(target, text, **kwargs)
+    if rc < 0:
+        # 放不下：加高后再试一次
+        target = fitz.Rect(target.x0, target.y0, target.x1, target.y1 + (-rc) + size * 2)
+        rc = fpage.insert_textbox(target, text, **kwargs)
+    if rc < 0:
+        # 仍放不下：按基线逐行写入，保证内容不丢
+        point = fitz.Point(rect.x0, rect.y0 + size * 0.88)
+        fpage.insert_text(
+            _derotate(fpage, point), text, fontname=fontname, fontsize=size,
+            color=color, rotate=fpage.rotation, morph=morph,
+            fill_opacity=op, stroke_opacity=op,
+        )
+
+
+def _insert_png(fpage: "fitz.Page", rect: "fitz.Rect", data: bytes, rotation: float) -> None:
+    rotation = float(rotation or 0.0) % 360
+    if rotation > 0.01:
+        rotated = _rotate_png(data, rotation)
+        if rotated is not None:
+            data = rotated
+            rect = _rotated_bbox(rect, rotation)
+    fpage.insert_image(_derotate(fpage, rect), stream=data, keep_proportion=False,
+                       rotate=fpage.rotation)
+
+
+def _write_image(fpage: "fitz.Page", item: ImageItem) -> None:
+    data = _image_bytes(item.image_data)
+    if not data:
+        return
+    _insert_png(fpage, _item_frect(item), data, item.rotation)
+
+
+def _write_formula(fpage: "fitz.Page", item: FormulaItem) -> None:
+    data = item.rendered_data
+    if isinstance(data, (bytes, bytearray)) and data:
+        _insert_png(fpage, _item_frect(item), bytes(data), item.rotation)
+    else:
+        _write_raster(fpage, item)
+
+
+def _write_shape(fpage: "fitz.Page", item: ShapeItem) -> None:
+    rect = _item_frect(item)
+    shape = fpage.new_shape()
+    pts = [fitz.Point(rect.x0 + p.x, rect.y0 + p.y) for p in (item.points or [])]
+    pts = [_derotate(fpage, p) for p in pts]
+    drect = _derotate(fpage, rect)
+    st = item.shape_type
+    if st == ShapeType.RECTANGLE:
+        shape.draw_rect(drect)
+    elif st == ShapeType.ELLIPSE:
+        shape.draw_oval(drect)
+    elif st == ShapeType.LINE:
+        if len(pts) >= 2:
+            shape.draw_line(pts[0], pts[1])
+        else:
+            shape.draw_line(drect.tl, drect.br)
+    elif len(pts) >= 2:
+        shape.draw_polyline(pts)
+    else:
+        return
+    dashes = None
+    if item.line_style == "dashed":
+        dashes = "[4 3] 0"
+    elif item.line_style == "dotted":
+        dashes = "[1 2] 0"
+    op = et.effective_opacity(item)
+    closed = bool(item.closed) and st not in (ShapeType.LINE, ShapeType.CURVE)
+    shape.finish(
+        width=float(item.stroke_width or 1.0),
+        color=_rgb(item.stroke_color),
+        fill=_rgb(item.fill_color) if item.is_fillable() else None,
+        dashes=dashes,
+        closePath=closed,
+        morph=_morph_for(drect, item.rotation),
+        stroke_opacity=op, fill_opacity=op,
+    )
+    shape.commit()
+
+
+def _write_table(fpage: "fitz.Page", item: TableItem) -> None:
+    if item.rotation and abs(item.rotation % 360) > 0.01:
+        _write_raster(fpage, item)
+        return
+    rect = _item_frect(item)
+    rows, cols = max(1, item.rows), max(1, item.cols)
+    cw, ch = rect.width / cols, rect.height / rows
+    shape = fpage.new_shape()
+    if item.header_row:
+        shape.draw_rect(_derotate(fpage, fitz.Rect(rect.x0, rect.y0, rect.x1, rect.y0 + ch)))
+        shape.finish(color=None, fill=(230 / 255, 235 / 255, 245 / 255), width=0)
+    for r in range(rows + 1):
+        y = rect.y0 + r * ch
+        shape.draw_line(_derotate(fpage, fitz.Point(rect.x0, y)), _derotate(fpage, fitz.Point(rect.x1, y)))
+    for c in range(cols + 1):
+        x = rect.x0 + c * cw
+        shape.draw_line(_derotate(fpage, fitz.Point(x, rect.y0)), _derotate(fpage, fitz.Point(x, rect.y1)))
+    shape.finish(color=_rgb(item.border_color) or (0.3, 0.3, 0.3), width=float(item.border_width or 0.5))
+    shape.commit()
+    pad = float(item.cell_padding or 2.0)
+    for r in range(rows):
+        for c in range(cols):
+            try:
+                text = item.cell_data[r][c]
+            except (IndexError, TypeError):
+                text = ""
+            if not text:
+                continue
+            fontname = pick_font(text, "", bool(item.header_row and r == 0), False)
+            cell = fitz.Rect(rect.x0 + c * cw + pad, rect.y0 + r * ch + pad * 0.5,
+                             rect.x0 + (c + 1) * cw - pad, rect.y0 + (r + 1) * ch)
+            fpage.insert_textbox(_derotate(fpage, cell), text, fontname=fontname,
+                                 fontsize=10, rotate=fpage.rotation)
+
+
+def _write_annotation(fpage: "fitz.Page", item: AnnotationItem) -> None:
+    rect = _derotate(fpage, _item_frect(item))
+    color = _rgb(item.color) or (1, 1, 0)
+    t = item.annotation_type
+    annot = None
+    if t == AnnotationType.HIGHLIGHT:
+        annot = fpage.add_highlight_annot(rect)
+    elif t == AnnotationType.UNDERLINE:
+        annot = fpage.add_underline_annot(rect)
+    elif t == AnnotationType.STRIKEOUT:
+        annot = fpage.add_strikeout_annot(rect)
+    elif t == AnnotationType.NOTE:
+        annot = fpage.add_text_annot(rect.tl, item.note_text or "")
+    elif t == AnnotationType.FREEHAND:
+        r = item.rect
+        stroke = [tuple(_derotate(fpage, fitz.Point(r.x + p.x, r.y + p.y))) for p in item.freehand_points]
+        if len(stroke) >= 2:
+            annot = fpage.add_ink_annot([stroke])
+    if annot is None:
+        return
+    try:
+        annot.set_colors(stroke=color)
+        if t != AnnotationType.HIGHLIGHT and 0.0 < item.opacity < 1.0:
+            annot.set_opacity(item.opacity)
+        if item.note_text and t != AnnotationType.NOTE:
+            annot.set_info(content=item.note_text)
+        annot.update()
+    except Exception as e:
+        logger.debug("设置批注属性失败: %s", e)
+
+
+def _write_link(fpage: "fitz.Page", item: LinkItem) -> None:
+    rect = _derotate(fpage, _item_frect(item))
+    if item.url:
+        fpage.insert_link({"kind": fitz.LINK_URI, "from": rect, "uri": item.url})
+    elif item.page_link is not None:
+        fpage.insert_link({"kind": fitz.LINK_GOTO, "from": rect, "page": int(item.page_link)})
+
+
+def _write_form_field(fpage: "fitz.Page", item: FormFieldItem) -> None:
+    kinds = {
+        "text": getattr(fitz, "PDF_WIDGET_TYPE_TEXT", 7),
+        "checkbox": getattr(fitz, "PDF_WIDGET_TYPE_CHECKBOX", 2),
+        "radio": getattr(fitz, "PDF_WIDGET_TYPE_RADIOBUTTON", 5),
+    }
+    kind = kinds.get(item.field_type)
+    if kind is None:
+        logger.info("暂不支持写入 %s 类型的表单域，已跳过。", item.field_type)
+        return
+    widget = fitz.Widget()
+    widget.field_type = kind
+    widget.rect = _derotate(fpage, _item_frect(item))
+    widget.field_name = item.field_name or f"field_{id(item)}"
+    if item.field_type == "text":
+        widget.field_value = item.default_value or ""
+    fpage.add_widget(widget)
+
+
+def _write_raster(fpage: "fitz.Page", item: ContentItem) -> None:
+    if _item_rasterizer is None:
+        logger.warning("无法写入 %s：没有可用的栅格化器。", type(item).__name__)
+        return
+    data = _item_rasterizer(item, 3.0)
+    if data:
+        _insert_png(fpage, _item_frect(item), data, item.rotation)
+
+
+_WRITERS = [
+    (TextItem, _write_text),
+    (ImageItem, _write_image),
+    (FormulaItem, _write_formula),
+    (ShapeItem, _write_shape),
+    (TableItem, _write_table),
+    (AnnotationItem, _write_annotation),
+    (LinkItem, _write_link),
+    (FormFieldItem, _write_form_field),
+]
+
+
+def write_items(fpage: "fitz.Page", page) -> int:
+    """把需要写入的内容项（改过的原始内容 + 新增内容）按 Z 序写进页面。"""
+    written = 0
+    for item in page.content_items:
+        if not et.needs_write(item):
+            continue
+        writer = None
+        for cls, fn in _WRITERS:
+            if isinstance(item, cls):
+                writer = fn
+                break
+        try:
+            if writer is not None:
+                writer(fpage, item)
+            else:
+                _write_raster(fpage, item)
+            written += 1
+        except Exception:
+            logger.exception("写入 %s 失败，尝试以图片方式写入。", type(item).__name__)
+            try:
+                _write_raster(fpage, item)
+                written += 1
+            except Exception:
+                logger.exception("以图片方式写入也失败，已跳过该内容。")
+    return written
+
+
+# ----------------------------------------------------------------------
+# 编辑画面用：抹掉改动区域后的原页面
+# ----------------------------------------------------------------------
+def page_for_display(page) -> Optional["fitz.Page"]:
+    """返回用于编辑画面背景的 fitz 页面。若有被改动的原始内容，返回抹除后的副本。"""
+    src = getattr(page, "_fitz_page", None)
+    if src is None:
+        return None
+    sig = et.erase_signature(page)
+    if not sig:
+        return src
+    cache = getattr(page, "_display_cache", None)
+    if cache is not None and cache[0] == sig and cache[3] is src:
+        return cache[2]
+    try:
+        tmp = fitz.open()
+        tmp.insert_pdf(src.parent, from_page=src.number, to_page=src.number)
+        fp = tmp[0]
+        apply_erasures(fp, page)
+        page._display_cache = (sig, tmp, fp, src)
+        return fp
+    except Exception:
+        logger.exception("生成抹除后的背景失败，显示原页面。")
+        return src
+
+
+# ----------------------------------------------------------------------
+# 组装整份文档
+# ----------------------------------------------------------------------
+def _page_size(page) -> Tuple[float, float]:
+    mb = page.media_box or (0, 0, 595.28, 841.89)
+    return (mb[2] - mb[0], mb[3] - mb[1])
+
+
+def _encryption_kwargs(document) -> Dict:
+    settings = getattr(document, "security_settings", None)
+    if settings is None or not settings.enabled:
+        return {}
+    if not (settings.user_password or settings.owner_password):
+        return {}
+    methods = {
+        "40-bit RC4": getattr(fitz, "PDF_ENCRYPT_RC4_40", 2),
+        "128-bit RC4": getattr(fitz, "PDF_ENCRYPT_RC4_128", 3),
+        "128-bit AES": getattr(fitz, "PDF_ENCRYPT_AES_128", 4),
+        "256-bit AES": getattr(fitz, "PDF_ENCRYPT_AES_256", 5),
+    }
+    perm = 0
+    perm_map = [
+        ("allow_print", ("PDF_PERM_PRINT", "PDF_PERM_PRINT_HQ")),
+        ("allow_modify", ("PDF_PERM_MODIFY", "PDF_PERM_ASSEMBLE")),
+        ("allow_copy", ("PDF_PERM_COPY",)),
+        ("allow_annotate", ("PDF_PERM_ANNOTATE",)),
+        ("allow_fill_forms", ("PDF_PERM_FORM",)),
+        ("allow_accessibility", ("PDF_PERM_ACCESSIBILITY",)),
+    ]
+    for attr, consts in perm_map:
+        if getattr(settings, attr, True):
+            for c in consts:
+                perm |= int(getattr(fitz, c, 0))
+    owner = settings.owner_password or settings.user_password
+    return dict(
+        encryption=methods.get(settings.encryption_level, methods["256-bit AES"]),
+        owner_pw=owner,
+        user_pw=settings.user_password or "",
+        permissions=perm,
+    )
+
+
+def _metadata(document) -> Dict[str, str]:
+    meta: Dict[str, str] = {}
+    src = getattr(document, "_fitz_doc", None)
+    if src is not None:
+        try:
+            meta.update({k: v for k, v in (src.metadata or {}).items() if v})
+        except Exception:
+            pass
+    pdf = getattr(document, "pdf", None)
+    if pdf is not None:
+        mapping = {
+            "/Title": "title", "/Author": "author", "/Subject": "subject",
+            "/Keywords": "keywords", "/Creator": "creator", "/Producer": "producer",
+        }
+        try:
+            info = pdf.docinfo
+            for key, name in mapping.items():
+                if key in info:
+                    meta[name] = str(info[key])
+        except Exception:
+            pass
+    for k in ("format", "encryption"):
+        meta.pop(k, None)
+    return meta
+
+
+def build_output(document) -> "fitz.Document":
+    """按当前页面顺序组装输出文档（只改动过的地方会被重写）。"""
+    out = fitz.open()
+    src_doc = getattr(document, "_fitz_doc", None)
+    index_map: Dict[int, int] = {}
+
+    for idx, page in enumerate(document.pages):
+        src = getattr(page, "_fitz_page", None)
+        fpage = None
+        if src is not None:
+            try:
+                out.insert_pdf(src.parent, from_page=src.number, to_page=src.number)
+                fpage = out[out.page_count - 1]
+                if src_doc is not None and src.parent is src_doc:
+                    index_map[src.number] = idx
+            except Exception:
+                logger.exception("复制第 %d 页失败，改为空白页后写入内容。", idx + 1)
+                fpage = None
+        if fpage is None:
+            w, h = _page_size(page)
+            fpage = out.new_page(width=w, height=h)
+
+        apply_erasures(fpage, page)
+        write_items(fpage, page)
+
+        desired = int(page.rotation or 0) % 360
+        if desired != fpage.rotation:
+            fpage.set_rotation(desired)
+
+    # 书签：按新页码重新映射，指向已删除页面的书签会被去掉
+    if src_doc is not None:
+        try:
+            toc = []
+            for entry in src_doc.get_toc(simple=True):
+                level, title, pno = entry[0], entry[1], entry[2]
+                if pno - 1 in index_map:
+                    toc.append([level, title, index_map[pno - 1] + 1])
+            if toc:
+                # 层级必须从 1 开始且逐级递增，修正可能断开的层级
+                fixed, prev = [], 0
+                for level, title, pno in toc:
+                    level = min(level, prev + 1)
+                    fixed.append([level, title, pno])
+                    prev = level
+                out.set_toc(fixed)
+        except Exception:
+            logger.exception("复制书签失败，已跳过。")
+
+    try:
+        out.set_metadata(_metadata(document))
+    except Exception:
+        logger.debug("写入文档信息失败", exc_info=True)
+    return out
+
+
+def render_document_bytes(document) -> bytes:
+    """生成最终 PDF 的字节内容。"""
+    out = build_output(document)
+    try:
+        return out.tobytes(garbage=3, deflate=True, **_encryption_kwargs(document))
+    finally:
+        out.close()

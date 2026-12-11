@@ -32,6 +32,9 @@ class Page:
         self.media_box: Optional[Tuple[float, float, float, float]] = None
         # 用于增量保存：保留原始页面对象，以便在 apply_to_pikepdf 中只修改内容流而不重建整个页面
         self._original_pike_page: Optional["pikepdf.Page"] = None  # type: ignore
+        # 原 PDF 中对应的 fitz 页面（新建页面为 None），以及解析时得到的原始内容项
+        self._fitz_page = None
+        self._original_items: List[ContentItem] = []
 
     # ------------------------------------------------------------------
     # 工厂方法：从 pikepdf 页面创建 Page 实例
@@ -551,6 +554,17 @@ class Page:
         new_page.crop_box = self.crop_box
         new_page.media_box = self.media_box
         new_page._original_pike_page = self._original_pike_page  # 原始页面引用保留（非深拷贝）
+        # 保留原页面引用与“原始内容”标记，复制出的页面同样只重写改动过的地方
+        new_page._fitz_page = getattr(self, "_fitz_page", None)
+        mapping = {}
+        for src, dst in zip(self.content_items, new_page.content_items):
+            if hasattr(src, "_orig_state"):
+                dst._orig_state = src._orig_state
+                dst._orig_rect = src._orig_rect
+            mapping[id(src)] = dst
+        new_page._original_items = [
+            mapping.get(id(o), o) for o in getattr(self, "_original_items", [])
+        ]
         return new_page
 
     def __repr__(self) -> str:

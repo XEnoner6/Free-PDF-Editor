@@ -18,6 +18,10 @@ from ..core.exporter import PDFExporter
 logger = logging.getLogger(__name__)
 
 
+class PasswordRequiredError(Exception):
+    """文档已加密，需要输入正确的打开密码。"""
+
+
 class Document:
     """
     表示一个可编辑的 PDF 文档。
@@ -57,57 +61,66 @@ class Document:
     # 加载文档
     # ------------------------------------------------------------------
     @classmethod
-    def open(cls, file_path: Union[str, Path]) -> "Document":
+    def open(cls, file_path: Union[str, Path], password: Optional[str] = None) -> "Document":
         """
         打开一个现有的 PDF 文件并返回 Document 实例。
 
         Args:
             file_path: PDF 文件的路径。
-
-        Returns:
-            Document 实例，已加载所有页面及内容。
+            password: 加密文档的打开密码（可选）。
 
         Raises:
             FileNotFoundError: 文件不存在。
-            pikepdf.PdfError: PDF 文件损坏或加密且无法解密。
+            PasswordRequiredError: 文档已加密且未提供正确密码。
+            pikepdf.PdfError: PDF 文件损坏。
         """
         file_path = Path(file_path).resolve()
         if not file_path.is_file():
             raise FileNotFoundError(f"文件不存在: {file_path}")
 
         doc = cls()
-        doc.file_path = file_path
+        doc._load(file_path, password)
+        return doc
+
+    def _load(self, file_path: Path, password: Optional[str] = None) -> None:
+        """从文件加载（或保存后重新加载）页面与内容。"""
+        self.file_path = file_path
         logger.info(f"正在打开文档: {file_path}")
 
-        # 使用 pikepdf 打开，允许尝试解密（无密码或默认空密码）
-        doc.pdf = Pdf.open(str(file_path), allow_overwriting_input=True)
+        try:
+            self.pdf = Pdf.open(str(file_path), password=password or "",
+                                allow_overwriting_input=True)
+        except pikepdf.PasswordError as e:
+            raise PasswordRequiredError(str(file_path)) from e
 
         # 用 PyMuPDF 打开同一文件，用于内容提取和 UI 渲染
+        self._fitz_doc = None
         try:
             import fitz
-            doc._fitz_doc = fitz.open(str(file_path))
+            self._fitz_doc = fitz.open(str(file_path))
+            if self._fitz_doc.needs_pass and not self._fitz_doc.authenticate(password or ""):
+                raise PasswordRequiredError(str(file_path))
         except ImportError:
             logger.warning("PyMuPDF (fitz) 未安装，将仅解析页面属性，跳过内容提取。")
+        except PasswordRequiredError:
+            raise
         except Exception as e:
             logger.warning(f"PyMuPDF 打开失败: {e}，将仅解析页面属性。")
 
-        # 解析每一页内容
-        for i, pike_page in enumerate(doc.pdf.pages):
-            fitz_page = doc._fitz_doc[i] if doc._fitz_doc is not None else None
+        from ..io_utils.pdf_reader import annotate_text_with_fonts
+        self.pages = []
+        for i, pike_page in enumerate(self.pdf.pages):
+            fitz_page = self._fitz_doc[i] if self._fitz_doc is not None else None
             page = parse_page_content(pike_page, fitz_page)
-            # 存储 fitz 页面引用，供 UI 渲染器使用
+            # 存储 fitz 页面引用，供 UI 渲染器和保存引擎使用
             if fitz_page is not None:
                 page._fitz_page = fitz_page
-            # 存储原始 pikepdf 页面引用，供增量保存时复用字体资源
             page._original_pike_page = pike_page
-            # 注解：将 TextItem 关联到原始 PDF 的字体资源键
-            from ..io_utils.pdf_reader import annotate_text_with_fonts
             annotate_text_with_fonts(page, pike_page)
-            doc.pages.append(page)
+            self.pages.append(page)
 
-        doc.modified = False
-        logger.info(f"文档加载完成，共 {len(doc.pages)} 页。")
-        return doc
+        self.modified = False
+        logger.info(f"文档加载完成，共 {len(self.pages)} 页。")
 
     # ------------------------------------------------------------------
     # 页面操作
@@ -198,12 +211,12 @@ class Document:
     def save(self, file_path: Optional[Union[str, Path]] = None,
              incremental: bool = True) -> None:
         """
-        保存文档。
+        保存文档（WPS 式局部修改）：未编辑的内容原样保留，只重写改动过的地方。
+        保存完成后会从新文件重新加载，保证画面与文件完全一致。
 
         Args:
-            file_path: 保存路径，若为 None 则使用原始路径（覆盖）。
-            incremental: 是否采用增量保存。增量保存速度更快且不破坏原始
-                对象结构，但文件体积可能略大。全量保存会重新生成整个 PDF。
+            file_path: 保存路径，若为 None 则覆盖原文件。
+            incremental: 保留此参数以兼容旧调用，不再使用。
 
         Raises:
             RuntimeError: 如果文档没有关联文件且未指定保存路径。
@@ -212,42 +225,45 @@ class Document:
             if self.file_path is None:
                 raise RuntimeError("未指定保存路径，且文档尚未关联任何文件。")
             file_path = self.file_path
-        else:
-            file_path = Path(file_path).resolve()
-
-        # 确保目录存在
+        file_path = Path(file_path).resolve()
         file_path.parent.mkdir(parents=True, exist_ok=True)
+        logger.info(f"保存文档到: {file_path}")
 
-        # 关键：保存前先关闭 fitz_doc，释放文件句柄，避免 Windows 上的 PermissionError
-        fitz_was_open = self._fitz_doc is not None
-        if fitz_was_open:
+        try:
+            from .fitz_saver import render_document_bytes
+        except ImportError:
+            logger.warning("PyMuPDF 未安装，使用旧的全量导出（可能丢失原排版）。")
+            self._full_save(file_path)
+            return
+
+        # 先在内存里生成完整文件，成功后再写盘，避免写到一半损坏原文件
+        data = render_document_bytes(self)
+
+        # 释放对原文件的占用（Windows 上不释放无法覆盖）
+        if self._fitz_doc is not None:
             try:
                 self._fitz_doc.close()
             except Exception:
                 pass
             self._fitz_doc = None
+        if self.pdf is not None:
+            try:
+                self.pdf.close()
+            except Exception:
+                pass
+            self.pdf = None
 
-        logger.info(f"保存文档到: {file_path} (增量保存: {incremental})")
+        tmp_path = file_path.with_name(file_path.name + ".saving~")
+        with open(tmp_path, "wb") as f:
+            f.write(data)
+        os.replace(tmp_path, file_path)
 
-        try:
-            if incremental and self.pdf is not None:
-                if self._apply_edits_to_pikepdf():
-                    try:
-                        self.pdf.save(str(file_path))
-                        self.file_path = file_path
-                        self.modified = False
-                        logger.info("增量保存成功。")
-                    except Exception as e:
-                        logger.exception("增量保存失败，回退到全量保存。")
-                        self._full_save(file_path)
-                else:
-                    logger.info("页面结构已变更，切换为全量保存。")
-                    self._full_save(file_path)
-            else:
-                self._full_save(file_path)
-        finally:
-            # 保存后刷新 fitz 引用，确保渲染一致性
-            self.refresh_fitz_doc()
+        settings = getattr(self, "security_settings", None)
+        password = None
+        if settings is not None and settings.enabled:
+            password = settings.owner_password or settings.user_password or None
+        self._load(file_path, password)
+        logger.info("保存成功。")
 
     def _apply_edits_to_pikepdf(self) -> bool:
         """
@@ -287,8 +303,8 @@ class Document:
         logger.info("全量保存成功。")
 
     def save_as(self, file_path: Union[str, Path]) -> None:
-        """另存为新文件（默认增量，如果希望全量可另行指定）。"""
-        self.save(file_path, incremental=True)
+        """另存为新文件。"""
+        self.save(file_path)
 
     # ------------------------------------------------------------------
     # 合并与拆分辅助（可由 merger 模块使用，此处提供基础接口）

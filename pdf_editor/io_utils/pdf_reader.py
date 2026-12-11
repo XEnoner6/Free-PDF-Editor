@@ -83,6 +83,9 @@ def parse_page_content(
     except Exception as e:
         logger.exception("解析页面内容时出错: %s", e)
 
+    # 记录原始内容：保存时只重写被改过/删除的部分，其余保持原样
+    from ..core.edit_tracking import mark_page_originals
+    mark_page_originals(page)
     return page
 
 

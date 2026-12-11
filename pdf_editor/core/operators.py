@@ -319,3 +319,31 @@ class CommandHistory:
 
     def __repr__(self) -> str:
         return f"<CommandHistory undo={len(self._undo_stack)} redo={len(self._redo_stack)}>"
+
+# ----------------------------------------------------------------------
+# 位置 / 大小 / 旋转（拖拽结束时一次性记录，支持多选）
+# ----------------------------------------------------------------------
+class SetGeometryCommand(Command):
+    """把一个或多个内容项的 rect 与 rotation 设为新值，可撤销。"""
+
+    def __init__(self, changes, description: str = "移动"):
+        """
+        Args:
+            changes: [(item, old_rect, new_rect, old_rotation, new_rotation), ...]
+        """
+        self.changes = list(changes)
+        self._description = description
+
+    @property
+    def description(self) -> str:
+        return self._description
+
+    def execute(self) -> None:
+        for item, _old_rect, new_rect, _old_rot, new_rot in self.changes:
+            item.rect = new_rect
+            item.rotation = new_rot
+
+    def undo(self) -> None:
+        for item, old_rect, _new_rect, old_rot, _new_rot in self.changes:
+            item.rect = old_rect
+            item.rotation = old_rot

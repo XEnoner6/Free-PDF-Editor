@@ -35,6 +35,8 @@ from ..core.content_items import (
 from ..core.page import Page
 from ..utils.geometry import Rect, Point
 from ..io_utils.mupdf_utils import suppress_mupdf_errors
+from ..core import edit_tracking as et
+from ..core.fitz_saver import page_for_display
 
 logger = logging.getLogger(__name__)
 
@@ -55,6 +57,8 @@ class PageRenderer:
         # 文本覆盖层开启，编辑修改立即可见，背景文字确保WPS一致显示
         self.draw_text_overlay: bool = True
         self.draw_image_overlay: bool = True
+        # 是否给每个可编辑对象画虚线框（WPS 默认不画，只在选中时显示）
+        self.show_item_bounds: bool = False
         # 跟踪渲染原点偏移（当内容项超出 media_box 时）
         self._page_origin: tuple = (0.0, 0.0)
 
@@ -127,7 +131,8 @@ class PageRenderer:
         base = QImage(width, height, QImage.Format.Format_ARGB32_Premultiplied)
         base.fill(Qt.GlobalColor.white)
 
-        fitz_page = getattr(page, "_fitz_page", None)
+        # 有被改动的原始内容时，背景使用“已抹掉改动区域”的页面，避免新旧内容重影
+        fitz_page = page_for_display(page)
         if fitz_page is None:
             logger.debug("没有可用的 fitz.Page，将渲染空白背景 + 内容覆盖层")
             return base
@@ -186,10 +191,10 @@ class PageRenderer:
         painter.setPen(pen)
         painter.setBrush(Qt.BrushStyle.NoBrush)
         ox, oy = getattr(self, '_page_origin', (0.0, 0.0))
+        if not self.show_item_bounds:
+            return
         for item in items:
-            if not item.visible:
-                continue
-            if item.opacity < 0.5:  # 透明项不画边界
+            if not et.needs_overlay(item):
                 continue
             rect = item.rect
             x = (rect.x - ox) * zoom
@@ -216,9 +221,8 @@ class PageRenderer:
         解析项的 opacity=0（由 fitz 背景渲染），跳过不绘制；
         编辑/新增项的 opacity>0，正常绘制覆盖在 PDF 背景之上。"""
         for item in items:
-            if not item.visible:
-                continue
-            if item.opacity < 0.01:  # 近乎透明：由 fitz 背景渲染，跳过绘制
+            # 未修改的原始内容由 PDF 背景显示；改过的和新增的才需要画
+            if not et.needs_overlay(item):
                 continue
             painter.save()
             try:
@@ -263,54 +267,48 @@ class PageRenderer:
         painter.translate(-w / 2, -h / 2)
 
         # 设置透明度
-        if item.opacity < 1.0:
-            painter.setOpacity(item.opacity)
+        opacity = et.effective_opacity(item)
+        if opacity < 1.0:
+            painter.setOpacity(opacity)
 
     def _draw_text_item(
         self, painter: QPainter, item: TextItem, zoom: float
     ) -> None:
-        """绘制文本项 — WPS风格：编辑项先绘制白色底块覆盖原文，再绘新文字。"""
-        w = item.rect.width * zoom
-        h = item.rect.height * zoom
-
-        # 最小可读字号：等效 6pt，确保低缩放也能看清
-        font_size_px = max(6, int(item.font_size * zoom))
-        font = QFont(item.font_name, font_size_px)
+        """绘制文本项。原文位置已在背景中抹掉，这里直接画新文字，不再垫白块。
+        字号按 1/10 精度缩放，避免整数像素取整导致的字宽偏差。"""
+        if not item.text:
+            return
+        scale = 10.0
+        font = QFont(item.font_name)
+        font.setPixelSize(max(1, int(round(item.font_size * scale))))
         font.setBold(item.bold)
         font.setItalic(item.italic)
         font.setStyleStrategy(QFont.StyleStrategy.PreferAntialias)
-        painter.setFont(font)
-
-        # 测量实际渲染宽度
-        fm = painter.fontMetrics()
-        qt_w = fm.horizontalAdvance(item.text) + 8
-        qt_h = fm.height() + 4
-        render_w = max(w, qt_w)
-        render_h = max(h, qt_h)
-
-        # ── WPS 风格：先绘白色底块覆盖原文 ──
-        # 当 item.opacity>0.5 说明是用户编辑/新增项，需要盖住 PDF 原文
-        if item.opacity > 0.5:
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(Qt.GlobalColor.white)
-            painter.drawRect(QRectF(-2, -1, render_w + 4, render_h + 2))
 
         r, g, b = item.font_color
+        painter.save()
+        painter.scale(zoom / scale, zoom / scale)
+        painter.setFont(font)
         painter.setPen(QPen(QColor.fromRgbF(r, g, b)))
         painter.setBrush(Qt.BrushStyle.NoBrush)
 
-        # 对齐方式
-        if item.alignment.name == "CENTER":
-            align = Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextSingleLine
-        elif item.alignment.name == "RIGHT":
-            align = (Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
-                    | Qt.TextFlag.TextSingleLine)
+        name = getattr(item.alignment, "name", "LEFT")
+        if name == "CENTER":
+            h_align = Qt.AlignmentFlag.AlignHCenter
+        elif name == "RIGHT":
+            h_align = Qt.AlignmentFlag.AlignRight
+        elif name == "JUSTIFY":
+            h_align = Qt.AlignmentFlag.AlignJustify
         else:
-            align = (Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
-                    | Qt.TextFlag.TextSingleLine)
+            h_align = Qt.AlignmentFlag.AlignLeft
 
-        rectf = QRectF(0, 0, render_w, render_h)
-        painter.drawText(rectf, align, item.text)
+        fm = painter.fontMetrics()
+        lines = item.text.split("\n")
+        text_w = max(fm.horizontalAdvance(ln) for ln in lines)
+        w = max(item.rect.width * scale, text_w)
+        h = max(item.rect.height * scale, fm.height() * len(lines))
+        painter.drawText(QRectF(0, 0, w, h), h_align | Qt.AlignmentFlag.AlignTop, item.text)
+        painter.restore()
 
     def _draw_image_item(
         self, painter: QPainter, item: ImageItem, zoom: float
@@ -533,6 +531,37 @@ class PageRenderer:
         if closed:
             path.closeSubpath()
         return path
+
+    def render_item_png(self, item: ContentItem, scale: float = 3.0) -> Optional[bytes]:
+        """把单个内容项画成透明背景的 PNG（不含旋转），供保存时兜底使用。"""
+        w = max(1, int(item.rect.width * scale))
+        h = max(1, int(item.rect.height * scale))
+        img = QImage(w, h, QImage.Format.Format_ARGB32_Premultiplied)
+        img.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(img)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
+        try:
+            opacity = et.effective_opacity(item)
+            if opacity < 1.0:
+                painter.setOpacity(opacity)
+            if isinstance(item, TextItem):
+                self._draw_text_item(painter, item, scale)
+            elif isinstance(item, ImageItem):
+                self._draw_image_item(painter, item, scale)
+            elif isinstance(item, ShapeItem):
+                self._draw_shape_item(painter, item, scale)
+            elif isinstance(item, FormulaItem):
+                self._draw_formula_item(painter, item, scale)
+            elif isinstance(item, AnnotationItem):
+                self._draw_annotation_item(painter, item, scale)
+            elif isinstance(item, TableItem):
+                self._draw_table_item(painter, item, scale)
+            else:
+                return None
+        finally:
+            painter.end()
+        return self._qimage_to_png_bytes(img)
 
     @staticmethod
     def _load_image_pixmap(item: ImageItem) -> QPixmap:

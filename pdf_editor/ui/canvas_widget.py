@@ -15,7 +15,7 @@ from PyQt6.QtGui import (
 )
 from PyQt6.QtWidgets import (
     QWidget, QApplication, QScrollArea, QVBoxLayout, QInputDialog, QMenu,
-    QLineEdit
+    QLineEdit, QScrollBar, QPlainTextEdit
 )
 
 from ..core.document import Document
@@ -43,11 +43,57 @@ PAGE_GAP = 20  # 页面之间的间距（像素）
 WPS_ZOOM_LEVELS = [0.10, 0.25, 0.50, 0.75, 1.00, 1.25, 1.50, 2.00, 3.00, 4.00]
 
 
+SCROLLBAR_SIZE = 14
+
+
+class InlineTextEditor(QPlainTextEdit):
+    """就地文字编辑框：Enter 确认，Shift+Enter 换行，Esc 取消，点到别处自动确认。"""
+
+    committed = pyqtSignal()
+    cancelled = pyqtSignal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._done = False
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
+        self.textChanged.connect(self._fit_to_text)
+
+    def _fit_to_text(self):
+        fm = self.fontMetrics()
+        lines = self.toPlainText().split("\n") or [""]
+        w = max(fm.horizontalAdvance(ln) for ln in lines) + fm.averageCharWidth() * 2 + 12
+        h = fm.lineSpacing() * len(lines) + 12
+        self.resize(max(self.minimumWidth(), int(w)), max(self.minimumHeight(), int(h)))
+
+    def keyPressEvent(self, event):
+        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter) and not (
+                event.modifiers() & Qt.KeyboardModifier.ShiftModifier):
+            self._finish(True)
+            return
+        if event.key() == Qt.Key.Key_Escape:
+            self._finish(False)
+            return
+        super().keyPressEvent(event)
+
+    def focusOutEvent(self, event):
+        super().focusOutEvent(event)
+        self._finish(True)
+
+    def _finish(self, ok: bool):
+        if self._done:
+            return
+        self._done = True
+        (self.committed if ok else self.cancelled).emit()
+
+
 class CanvasWidget(QWidget):
     """PDF 连续页面画布，支持编辑与预览。"""
 
     page_changed = pyqtSignal(int)
     selection_changed = pyqtSignal()
+    zoom_changed = pyqtSignal(float)
 
     def __init__(self, main_window=None, parent=None):
         super().__init__(parent)
@@ -114,75 +160,135 @@ class CanvasWidget(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, False)
 
         # 内联文本编辑器（WPS/Word 风格）
-        self._inline_editor: Optional[QLineEdit] = None
+        self._inline_editor: Optional[InlineTextEditor] = None
         self._editing_text_item: Optional[TextItem] = None
+        self._editing_is_new: bool = False
+
+        # 拖拽中的一组对象（多选时一起移动）：[(item, rect, rotation), ...]
+        self._drag_group: list = []
+        self._drag_start_page_pos: Point = Point(0, 0)
+
+        # 滚动条（WPS / Office 一样始终可见）
+        self._vbar = QScrollBar(Qt.Orientation.Vertical, self)
+        self._hbar = QScrollBar(Qt.Orientation.Horizontal, self)
+        self._vbar.valueChanged.connect(self._on_vbar)
+        self._hbar.valueChanged.connect(self._on_hbar)
+        self._hbar.hide()
+        self._syncing_bars = False
 
     # ── 内联文本编辑 ──
-    def _start_inline_edit(self, item: TextItem):
-        """在当前文本项上显示内联编辑器（类似 WPS 双击编辑）。"""
+    def _page_index_of(self, item) -> int:
+        if self._document:
+            for i, page in enumerate(self._document.pages):
+                if item in page.content_items:
+                    return i
+        return self._current_page_index
+
+    def _item_view_pos(self, item, page_idx: int) -> QPointF:
+        """内容项左上角在视口中的位置。"""
+        page = self._document.pages[page_idx]
+        pw = self._page_dims(page)[0]
+        ox, oy = getattr(page, '_render_origin', (0.0, 0.0))
+        x = self._page_x_offset(pw) + (item.rect.x - ox) * self._zoom
+        y = self._page_y_offset(page_idx) * self._zoom - self._scroll_y + (item.rect.y - oy) * self._zoom
+        return QPointF(x, y)
+
+    def _start_inline_edit(self, item: TextItem, is_new: bool = False):
+        """在文本项上显示就地编辑框（类似 WPS 双击编辑）。"""
         if self._inline_editor:
             self._finish_inline_edit()
         self._editing_text_item = item
-        self._inline_editor = QLineEdit(self)
-        self._inline_editor.setText(item.text)
-        font_size = max(12, int(item.font_size * self._zoom * 0.85))
-        self._inline_editor.setStyleSheet(
-            f"QLineEdit{{border:2px solid #1976d2;background:rgba(255,255,255,0.95);"
-            f"padding:2px 4px;font-size:{font_size}px;}}"
-        )
-        # 放置在正确位置（考虑缩放和滚动）
-        page_y = self._page_y_offset(self._current_page_index)
-        pw = self._page_dims(self._document.pages[self._current_page_index])[0]
-        x_center = self._page_x_offset(pw)
-        self._inline_editor.move(
-            int(x_center + item.rect.x * self._zoom),
-            int(page_y * self._zoom - self._scroll_y + item.rect.y * self._zoom)
-        )
-        self._inline_editor.resize(
-            max(80, int(item.rect.width * self._zoom)),
-            max(24, int(item.rect.height * self._zoom))
-        )
-        self._inline_editor.selectAll()
-        self._inline_editor.setFocus()
-        self._inline_editor.editingFinished.connect(self._finish_inline_edit)
-        self._inline_editor.show()
-
-    def _finish_inline_edit(self):
-        """提交内联编辑。"""
-        if not self._inline_editor or not self._editing_text_item:
-            return
-        new_text = self._inline_editor.text()
-        if new_text and new_text != self._editing_text_item.text and self.text_editor:
-            self.text_editor.set_text(self._editing_text_item, new_text)
-            # 重新测量并更新 rect 以适应新文本长度
-            self._update_text_item_rect(self._editing_text_item)
-            # WPS风格：编辑后使覆盖层可见，替换原PDF文字显示
-            self._editing_text_item.opacity = 1.0
-            self._page_images_dirty = True
-            self._mark_modified()
-        self._inline_editor.deleteLater()
-        self._inline_editor = None
-        self._editing_text_item = None
-        self.update_view()
-
-    def _update_text_item_rect(self, item: TextItem):
-        """根据当前文本内容重新测量并更新 item.rect，
-        使选择框始终贴合文字实际宽度。"""
-        if not item or not item.text:
-            return
-        from PyQt6.QtGui import QFontMetrics
-        font = QFont(item.font_name, max(1, int(item.font_size)))
+        self._editing_is_new = is_new
+        page_idx = self._page_index_of(item)
+        editor = InlineTextEditor(self)
+        font = QFont(item.font_name)
+        font.setPixelSize(max(8, int(round(item.font_size * self._zoom))))
         font.setBold(item.bold)
         font.setItalic(item.italic)
-        fm = QFontMetrics(font)
-        text_w = fm.horizontalAdvance(item.text) + 6
-        text_h = fm.height() + 2
-        new_w = text_w / max(self._zoom, 0.05)
-        new_h = text_h / max(self._zoom, 0.05)
-        if abs(new_w - item.rect.width) > 1 or abs(new_h - item.rect.height) > 1:
-            item.rect = Rect(item.rect.x, item.rect.y,
-                           max(item.rect.width, new_w),
-                           max(item.rect.height, new_h))
+        editor.setFont(font)
+        editor.setStyleSheet(
+            "QPlainTextEdit{border:1px solid #2b79d8;background:rgba(255,255,255,0.97);padding:1px;}"
+        )
+        pos = self._item_view_pos(item, page_idx)
+        editor.move(int(pos.x()) - 3, int(pos.y()) - 3)
+        editor.setMinimumSize(max(60, int(item.rect.width * self._zoom) + 8),
+                              max(20, int(item.rect.height * self._zoom) + 8))
+        editor.setPlainText(item.text)
+        editor.selectAll()
+        editor.committed.connect(self._finish_inline_edit)
+        editor.cancelled.connect(self._cancel_inline_edit)
+        self._inline_editor = editor
+        editor.show()
+        editor.setFocus()
+        if self.main_window is not None:
+            self.main_window.statusBar().showMessage("正在编辑文字：Enter 确认，Shift+Enter 换行，Esc 取消")
+
+    def _close_inline_editor(self):
+        if self._inline_editor is not None:
+            self._inline_editor.hide()
+            self._inline_editor.deleteLater()
+        self._inline_editor = None
+        self._editing_text_item = None
+        self._editing_is_new = False
+        self.setFocus()
+
+    def _cancel_inline_edit(self):
+        item, is_new = self._editing_text_item, self._editing_is_new
+        self._close_inline_editor()
+        if item is not None and is_new and not item.text.strip():
+            self._remove_item(item)
+        self.update_view()
+
+    def _finish_inline_edit(self):
+        """提交就地编辑。"""
+        if not self._inline_editor or not self._editing_text_item:
+            return
+        item, is_new = self._editing_text_item, self._editing_is_new
+        new_text = self._inline_editor.toPlainText()
+        self._close_inline_editor()
+        if not new_text.strip():
+            if is_new:
+                self._remove_item(item)
+            self.update_view()
+            return
+        if new_text != item.text:
+            if self.text_editor:
+                self.text_editor.set_text(item, new_text)
+            else:
+                item.text = new_text
+            self._update_text_item_rect(item)
+            self._page_images_dirty = True
+            self._mark_modified()
+        self._selection.select(item, add_to_selection=False)
+        self.selection_changed.emit()
+        self.update_view()
+
+    def _remove_item(self, item):
+        page_idx = self._page_index_of(item)
+        if not self._document or item not in self._document.pages[page_idx].content_items:
+            return
+        page = self._document.pages[page_idx]
+        if self.history is not None:
+            from ..core.operators import DeleteContentCommand
+            self.history.execute(DeleteContentCommand(page, item))
+        else:
+            page.remove_item(item)
+        self._page_images_dirty = True
+
+    def _update_text_item_rect(self, item: TextItem):
+        """根据文字内容重新测量 item.rect（单位 pt，与缩放无关），使选择框贴合文字。"""
+        if not item or not item.text:
+            return
+        from PyQt6.QtGui import QFontMetricsF
+        font = QFont(item.font_name)
+        font.setPixelSize(max(1, int(round(item.font_size * 10))))
+        font.setBold(item.bold)
+        font.setItalic(item.italic)
+        fm = QFontMetricsF(font)
+        lines = item.text.split("\n")
+        new_w = max(fm.horizontalAdvance(ln) for ln in lines) / 10.0 + 2
+        new_h = fm.lineSpacing() * len(lines) / 10.0
+        item.rect = Rect(item.rect.x, item.rect.y, new_w, max(new_h, item.font_size * 1.2))
 
     # ── 公共接口 ──
     def set_document(self, document: Document):
@@ -196,8 +302,9 @@ class CanvasWidget(QWidget):
         # WPS 风格：默认"适合宽度"（左右各留30px边距）
         if document and document.pages:
             pw, _ = self._page_dims(document.pages[0])
-            if pw > 0 and self.width() > 60:
-                self._zoom = (self.width() - 60) / pw
+            if pw > 0 and self._view_w() > 60:
+                self._zoom = (self._view_w() - 60) / pw
+                self.zoom_changed.emit(self._zoom)
         self.update_view()
 
     def set_renderer(self, renderer: PageRenderer):
@@ -263,37 +370,49 @@ class CanvasWidget(QWidget):
                 return
         self.set_zoom(max(self._zoom * 0.8, 0.05))
 
-    def zoom_by(self, factor: float):
-        """按因子自由缩放（Ctrl+滚轮使用）"""
+    def zoom_by(self, factor: float, anchor: Optional[QPointF] = None):
+        """按因子自由缩放（Ctrl+滚轮使用，以鼠标位置为中心）"""
         new_zoom = max(0.05, min(self._zoom * factor, 20.0))
-        self.set_zoom(new_zoom)
+        self.set_zoom(new_zoom, anchor)
 
     def fit_page(self):
+        """适合页面：整页完整显示在窗口内。"""
         if not self._document:
             return
-        pw, ph = self._page_dims(self._document.pages[0])
-        self.set_zoom(min((self.width() - 20) / max(pw, 1), (self.height() - 20) / max(ph, 1), 2.0))
-        self._scroll_y = 0
+        idx = self._current_page_index
+        pw, ph = self._page_dims(self._document.pages[idx])
+        z = min((self._view_w() - 40) / max(pw, 1), (self._view_h() - 30) / max(ph, 1))
+        self.set_zoom(max(0.05, z))
+        self.go_to_page(idx)
 
     def fit_width(self):
         """适合宽度：页面宽度 = 视口宽度 - 60px，左右各留30px空白。"""
         if not self._document:
             return
-        pw, _ = self._page_dims(self._document.pages[0])
-        self.set_zoom(max(0.05, (self.width() - 60) / max(pw, 1)))
+        idx = self._current_page_index
+        pw, _ = self._page_dims(self._document.pages[idx])
+        self.set_zoom(max(0.05, (self._view_w() - 60) / max(pw, 1)))
 
-    def set_zoom(self, zoom: float):
-        """设置缩放级别并刷新缓存。"""
+    def set_zoom(self, zoom: float, anchor: Optional[QPointF] = None):
+        """设置缩放比例。anchor 为视口中保持不动的点（默认视口中心）。"""
+        zoom = max(0.05, min(float(zoom), 20.0))
         old_zoom = self._zoom
+        if abs(old_zoom - zoom) < 0.0005:
+            return
+        ay = anchor.y() if anchor is not None else self._view_h() / 2
+        ax = anchor.x() if anchor is not None else self._view_w() / 2
+        # 锚点处的文档坐标（pt），缩放后仍保持在同一屏幕位置
+        doc_y = (self._scroll_y + ay) / old_zoom
+        doc_x = (self._scroll_x + ax) / old_zoom
         self._zoom = zoom
-        if abs(old_zoom - self._zoom) > 0.001:
-            self._page_images_dirty = True
-            old_keys = [k for k in self._cached_images if abs(k[1] - old_zoom) < 0.01]
-            for k in old_keys:
-                del self._cached_images[k]
-        # 缩放后重置水平滚动（页面适配视口时居中）
+        self._scroll_y = doc_y * zoom - ay
+        self._scroll_x = doc_x * zoom - ax
+        old_keys = [k for k in self._cached_images if abs(k[1] - old_zoom) < 0.01]
+        for k in old_keys:
+            del self._cached_images[k]
         self._clamp_scroll()
         self.update_view()
+        self.zoom_changed.emit(self._zoom)
 
     # ── 页面导航 ──
     def go_to_page(self, index: int):
@@ -307,8 +426,7 @@ class CanvasWidget(QWidget):
             _, ph = self._page_dims(self._document.pages[i])
             y += ph + PAGE_GAP / self._zoom
         self._scroll_x = 0.0
-        self._scroll_y = y
-        self._selection.clear_selection()
+        self._scroll_y = y * self._zoom
         if old != index:
             self.page_changed.emit(index)
         self._page_images_dirty = True
@@ -364,11 +482,64 @@ class CanvasWidget(QWidget):
         页面适配视口时直接居中（不依赖 _scroll_x），超宽时使用滚动偏移。
         """
         pw_px = max(1, int(page_width * self._zoom))
-        view_w = self.width()
+        view_w = self._view_w()
         if pw_px <= view_w:
             return (view_w - pw_px) / 2.0  # 直接居中
         else:
             return -self._scroll_x  # 水平滚动
+
+    # ── 视口尺寸（去掉滚动条） ──
+    def _view_w(self) -> int:
+        return max(1, self.width() - (SCROLLBAR_SIZE if self._vbar.isVisible() else 0))
+
+    def _view_h(self) -> int:
+        return max(1, self.height() - (SCROLLBAR_SIZE if self._hbar.isVisible() else 0))
+
+    def _max_page_width_px(self) -> int:
+        if not self._document or not self._document.pages:
+            return 0
+        return max(int(self._page_dims(p)[0] * self._zoom) for p in self._document.pages)
+
+    def _on_vbar(self, value: int):
+        if self._syncing_bars:
+            return
+        self._scroll_y = float(value)
+        self.update_view()
+
+    def _on_hbar(self, value: int):
+        if self._syncing_bars:
+            return
+        self._scroll_x = float(value)
+        self.update_view()
+
+    def _sync_scrollbars(self):
+        self._syncing_bars = True
+        try:
+            content_h = int(self._doc_height() * self._zoom)
+            max_y = max(0, content_h - self._view_h())
+            self._vbar.setRange(0, max_y)
+            self._vbar.setPageStep(self._view_h())
+            self._vbar.setSingleStep(40)
+            self._vbar.setValue(int(self._scroll_y))
+            self._vbar.setVisible(bool(self._document))
+            page_px = self._max_page_width_px()
+            need_h = page_px > self._view_w()
+            self._hbar.setVisible(need_h)
+            if need_h:
+                self._hbar.setRange(0, max(0, page_px - self._view_w()))
+                self._hbar.setPageStep(self._view_w())
+                self._hbar.setSingleStep(40)
+                self._hbar.setValue(int(self._scroll_x))
+            self._layout_scrollbars()
+        finally:
+            self._syncing_bars = False
+
+    def _layout_scrollbars(self):
+        w, h = self.width(), self.height()
+        hb = SCROLLBAR_SIZE if self._hbar.isVisible() else 0
+        vb = SCROLLBAR_SIZE if self._vbar.isVisible() else 0
+        self._vbar.setGeometry(w - SCROLLBAR_SIZE, 0, SCROLLBAR_SIZE, h - hb)
+        self._hbar.setGeometry(0, h - SCROLLBAR_SIZE, w - vb, SCROLLBAR_SIZE)
 
     # ── 坐标转换 ──
     def _to_doc_coord(self, view_pos: QPointF) -> Point:
@@ -395,28 +566,20 @@ class CanvasWidget(QWidget):
 
     # ── 滚动 ──
     def _clamp_scroll(self):
-        """限制滚动范围。页面适配视口时 _scroll_x 不影响居中（已直接计算）。"""
-        max_y = max(0, self._doc_height() - self.height() / max(self._zoom, 0.01))
+        """限制滚动范围（单位：像素）。"""
+        max_y = max(0.0, self._doc_height() * self._zoom - self._view_h())
         self._scroll_y = max(0.0, min(self._scroll_y, max_y))
-        # 水平滚动：仅在页面超宽时需要
-        if self._document and self._document.pages:
-            visible_center_y = self._scroll_y + self.height() / (2 * self._zoom)
-            page_idx = self._get_page_at_y(visible_center_y)
-            if 0 <= page_idx < len(self._document.pages):
-                pw = self._page_dims(self._document.pages[page_idx])[0]
-            else:
-                pw = self._page_dims(self._document.pages[0])[0]
-            page_px = max(1, int(pw * self._zoom))
-            if page_px > self.width():
-                max_x = max(0, page_px - self.width())
-                self._scroll_x = max(0.0, min(self._scroll_x, max_x))
-            else:
-                self._scroll_x = 0.0
+        page_px = self._max_page_width_px()
+        if page_px > self._view_w():
+            self._scroll_x = max(0.0, min(self._scroll_x, page_px - self._view_w()))
+        else:
+            self._scroll_x = 0.0
 
     def update_view(self):
         self._clamp_scroll()
-        # 根据滚动位置更新当前页
-        visible_center_y = self._scroll_y + self.height() / (2 * self._zoom)
+        self._sync_scrollbars()
+        # 根据滚动位置更新当前页（视口中线所在的页）
+        visible_center_y = (self._scroll_y + self._view_h() / 2) / self._zoom
         new_page = self._get_page_at_y(visible_center_y)
         if new_page != self._current_page_index and self._document:
             self._current_page_index = new_page
@@ -449,7 +612,7 @@ class CanvasWidget(QWidget):
             # 判断该页是否在可视区域内
             page_top = y_offset * self._zoom - self._scroll_y
             page_bottom = (y_offset + ph) * self._zoom - self._scroll_y
-            if page_bottom < -50 or page_top > self.height() + 50:
+            if page_bottom < -50 or page_top > self._view_h() + 50:
                 y_offset += ph + PAGE_GAP / self._zoom
                 continue
 
@@ -470,7 +633,7 @@ class CanvasWidget(QWidget):
                 painter.save()
                 pw_px_img = img.width()
                 ph_px_img = img.height()
-                view_w = self.width()
+                view_w = self._view_w()
                 if pw_px_img <= view_w:
                     # 页面适配视口：总空白 / 2 = 精确左右边距
                     x = (view_w - pw_px_img) / 2.0
@@ -493,7 +656,7 @@ class CanvasWidget(QWidget):
             for gy in range(int(gap_y), int(gap_y + PAGE_GAP)):
                 alpha = int(60 * (1 - (gy - gap_y) / PAGE_GAP))
                 painter.fillRect(
-                    QRectF(0, gy, self.width(), 1),
+                    QRectF(0, gy, self._view_w(), 1),
                     QColor(160, 160, 165, max(0, alpha))
                 )
 
@@ -730,35 +893,92 @@ class CanvasWidget(QWidget):
             return
 
     def wheelEvent(self, event: QWheelEvent):
+        if self._inline_editor:
+            self._finish_inline_edit()
+        delta = event.angleDelta().y()
         if event.modifiers() & Qt.KeyboardModifier.ControlModifier:
-            delta = event.angleDelta().y()
-            factor = 1.1 if delta > 0 else 0.9
-            self.zoom_by(factor)
-        elif event.modifiers() & Qt.KeyboardModifier.ShiftModifier:
-            # Shift+滚轮 = 水平滚动
-            self._scroll_x -= event.angleDelta().y() / self._zoom
+            if delta:
+                factor = 1.1 if delta > 0 else 1 / 1.1
+                self.zoom_by(factor, event.position())
+        elif event.modifiers() & Qt.KeyboardModifier.ShiftModifier or event.angleDelta().x():
+            dx = event.angleDelta().x() or delta
+            self._scroll_x -= dx
             self.update_view()
         else:
-            # 垂直滚动
-            self._scroll_y -= event.angleDelta().y() / self._zoom
+            self._scroll_y -= delta
             self.update_view()
+        event.accept()
 
     def keyPressEvent(self, event: QKeyEvent):
-        if event.key() == Qt.Key.Key_Delete:
+        key = event.key()
+        mods = event.modifiers()
+        sel = self._selection.selected_items
+        if key == Qt.Key.Key_Delete or key == Qt.Key.Key_Backspace:
             self.delete_selected()
-        elif event.key() == Qt.Key.Key_Escape:
+        elif key == Qt.Key.Key_Escape:
             self._selection.clear_selection()
+            self.selection_changed.emit()
             self._current_mode = "select"
             self._measure_points.clear()
+            if self.main_window is not None and hasattr(self.main_window, "set_tool_mode"):
+                self.main_window.set_tool_mode("select")
+            self.update_view()
+        elif key in (Qt.Key.Key_F2, Qt.Key.Key_Return, Qt.Key.Key_Enter) and len(sel) == 1 \
+                and isinstance(sel[0], TextItem):
+            self._start_inline_edit(sel[0])
+        elif key in (Qt.Key.Key_Left, Qt.Key.Key_Right, Qt.Key.Key_Up, Qt.Key.Key_Down) and sel:
+            # 方向键微调：1pt，按住 Shift 为 10pt（与 WPS / Office 一致）
+            step = 10.0 if mods & Qt.KeyboardModifier.ShiftModifier else 1.0
+            dx = {Qt.Key.Key_Left: -step, Qt.Key.Key_Right: step}.get(key, 0.0)
+            dy = {Qt.Key.Key_Up: -step, Qt.Key.Key_Down: step}.get(key, 0.0)
+            self._nudge_selection(dx, dy)
+        elif key in (Qt.Key.Key_Up, Qt.Key.Key_Down):
+            self._scroll_y += -40 if key == Qt.Key.Key_Up else 40
+            self.update_view()
+        elif key in (Qt.Key.Key_Left, Qt.Key.Key_Right):
+            self._scroll_x += -40 if key == Qt.Key.Key_Left else 40
+            self.update_view()
+        elif key == Qt.Key.Key_Home:
+            self.go_to_page(0)
+        elif key == Qt.Key.Key_End and self._document:
+            self.go_to_page(len(self._document.pages) - 1)
+        elif key == Qt.Key.Key_Space:
+            self._scroll_y += self._view_h() * 0.9 * (-1 if mods & Qt.KeyboardModifier.ShiftModifier else 1)
             self.update_view()
         else:
             super().keyPressEvent(event)
 
-    def resizeEvent(self, event: QResizeEvent):
+    def _nudge_selection(self, dx: float, dy: float):
+        items = [it for it in self._selection.selected_items if not it.locked]
+        if not items:
+            return
+        changes = []
+        for it in items:
+            old = Rect(it.rect.x, it.rect.y, it.rect.width, it.rect.height)
+            new = Rect(old.x + dx, old.y + dy, old.width, old.height)
+            changes.append((it, old, new, it.rotation, it.rotation))
+        self._commit_geometry(changes, "移动")
+
+    def _commit_geometry(self, changes, description: str):
+        """把一组位置/大小/旋转变化记入撤销历史。"""
+        changes = [c for c in changes if (c[1].x, c[1].y, c[1].width, c[1].height, c[3]) !=
+                   (c[2].x, c[2].y, c[2].width, c[2].height, c[4])]
+        if not changes:
+            return
+        from ..core.operators import SetGeometryCommand
+        cmd = SetGeometryCommand(changes, description)
+        if self.history is not None:
+            self.history.execute(cmd)
+        else:
+            cmd.execute()
         self._page_images_dirty = True
-        self._scroll_x = 0.0  # 重置滚动，居中由渲染时直接计算
-        self._cached_images.clear()
+        self._mark_modified()
+        self.selection_changed.emit()
+        self.update_view()
+
+    def resizeEvent(self, event: QResizeEvent):
         super().resizeEvent(event)
+        self._layout_scrollbars()
         self.update_view()
 
     # ── 上下文菜单 ──
