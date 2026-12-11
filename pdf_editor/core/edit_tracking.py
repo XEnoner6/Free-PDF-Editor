@@ -11,7 +11,7 @@
 
 from typing import Any, Dict, List, Optional, Tuple
 
-from .content_items import ContentItem, TextItem, ImageItem, ShapeItem, LinkItem
+from .content_items import ContentItem, TextItem, ImageItem, ShapeItem, LinkItem, AnnotationItem
 
 _ORIG_ATTR = "_orig_state"
 _ORIG_RECT_ATTR = "_orig_rect"
@@ -66,6 +66,22 @@ def snapshot(item: ContentItem) -> Dict[str, Any]:
         )
     elif isinstance(item, LinkItem):
         state.update(url=item.url, page_link=item.page_link)
+    elif isinstance(item, AnnotationItem):
+        def _pts(points):
+            return tuple((round(p.x, 3), round(p.y, 3)) for p in points or [])
+        state.update(
+            kind=getattr(item.annotation_type, "value", str(item.annotation_type)),
+            color=tuple(round(float(c), 4) for c in (item.color or ())),
+            fill=tuple(round(float(c), 4) for c in item.fill_color) if item.fill_color else None,
+            note=item.note_text,
+            width=round(float(item.line_width or 0.0), 3),
+            points=_pts(item.freehand_points),
+            strokes=tuple(_pts(s) for s in item.strokes or []),
+            quads=tuple(_rect_tuple(q) for q in item.quads or []),
+            base=tuple(round(v, 3) for v in item.base_size) if item.base_size else None,
+            # 原批注保留原透明度，任何改动都算改过
+            opacity=round(float(item.opacity), 3),
+        )
     return state
 
 

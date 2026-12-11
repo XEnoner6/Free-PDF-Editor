@@ -133,6 +133,11 @@ class MainWindow(QMainWindow):
         self._create_dock_widgets()
         self._create_central_widget()
 
+        # 左侧边栏的“书签”标签页（与页面缩略图并排）
+        from .outline_panel import install_outline_panel
+        self.outline_panel, self.toggle_outline_action = install_outline_panel(self)
+        self._view_window_group.add_large(self.toggle_outline_action, "bookmark")
+
         # 所有动作都挂到主窗口上，切换功能区标签时快捷键照样可用
         self.addActions([a for a in vars(self).values() if isinstance(a, QAction)])
         self.setAcceptDrops(True)
@@ -325,6 +330,35 @@ class MainWindow(QMainWindow):
             "会连同 PDF 原有字体一起刷过去。双击按钮可连续刷，按 Esc 结束")
         self.format_painter_action.triggered.connect(self._toggle_format_painter)
 
+        # 批注（WPS / Office 式：每个工具是一个可选中的模式，Esc 回到选择）
+        self._annot_mode_actions = {}
+        for mode, text, tip in [
+            ("annot_highlight", "高亮", "高亮：在文字上拖动，给这段文字加上底色"),
+            ("annot_underline", "下划线", "下划线：在文字上拖动，给这段文字加下划线"),
+            ("annot_strikeout", "删除线", "删除线：在文字上拖动，给这段文字加删除线"),
+            ("annot_note", "注释", "注释：在页面上单击放一个便签，写下注释内容"),
+            ("annot_pen", "画笔", "画笔：按住鼠标在页面上随手画"),
+            ("annot_rect", "矩形", "矩形：拖动画出矩形框，按住 Shift 画正方形"),
+            ("annot_ellipse", "椭圆", "椭圆：拖动画出椭圆，按住 Shift 画正圆"),
+            ("annot_arrow", "箭头", "箭头：从起点拖到要指向的位置，按住 Shift 按 45° 对齐"),
+            ("annot_line", "直线", "直线：拖动画出直线，按住 Shift 按 45° 对齐"),
+        ]:
+            act = QAction(text, self, checkable=True)
+            act.setToolTip(f"{tip}。按 Esc 退出")
+            act.triggered.connect(lambda checked, m=mode: self._toggle_annot_mode(m, checked))
+            self._annot_mode_actions[mode] = act
+            setattr(self, f"{mode}_action", act)
+        self._annot_last_mode = "annot_highlight"
+        self.annot_color_action = QAction("颜色", self)
+        self.annot_color_action.setToolTip("批注颜色：设置当前批注工具的颜色；选中了批注时改选中批注的颜色")
+        self.annot_color_action.setMenu(self._build_annot_color_menu())
+        self.annot_width_action = QAction("线宽", self)
+        self.annot_width_action.setToolTip("画笔和图形的线条粗细；选中了批注时一并修改")
+        self.annot_width_action.setMenu(self._build_annot_width_menu())
+        self.annot_delete_action = QAction("删除批注", self)
+        self.annot_delete_action.setToolTip("删除选中的批注；没有选中时可删除本页或全部批注（可撤销）")
+        self.annot_delete_action.triggered.connect(self._annot_delete)
+
         # 翻译（离线）
         self.screen_translate_action = QAction("截图翻译", self)
         self.screen_translate_action.setShortcut(QKeySequence(SCREEN_HOTKEY))
@@ -467,6 +501,27 @@ class MainWindow(QMainWindow):
         g.add_large(self.insert_watermark_action, "watermark")
         g.add_large(self.insert_header_footer_action, "header_footer")
 
+        an = r.add_page("批注")
+        g = an.add_group("文字标记")
+        g.add_large(self.annot_highlight_action, "annot_highlight")
+        g.add_large(self.annot_underline_action, "annot_underline")
+        g.add_large(self.annot_strikeout_action, "annot_strikeout")
+        g = an.add_group("注释")
+        g.add_large(self.annot_note_action, "annot_note")
+        g.add_large(self.annot_pen_action, "annot_pen")
+        g = an.add_group("图形")
+        g.add_small(self.annot_rect_action, "annot_rect")
+        g.add_small(self.annot_ellipse_action, "annot_ellipse")
+        g.add_small(self.annot_line_action, "annot_line")
+        g.add_small(self.annot_arrow_action, "annot_arrow")
+        g = an.add_group("样式")
+        self._refresh_annot_color_icon()
+        g.add_large(self.annot_color_action)  # 图标带当前颜色，自己画
+        g.add_large(self.annot_width_action, "annot_width")
+        g = an.add_group("管理")
+        g.add_large(tb.select_action, "tool_select")
+        g.add_large(self.annot_delete_action, "annot_delete")
+
         pg = r.add_page("页面")
         g = pg.add_group("插入与删除")
         g.add_large(self.add_page_action, "page_add")
@@ -486,6 +541,10 @@ class MainWindow(QMainWindow):
         g.add_small(self.last_page_action, "page_next")
         g.add_small(self.goto_page_action, "search")
 
+        # 转换（PDF 转 Word/图片/文本、图片转 PDF、压缩、文字识别）
+        from .convert_ui import add_convert_ribbon_page
+        self.convert_actions = add_convert_ribbon_page(self, r)
+
         view = r.add_page("视图")
         g = view.add_group("缩放")
         g.add_large(self.actual_size_action, "actual_size")
@@ -494,6 +553,7 @@ class MainWindow(QMainWindow):
         g.add_small(self.zoom_in_action, "zoom_in")
         g.add_small(self.zoom_out_action, "zoom_out")
         g = view.add_group("窗口")
+        self._view_window_group = g
         g.add_large(self.toggle_thumbnails_action, "panel_left")
         g.add_large(self.toggle_properties_action, "panel_right")
         g.add_large(self.toggle_ribbon_action, "properties")
@@ -562,6 +622,7 @@ class MainWindow(QMainWindow):
         self.annotation_toolbar = AnnotationToolBar(self)
         self.annotation_toolbar.setObjectName("AnnotationToolBar")
         self.annotation_toolbar.hide()
+        self.annotation_toolbar.annotation_mode_changed.connect(self._on_annotation_toolbar_mode)
         self.form_toolbar = FormDesignerToolbar(self)
         self.form_toolbar.setObjectName("FormToolBar")
         self.form_toolbar.hide()
@@ -731,6 +792,8 @@ class MainWindow(QMainWindow):
 
     def _reset_document(self):
         """关闭当前文档并重置状态。"""
+        if getattr(self, "outline_panel", None) is not None:
+            self.outline_panel.clear()
         if self.autosaver:
             self.autosaver.stop()
             self.autosaver.cleanup()
@@ -776,6 +839,7 @@ class MainWindow(QMainWindow):
             self._start_autosave()
             self.canvas.set_document(self.document)
             self.thumbnails_widget.set_document(self.document, self.page_renderer)
+            self.outline_panel.set_document(self.document, self.bookmark_manager)
             self._update_title()
             self._update_actions_state()
             self._update_page_label()
@@ -826,6 +890,7 @@ class MainWindow(QMainWindow):
         self._start_autosave()
         self.canvas.set_document(self.document)
         self.thumbnails_widget.set_document(self.document, self.page_renderer)
+        self.outline_panel.set_document(self.document, self.bookmark_manager)
         self._page_signature = self._current_page_signature()
         RecentFilesManager.instance().add_file(file_path)
         self.document.modified = False
@@ -860,6 +925,7 @@ class MainWindow(QMainWindow):
         """保存后文档已从新文件重新载入：刷新画布、缩略图，清空撤销记录。"""
         self.canvas.set_document(self.document, keep_view=True)
         self.thumbnails_widget.set_document(self.document, self.page_renderer)
+        self.outline_panel.set_document(self.document, self.bookmark_manager)
         self._page_signature = self._current_page_signature()
         self.property_panel.clear_items()
         self.history.clear()
@@ -1130,6 +1196,157 @@ class MainWindow(QMainWindow):
                                          or self.canvas._format_source is not None):
             self.format_painter_action.setChecked(False)
             self.canvas.stop_format_painter()
+        for mode, act in self._annot_mode_actions.items():
+            if mode != keep and act.isChecked():
+                act.setChecked(False)
+        if keep not in self._annot_mode_actions and self.canvas._current_mode.startswith("annot_"):
+            self.canvas.set_annotation_mode(None)
+
+    # ------------------------------------------------------------------
+    # 批注
+    # ------------------------------------------------------------------
+    _ANNOT_SWATCHES = [
+        ("黄色", (1.0, 0.92, 0.23)), ("绿色", (0.30, 0.80, 0.35)),
+        ("蓝色", (0.13, 0.45, 0.95)), ("红色", (0.90, 0.20, 0.20)),
+        ("粉色", (0.95, 0.45, 0.70)), ("橙色", (1.0, 0.60, 0.10)),
+        ("紫色", (0.60, 0.35, 0.85)), ("黑色", (0.10, 0.10, 0.10)),
+    ]
+    _ANNOT_WIDTHS = [("细（1 磅）", 1.0), ("标准（1.5 磅）", 1.5), ("粗（3 磅）", 3.0), ("特粗（5 磅）", 5.0)]
+
+    @staticmethod
+    def _swatch_icon(rgb) -> QIcon:
+        from PyQt6.QtGui import QPixmap, QPainter, QColor
+        pm = QPixmap(16, 16)
+        pm.fill(Qt.GlobalColor.transparent)
+        p = QPainter(pm)
+        p.setPen(QColor(120, 120, 120))
+        p.setBrush(QColor.fromRgbF(*rgb))
+        p.drawRect(1, 1, 13, 13)
+        p.end()
+        return QIcon(pm)
+
+    def _build_annot_color_menu(self) -> QMenu:
+        menu = QMenu(self)
+        for name, rgb in self._ANNOT_SWATCHES:
+            act = menu.addAction(self._swatch_icon(rgb), name)
+            act.triggered.connect(lambda _c=False, c=rgb: self._set_annot_color(c))
+        menu.addSeparator()
+        _menu_action(menu, "其他颜色...", self._annot_pick_color)
+        return menu
+
+    def _build_annot_width_menu(self) -> QMenu:
+        from PyQt6.QtGui import QActionGroup
+        menu = QMenu(self)
+        group = QActionGroup(menu)
+        group.setExclusive(True)
+        for name, width in self._ANNOT_WIDTHS:
+            act = menu.addAction(name)
+            act.setCheckable(True)
+            act.setChecked(width == 1.5)
+            group.addAction(act)
+            act.triggered.connect(lambda _c=False, w=width: self._set_annot_width(w))
+        return menu
+
+    def _annot_target_mode(self) -> str:
+        mode = self.canvas._current_mode if hasattr(self, "canvas") else ""
+        return mode if mode in self._annot_mode_actions else self._annot_last_mode
+
+    def _refresh_annot_color_icon(self):
+        """颜色按钮的图标下方显示当前工具的颜色。"""
+        from PyQt6.QtGui import QPixmap, QPainter, QColor
+        rgb = (1.0, 0.92, 0.23)
+        if hasattr(self, "canvas"):
+            rgb = self.canvas.annot_color(self._annot_target_mode())
+        pm = QPixmap(32, 32)
+        pm.fill(Qt.GlobalColor.transparent)
+        p = QPainter(pm)
+        base = load_icon("annot_color").pixmap(26, 26)
+        if not base.isNull():
+            p.drawPixmap(3, 0, base)
+        p.fillRect(3, 27, 26, 4, QColor.fromRgbF(*rgb))
+        p.end()
+        self.annot_color_action.setIcon(QIcon(pm))
+
+    def _toggle_annot_mode(self, mode: str, checked: bool):
+        act = self._annot_mode_actions[mode]
+        if not checked:
+            if self.canvas._current_mode == mode:
+                self.canvas.set_annotation_mode(None)
+                self.main_toolbar.set_active_mode("select")
+            self.status.showMessage("已退出批注工具", 3000)
+            return
+        if self.document is None:
+            act.setChecked(False)
+            return
+        self.canvas._finish_inline_edit()
+        self._leave_other_modes(keep=mode)
+        self._annot_last_mode = mode
+        self.main_toolbar.set_active_mode("select")
+        self.canvas.set_annotation_mode(mode)
+        self._refresh_annot_color_icon()
+        self.status.showMessage(act.toolTip(), 6000)
+        self.canvas.setFocus()
+
+    def _on_annotation_toolbar_mode(self, mode: str):
+        """旧的批注工具条（默认隐藏）与功能区共用同一套模式。"""
+        act = self._annot_mode_actions.get(mode)
+        if act is not None:
+            act.setChecked(True)
+            self._toggle_annot_mode(mode, True)
+        else:
+            self.set_tool_mode("select")
+            self.canvas.set_annotation_mode(None)
+
+    def _set_annot_color(self, rgb):
+        rgb = tuple(float(c) for c in rgb[:3])
+        if self.canvas.selected_annotations():
+            n = self.canvas.apply_annotation_style(color=rgb)
+            self.status.showMessage(f"已修改 {n} 条批注的颜色" if n else "选中的批注颜色没有变化", 3000)
+            return
+        mode = self._annot_target_mode()
+        self.canvas.annot_colors[mode] = rgb
+        self._refresh_annot_color_icon()
+        self.status.showMessage(f"“{self._annot_mode_actions[mode].text()}”的颜色已更改", 3000)
+
+    def _annot_pick_color(self):
+        from PyQt6.QtGui import QColor
+        from PyQt6.QtWidgets import QColorDialog
+        sel = self.canvas.selected_annotations()
+        cur = sel[0].color if sel else self.canvas.annot_color(self._annot_target_mode())
+        color = QColorDialog.getColor(QColor.fromRgbF(*[float(c) for c in cur[:3]]), self, "批注颜色")
+        if color.isValid():
+            self._set_annot_color((color.redF(), color.greenF(), color.blueF()))
+
+    def _set_annot_width(self, width: float):
+        self.canvas.annot_line_width = float(width)
+        n = self.canvas.apply_annotation_style(line_width=float(width))
+        self.status.showMessage(f"线宽 {width:g} 磅" + (f"，已修改 {n} 条批注" if n else ""), 3000)
+
+    def _annot_delete(self):
+        if self.document is None:
+            return
+        if self.canvas.selected_annotations():
+            n = self.canvas.delete_annotations("selected")
+            self.status.showMessage(f"已删除 {n} 条批注" if n else "选中的批注已锁定，不能删除", 3000)
+            return
+        box = QMessageBox(self)
+        box.setWindowTitle("删除批注")
+        box.setIcon(QMessageBox.Icon.Question)
+        box.setText("没有选中批注。要删除哪些批注？")
+        box.setInformativeText("删除后可以用“撤销”恢复。")
+        page_btn = box.addButton("本页全部", QMessageBox.ButtonRole.AcceptRole)
+        all_btn = box.addButton("所有页面", QMessageBox.ButtonRole.AcceptRole)
+        box.addButton("取消", QMessageBox.ButtonRole.RejectRole)
+        box.exec()
+        clicked = box.clickedButton()
+        if clicked is page_btn:
+            scope = "page"
+        elif clicked is all_btn:
+            scope = "all"
+        else:
+            return
+        n = self.canvas.delete_annotations(scope)
+        self.status.showMessage(f"已删除 {n} 条批注" if n else "没有可删除的批注", 3000)
 
     # ------------------------------------------------------------------
     # 翻译
@@ -1347,7 +1564,10 @@ class MainWindow(QMainWindow):
                 self.document = merged
                 self._ensure_editors()
                 self.canvas.set_document(self.document)
+                self.thumbnails_widget.set_document(self.document, self.page_renderer)
+                self.outline_panel.set_document(self.document, self.bookmark_manager)
                 self._update_title()
+                self._update_actions_state()
             except Exception as e:
                 QMessageBox.critical(self, "合并失败", str(e))
 
@@ -1387,6 +1607,8 @@ class MainWindow(QMainWindow):
             self.measure_action.setChecked(False)
             self.box_translate_action.setChecked(False)
             self.format_painter_action.setChecked(False)
+            for act in self._annot_mode_actions.values():
+                act.setChecked(False)
 
     def _on_tool_mode_changed(self, mode: str):
         """工具栏模式切换 → 同步画布模式。"""
@@ -1634,6 +1856,8 @@ class MainWindow(QMainWindow):
 
     def _update_actions_state(self):
         has_doc = self.document is not None
+        from .convert_ui import set_convert_actions_enabled
+        set_convert_actions_enabled(getattr(self, "convert_actions", []), has_doc)
         has_multi = has_doc and self.document.page_count > 1
         self.save_action.setEnabled(has_doc)
         self.save_as_action.setEnabled(has_doc)
@@ -1664,6 +1888,14 @@ class MainWindow(QMainWindow):
         self.metadata_action.setEnabled(has_doc)
         self.security_action.setEnabled(has_doc)
         self.split_action.setEnabled(has_doc)
+        for act in list(self._annot_mode_actions.values()) + [
+                self.annot_color_action, self.annot_width_action, self.annot_delete_action]:
+            act.setEnabled(has_doc)
+        if not has_doc:
+            for act in self._annot_mode_actions.values():
+                act.setChecked(False)
+            if hasattr(self, "canvas") and self.canvas._current_mode.startswith("annot_"):
+                self.canvas.set_annotation_mode(None)
 
         can_undo = self.history.can_undo
         can_redo = self.history.can_redo
@@ -1741,6 +1973,7 @@ class MainWindow(QMainWindow):
         self._start_autosave()
         self.canvas.set_document(self.document)
         self.thumbnails_widget.set_document(self.document, self.page_renderer)
+        self.outline_panel.set_document(self.document, self.bookmark_manager)
         self._page_signature = self._current_page_signature()
         self._recovered_files = files
         self._update_title()

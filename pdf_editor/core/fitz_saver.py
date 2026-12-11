@@ -214,7 +214,12 @@ def apply_erasures(fpage: "fitz.Page", page) -> int:
     images: List[fitz.Rect] = []
     shapes: List[fitz.Rect] = []
     links: List[fitz.Rect] = []
+    annots: List[AnnotationItem] = []
     for item in items:
+        if isinstance(item, AnnotationItem):
+            # 批注不是页面内容，按“删掉原注释”处理，不能用涂抹区域
+            annots.append(item)
+            continue
         r = et.original_rect(item)
         if r is None:
             continue
@@ -233,6 +238,9 @@ def apply_erasures(fpage: "fitz.Page", page) -> int:
             links.append(rect)
 
     count = 0
+    # 0) 批注：先删原批注（redaction 本身也是一种批注，互不影响）
+    if annots:
+        count += _erase_annotations(fpage, annots)
     # 1) 文字：只删文字，图片和图形保持不动
     if texts:
         for rect in texts:
@@ -452,35 +460,107 @@ def _write_table(fpage: "fitz.Page", item: TableItem) -> None:
                                  fontsize=10, rotate=fpage.rotation)
 
 
+_LE_NONE = getattr(fitz, "PDF_ANNOT_LE_NONE", 0)
+_LE_OPEN_ARROW = getattr(fitz, "PDF_ANNOT_LE_OPEN_ARROW", 4)
+
+
 def _write_annotation(fpage: "fitz.Page", item: AnnotationItem) -> None:
-    rect = _derotate(fpage, _item_frect(item))
+    """把批注写成真正的 PDF 注释（阅读器里可以选中、查看说明、删除）。"""
     color = _rgb(item.color) or (1, 1, 0)
+    width = max(0.1, float(getattr(item, "line_width", 1.5) or 1.5))
     t = item.annotation_type
     annot = None
-    if t == AnnotationType.HIGHLIGHT:
-        annot = fpage.add_highlight_annot(rect)
-    elif t == AnnotationType.UNDERLINE:
-        annot = fpage.add_underline_annot(rect)
-    elif t == AnnotationType.STRIKEOUT:
-        annot = fpage.add_strikeout_annot(rect)
+    if t in (AnnotationType.HIGHLIGHT, AnnotationType.UNDERLINE, AnnotationType.STRIKEOUT):
+        # 每行文字一个四边形；四边形随页面旋转，下划线 / 删除线方向才正确
+        quads = [_derotate(fpage, _frect(q.x, q.y, q.width, q.height).quad)
+                 for q in item.page_quads() if q.width > 0 and q.height > 0]
+        if not quads:
+            return
+        if t == AnnotationType.HIGHLIGHT:
+            annot = fpage.add_highlight_annot(quads)
+        elif t == AnnotationType.UNDERLINE:
+            annot = fpage.add_underline_annot(quads)
+        else:
+            annot = fpage.add_strikeout_annot(quads)
     elif t == AnnotationType.NOTE:
-        annot = fpage.add_text_annot(rect.tl, item.note_text or "")
-    elif t == AnnotationType.FREEHAND:
         r = item.rect
-        stroke = [tuple(_derotate(fpage, fitz.Point(r.x + p.x, r.y + p.y))) for p in item.freehand_points]
-        if len(stroke) >= 2:
-            annot = fpage.add_ink_annot([stroke])
+        annot = fpage.add_text_annot(_derotate(fpage, fitz.Point(r.x, r.y)), item.note_text or "",
+                                     icon="Comment")
+    elif t == AnnotationType.FREEHAND:
+        strokes = [[tuple(_derotate(fpage, fitz.Point(p.x, p.y))) for p in s]
+                   for s in item.page_strokes()]
+        strokes = [s for s in strokes if len(s) >= 2]
+        if strokes:
+            annot = fpage.add_ink_annot(strokes)
+    elif t in (AnnotationType.RECTANGLE, AnnotationType.ELLIPSE):
+        rect = _derotate(fpage, _item_frect(item))
+        annot = fpage.add_rect_annot(rect) if t == AnnotationType.RECTANGLE else fpage.add_circle_annot(rect)
+    elif t in (AnnotationType.LINE, AnnotationType.ARROW):
+        pts = item.page_strokes()
+        if pts and len(pts[0]) >= 2:
+            p0, p1 = pts[0][0], pts[0][-1]
+            annot = fpage.add_line_annot(_derotate(fpage, fitz.Point(p0.x, p0.y)),
+                                         _derotate(fpage, fitz.Point(p1.x, p1.y)))
     if annot is None:
         return
     try:
-        annot.set_colors(stroke=color)
-        if t != AnnotationType.HIGHLIGHT and 0.0 < item.opacity < 1.0:
-            annot.set_opacity(item.opacity)
+        fill = None
+        if t in (AnnotationType.RECTANGLE, AnnotationType.ELLIPSE):
+            fill = _rgb(item.fill_color)
+        if fill is not None:
+            annot.set_colors(stroke=color, fill=fill)
+        else:
+            annot.set_colors(stroke=color)
+        if t in (AnnotationType.FREEHAND, AnnotationType.RECTANGLE, AnnotationType.ELLIPSE,
+                 AnnotationType.LINE, AnnotationType.ARROW):
+            annot.set_border(width=width)
+        if t == AnnotationType.ARROW:
+            annot.set_line_ends(_LE_NONE, _LE_OPEN_ARROW)
+        op = et.effective_opacity(item)
+        if 0.0 < op < 1.0:
+            annot.set_opacity(op)
+        info = {}
         if item.note_text and t != AnnotationType.NOTE:
-            annot.set_info(content=item.note_text)
+            info["content"] = item.note_text
+        if getattr(item, "author", ""):
+            info["title"] = item.author
+        if info:
+            annot.set_info(**info)
         annot.update()
     except Exception as e:
         logger.debug("设置批注属性失败: %s", e)
+
+
+def _erase_annotations(fpage: "fitz.Page", items: List[AnnotationItem]) -> int:
+    """删掉被改过 / 删除的原批注。按读入时记下的 (类型, 外框, 名称) 在这一页上找回它。"""
+    count = 0
+    for item in items:
+        sig = getattr(item, "_src_annot", None)
+        if not sig:
+            continue
+        code, box, name = sig
+        target = None
+        try:
+            for annot in fpage.annots():
+                if annot.type[0] != code:
+                    continue
+                r = annot.rect
+                if any(abs(a - b) > 0.6 for a, b in zip((r.x0, r.y0, r.x1, r.y1), box)):
+                    continue
+                if name:
+                    try:
+                        if ((annot.info or {}).get("id", "") or "") != name:
+                            continue
+                    except Exception:
+                        pass
+                target = annot
+                break
+            if target is not None:
+                fpage.delete_annot(target)
+                count += 1
+        except Exception:
+            logger.debug("删除原批注失败", exc_info=True)
+    return count
 
 
 def _write_link(fpage: "fitz.Page", item: LinkItem) -> None:
@@ -715,8 +795,22 @@ def build_output(document) -> "fitz.Document":
         if desired != fpage.rotation:
             fpage.set_rotation(desired)
 
-    # 书签：按新页码重新映射，指向已删除页面的书签会被去掉
-    if src_doc is not None:
+    # 书签：书签面板里的书签直接按输出页码写入（面板记的是页面对象，页序已是输出顺序）
+    provider = getattr(document, "_outline_provider", None)
+    nodes = None
+    if callable(provider):
+        try:
+            nodes = provider()
+        except Exception:
+            logger.exception("读取书签面板失败，改用原文件书签。")
+    if nodes is not None:
+        try:
+            from .outline_io import apply_outline
+            apply_outline(out, nodes)
+        except Exception:
+            logger.exception("写入书签失败，已跳过。")
+    # 否则按新页码重新映射原文件书签，指向已删除页面的书签会被去掉
+    elif src_doc is not None:
         try:
             toc = []
             for entry in src_doc.get_toc(simple=True):

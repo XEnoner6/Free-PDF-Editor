@@ -468,41 +468,8 @@ class PageRenderer:
     def _draw_annotation_item(
         self, painter: QPainter, item: AnnotationItem, zoom: float
     ) -> None:
-        """绘制注释覆盖。"""
-        w = item.rect.width * zoom
-        h = item.rect.height * zoom
-        rectf = QRectF(0, 0, w, h)
-
-        if item.annotation_type == AnnotationType.HIGHLIGHT:
-            r, g, b = item.color
-            painter.fillRect(rectf, QColor.fromRgbF(r, g, b, item.opacity))
-        elif item.annotation_type == AnnotationType.UNDERLINE:
-            pen = QPen(QColor.fromRgbF(*item.color))
-            pen.setWidthF(2 * zoom)
-            painter.setPen(pen)
-            painter.drawLine(QPointF(0, h), QPointF(w, h))
-        elif item.annotation_type == AnnotationType.STRIKEOUT:
-            pen = QPen(QColor.fromRgbF(*item.color))
-            pen.setWidthF(2 * zoom)
-            painter.setPen(pen)
-            painter.drawLine(QPointF(0, h / 2), QPointF(w, h / 2))
-        elif item.annotation_type == AnnotationType.NOTE:
-            # 便签图标
-            painter.setBrush(QColor.fromRgbF(*item.color, 0.8))
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.drawRect(rectf)
-            if item.note_text:
-                painter.setPen(QPen(Qt.GlobalColor.black))
-                painter.drawText(rectf, Qt.AlignmentFlag.AlignCenter, item.note_text[:20])
-        elif item.annotation_type == AnnotationType.FREEHAND:
-            pen = QPen(QColor.fromRgbF(*item.color))
-            pen.setWidthF(2 * zoom)
-            painter.setPen(pen)
-            pts = [QPointF(p.x * zoom, p.y * zoom) for p in item.freehand_points]
-            if len(pts) >= 2:
-                # 用折线近似
-                for i in range(len(pts) - 1):
-                    painter.drawLine(pts[i], pts[i + 1])
+        """绘制批注（坐标原点已在批注外框左上角）。外观尽量与保存后 PDF 阅读器里一致。"""
+        draw_annotation(painter, item, zoom)
 
     def _draw_form_field_item(
         self, painter: QPainter, item: FormFieldItem, zoom: float
@@ -642,3 +609,107 @@ class PageRenderer:
         buffer.open(QIODevice.OpenModeFlag.WriteOnly)
         qimg.save(buffer, "PNG")
         return buffer.data().data()  # 返回 bytes
+
+# ----------------------------------------------------------------------
+# 批注外观（画布和保存兜底共用）
+# ----------------------------------------------------------------------
+def _qcolor(rgb, alpha: float = 1.0) -> QColor:
+    try:
+        r, g, b = [max(0.0, min(1.0, float(c))) for c in rgb[:3]]
+    except Exception:
+        r, g, b = 1.0, 0.9, 0.2
+    return QColor.fromRgbF(r, g, b, alpha)
+
+
+def draw_annotation(painter: QPainter, item: AnnotationItem, zoom: float) -> None:
+    """在 painter 当前坐标系（原点 = 批注外框左上角，1pt = zoom 像素）里画出批注。"""
+    from PyQt6.QtGui import QPainterPath, QPolygonF
+    t = item.annotation_type
+    color = _qcolor(item.color)
+    width_pt = max(0.3, float(getattr(item, "line_width", 1.5) or 1.5))
+    w = item.rect.width * zoom
+    h = item.rect.height * zoom
+
+    if t == AnnotationType.HIGHLIGHT:
+        # 与 PDF 阅读器一致：正片叠底，不会盖住文字
+        painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Multiply)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(color)
+        for q in item.local_quads():
+            painter.drawRect(QRectF(q.x * zoom, q.y * zoom, q.width * zoom, q.height * zoom))
+        painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
+    elif t in (AnnotationType.UNDERLINE, AnnotationType.STRIKEOUT):
+        for q in item.local_quads():
+            thick = max(0.6, q.height / 14.0) * zoom
+            pen = QPen(color)
+            pen.setWidthF(max(1.0, thick))
+            painter.setPen(pen)
+            if t == AnnotationType.UNDERLINE:
+                y = (q.y + q.height) * zoom - thick
+            else:
+                y = (q.y + q.height * 0.55) * zoom
+            painter.drawLine(QPointF(q.x * zoom, y), QPointF((q.x + q.width) * zoom, y))
+    elif t == AnnotationType.NOTE:
+        # 便签图标：带折角的小方块 + 几道横线
+        size = min(w, h)
+        x0 = (w - size) / 2
+        y0 = (h - size) / 2
+        fold = size * 0.28
+        path = QPainterPath()
+        path.moveTo(x0, y0)
+        path.lineTo(x0 + size - fold, y0)
+        path.lineTo(x0 + size, y0 + fold)
+        path.lineTo(x0 + size, y0 + size)
+        path.lineTo(x0, y0 + size)
+        path.closeSubpath()
+        painter.setBrush(color)
+        painter.setPen(QPen(color.darker(160), max(1.0, 0.8 * zoom)))
+        painter.drawPath(path)
+        painter.setPen(QPen(color.darker(220), max(1.0, 0.8 * zoom)))
+        for i in range(3):
+            ly = y0 + size * (0.38 + i * 0.18)
+            painter.drawLine(QPointF(x0 + size * 0.2, ly), QPointF(x0 + size * 0.8, ly))
+    elif t == AnnotationType.FREEHAND:
+        pen = QPen(QBrush(color), max(1.0, width_pt * zoom), Qt.PenStyle.SolidLine,
+                   Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+        painter.setPen(pen)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        for stroke in item.local_strokes():
+            if len(stroke) >= 2:
+                painter.drawPolyline(QPolygonF([QPointF(p.x * zoom, p.y * zoom) for p in stroke]))
+    elif t in (AnnotationType.RECTANGLE, AnnotationType.ELLIPSE):
+        lw = width_pt * zoom
+        painter.setPen(QPen(QBrush(color), max(1.0, lw)))
+        if item.fill_color:
+            painter.setBrush(_qcolor(item.fill_color))
+        else:
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+        r = QRectF(lw / 2, lw / 2, max(1.0, w - lw), max(1.0, h - lw))
+        if t == AnnotationType.RECTANGLE:
+            painter.drawRect(r)
+        else:
+            painter.drawEllipse(r)
+    elif t in (AnnotationType.LINE, AnnotationType.ARROW):
+        strokes = item.local_strokes()
+        if not strokes or len(strokes[0]) < 2:
+            return
+        p0 = QPointF(strokes[0][0].x * zoom, strokes[0][0].y * zoom)
+        p1 = QPointF(strokes[0][-1].x * zoom, strokes[0][-1].y * zoom)
+        pen = QPen(QBrush(color), max(1.0, width_pt * zoom), Qt.PenStyle.SolidLine,
+                   Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+        painter.setPen(pen)
+        painter.drawLine(p0, p1)
+        if t == AnnotationType.ARROW:
+            draw_arrow_head(painter, p0, p1, max(6.0, width_pt * 4) * zoom)
+
+
+def draw_arrow_head(painter: QPainter, p0: QPointF, p1: QPointF, length: float) -> None:
+    """在 p1 处画一个开口箭头（两条斜线）。"""
+    import math
+    dx, dy = p1.x() - p0.x(), p1.y() - p0.y()
+    if abs(dx) < 1e-6 and abs(dy) < 1e-6:
+        return
+    ang = math.atan2(dy, dx)
+    for da in (math.radians(150), -math.radians(150)):
+        painter.drawLine(p1, QPointF(p1.x() + length * math.cos(ang + da),
+                                     p1.y() + length * math.sin(ang + da)))

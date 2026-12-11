@@ -12,12 +12,12 @@ from PyQt6.QtGui import QColor
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QFormLayout, QGroupBox, QLabel,
     QDoubleSpinBox, QSpinBox, QCheckBox, QComboBox, QPushButton,
-    QColorDialog, QScrollArea, QFrame,
+    QColorDialog, QScrollArea, QFrame, QInputDialog,
 )
 
 from ..core.content_items import (
     ContentItem, TextItem, ImageItem, ShapeItem, FormulaItem,
-    AnnotationItem, TextAlignment, ShapeType,
+    AnnotationItem, TextAlignment, ShapeType, AnnotationType,
 )
 from ..utils.geometry import Rect
 
@@ -37,6 +37,21 @@ ALIGNMENT_MAP = {
     TextAlignment.JUSTIFY: "两端对齐",
 }
 REVERSE_ALIGNMENT_MAP = {v: k for k, v in ALIGNMENT_MAP.items()}
+
+# 批注类型名称
+ANNOT_TYPE_NAMES = {
+    AnnotationType.HIGHLIGHT: "高亮",
+    AnnotationType.UNDERLINE: "下划线",
+    AnnotationType.STRIKEOUT: "删除线",
+    AnnotationType.NOTE: "注释",
+    AnnotationType.FREEHAND: "画笔",
+    AnnotationType.RECTANGLE: "矩形",
+    AnnotationType.ELLIPSE: "椭圆",
+    AnnotationType.LINE: "直线",
+    AnnotationType.ARROW: "箭头",
+}
+_ANNOT_WIDTH_TYPES = (AnnotationType.FREEHAND, AnnotationType.RECTANGLE, AnnotationType.ELLIPSE,
+                      AnnotationType.LINE, AnnotationType.ARROW)
 
 # 线型映射
 LINE_STYLES = ["solid", "dashed", "dotted"]
@@ -189,6 +204,27 @@ class PropertyPanel(QWidget):
         self._spin_formula_size.valueChanged.connect(self._on_formula_property_changed)
         self._form_layout.addWidget(self._group_formula)
 
+        # 批注属性组
+        self._group_annot = QGroupBox("批注")
+        annot_layout = QFormLayout(self._group_annot)
+        self._lbl_annot_type = QLabel()
+        self._btn_annot_color = QPushButton()
+        self._btn_annot_color.setFixedSize(24, 24)
+        self._btn_annot_color.clicked.connect(self._choose_annot_color)
+        self._spin_annot_width = self._create_double_spin(0.5, 20, 0.5, decimals=1)
+        self._spin_annot_width.valueChanged.connect(self._on_annot_width_changed)
+        self._lbl_annot_text = QLabel()
+        self._lbl_annot_text.setWordWrap(True)
+        self._lbl_annot_text.setStyleSheet("color:#555;")
+        self._btn_annot_text = QPushButton("编辑内容...")
+        self._btn_annot_text.clicked.connect(self._edit_annot_text)
+        annot_layout.addRow("类型:", self._lbl_annot_type)
+        annot_layout.addRow("颜色:", self._btn_annot_color)
+        annot_layout.addRow("线宽:", self._spin_annot_width)
+        annot_layout.addRow("内容:", self._lbl_annot_text)
+        annot_layout.addRow(self._btn_annot_text)
+        self._form_layout.addWidget(self._group_annot)
+
         # 底部弹簧
         self._form_layout.addStretch()
 
@@ -225,6 +261,8 @@ class PropertyPanel(QWidget):
         self._spin_h.setValue(item.rect.height)
         self._spin_rotation.setValue(item.rotation)
         self._spin_opacity.setValue(item.opacity)
+        # PDF 批注不能任意旋转
+        self._spin_rotation.setEnabled(not isinstance(item, AnnotationItem))
         self._group_general.setVisible(True)
 
         # 类型专属
@@ -240,6 +278,9 @@ class PropertyPanel(QWidget):
         elif isinstance(item, FormulaItem):
             self._populate_formula(item)
             self._group_formula.setVisible(True)
+        elif isinstance(item, AnnotationItem):
+            self._populate_annotation(item)
+            self._group_annot.setVisible(True)
         # 其他类型暂不显示额外属性（可扩展）
 
         self._ignore_updates = False
@@ -279,6 +320,52 @@ class PropertyPanel(QWidget):
         except ValueError:
             idx = 0
         self._combo_line_style.setCurrentIndex(idx)
+
+    def _populate_annotation(self, item: AnnotationItem):
+        self._lbl_annot_type.setText(ANNOT_TYPE_NAMES.get(item.annotation_type, "批注"))
+        self._set_color_button(self._btn_annot_color, item.color)
+        has_width = item.annotation_type in _ANNOT_WIDTH_TYPES
+        self._spin_annot_width.setEnabled(has_width)
+        self._spin_annot_width.setValue(float(item.line_width or 1.5))
+        text = item.note_text or ""
+        self._lbl_annot_text.setText(text[:120] + ("…" if len(text) > 120 else "") if text else "（无）")
+        locked = bool(item.locked)
+        for w in (self._btn_annot_color, self._btn_annot_text):
+            w.setEnabled(not locked)
+
+    def _current_annotation(self) -> Optional[AnnotationItem]:
+        if len(self._current_items) != 1:
+            return None
+        item = self._current_items[0]
+        return item if isinstance(item, AnnotationItem) else None
+
+    def _choose_annot_color(self):
+        item = self._current_annotation()
+        if item is None:
+            return
+        color = QColorDialog.getColor(QColor.fromRgbF(*[float(c) for c in item.color[:3]]), self, "批注颜色")
+        if color.isValid():
+            rgb = (color.redF(), color.greenF(), color.blueF())
+            self._set_color_button(self._btn_annot_color, rgb)
+            self.property_change_request.emit(item, "color", rgb)
+
+    def _on_annot_width_changed(self, value: float):
+        if self._ignore_updates:
+            return
+        item = self._current_annotation()
+        if item is None or item.annotation_type not in _ANNOT_WIDTH_TYPES:
+            return
+        if abs(float(item.line_width or 0) - value) > 1e-6:
+            self.property_change_request.emit(item, "line_width", float(value))
+
+    def _edit_annot_text(self):
+        item = self._current_annotation()
+        if item is None:
+            return
+        text, ok = QInputDialog.getMultiLineText(self, "批注内容", "内容：", item.note_text or "")
+        if ok and text != (item.note_text or ""):
+            self._lbl_annot_text.setText(text[:120] + ("…" if len(text) > 120 else "") if text else "（无）")
+            self.property_change_request.emit(item, "note_text", text)
 
     def _populate_formula(self, item: FormulaItem):
         self._spin_formula_size.setValue(item.font_size)
@@ -452,7 +539,7 @@ class PropertyPanel(QWidget):
         """隐藏所有属性组，重置提示。"""
         self._multi_label.setVisible(False)
         for group in [self._group_general, self._group_text, self._group_image,
-                      self._group_shape, self._group_formula]:
+                      self._group_shape, self._group_formula, self._group_annot]:
             group.setVisible(False)
 
     @staticmethod

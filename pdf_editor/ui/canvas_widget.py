@@ -16,14 +16,15 @@ from PyQt6.QtGui import (
 )
 from PyQt6.QtWidgets import (
     QWidget, QApplication, QScrollArea, QVBoxLayout, QInputDialog, QMenu,
-    QLineEdit, QScrollBar, QPlainTextEdit
+    QLineEdit, QScrollBar, QPlainTextEdit, QToolTip, QColorDialog
 )
 
 from ..core.document import Document
 from ..core.page import Page
 from ..core.content_items import (
     ContentItem, TextItem, ImageItem, ShapeItem, FormulaItem,
-    AnnotationItem, FormFieldItem, LinkItem, TableItem, TextAlignment
+    AnnotationItem, FormFieldItem, LinkItem, TableItem, TextAlignment,
+    AnnotationType, TEXT_MARKUP_TYPES,
 )
 from ..core.operators import CommandHistory
 from ..core.text_editor import TextEditor
@@ -49,6 +50,36 @@ ACTUAL_SIZE_ZOOM = 96.0 / 72.0
 
 
 SCROLLBAR_SIZE = 14
+
+# 批注工具：画布模式名 → 批注类型
+ANNOT_MODES = {
+    "annot_highlight": AnnotationType.HIGHLIGHT,
+    "annot_underline": AnnotationType.UNDERLINE,
+    "annot_strikeout": AnnotationType.STRIKEOUT,
+    "annot_note": AnnotationType.NOTE,
+    "annot_pen": AnnotationType.FREEHAND,
+    "annot_rect": AnnotationType.RECTANGLE,
+    "annot_ellipse": AnnotationType.ELLIPSE,
+    "annot_arrow": AnnotationType.ARROW,
+    "annot_line": AnnotationType.LINE,
+}
+
+# 各批注工具的默认颜色（与常见 PDF 阅读器习惯一致：高亮黄、下划线蓝、删除线和图形红）
+DEFAULT_ANNOT_COLORS = {
+    "annot_highlight": (1.0, 0.92, 0.23),
+    "annot_underline": (0.13, 0.45, 0.95),
+    "annot_strikeout": (0.90, 0.20, 0.20),
+    "annot_note": (1.0, 0.82, 0.20),
+    "annot_pen": (0.90, 0.20, 0.20),
+    "annot_rect": (0.90, 0.20, 0.20),
+    "annot_ellipse": (0.90, 0.20, 0.20),
+    "annot_arrow": (0.90, 0.20, 0.20),
+    "annot_line": (0.90, 0.20, 0.20),
+}
+
+# 这些批注有线宽（高亮 / 下划线 / 删除线 / 便签没有）
+_ANNOT_WIDTH_TYPES = (AnnotationType.FREEHAND, AnnotationType.RECTANGLE, AnnotationType.ELLIPSE,
+                      AnnotationType.LINE, AnnotationType.ARROW)
 
 
 class InlineTextEditor(QPlainTextEdit):
@@ -166,6 +197,10 @@ class CanvasWidget(QWidget):
         # 格式刷
         self._format_source: Optional[dict] = None
         self._format_sticky: bool = False
+        # 批注工具：拖动中的状态、各工具颜色、线宽
+        self._annot_drag: Optional[dict] = None
+        self.annot_colors: Dict[str, tuple] = dict(DEFAULT_ANNOT_COLORS)
+        self.annot_line_width: float = 1.5
 
         self.setMouseTracking(True)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
@@ -722,6 +757,7 @@ class CanvasWidget(QWidget):
         self._draw_selection_overlay(painter)
         self._draw_box_selection(painter)
         self._draw_capture_overlay(painter)
+        self._draw_annot_preview(painter)
 
     def _draw_selection_overlay(self, painter: QPainter):
         if not self._selection.has_selection:
@@ -860,12 +896,25 @@ class CanvasWidget(QWidget):
     def mouseDoubleClickEvent(self, event: QMouseEvent):
         if event.button() != Qt.MouseButton.LeftButton:
             return
+        if self._current_mode in ANNOT_MODES:
+            return
         idx, pos = self._to_page_coord(event.position())
         if self._document and 0 <= idx < len(self._document.pages):
             page = self._document.pages[idx]
             for item in reversed(page.content_items):
                 if item.visible and item.contains_point(pos):
-                    if isinstance(item, TextItem):
+                    if isinstance(item, AnnotationItem) and item.annotation_type in TEXT_MARKUP_TYPES:
+                        # 高亮等标记下面有文字时，双击照常改字；批注说明用右键菜单编辑
+                        under = next((t for t in reversed(page.content_items)
+                                      if isinstance(t, TextItem) and t.visible and t.contains_point(pos)), None)
+                        if under is not None:
+                            self._start_inline_edit(under)
+                        elif not item.locked:
+                            self.edit_annotation_text(item)
+                    elif isinstance(item, AnnotationItem):
+                        if not item.locked:
+                            self.edit_annotation_text(item)
+                    elif isinstance(item, TextItem):
                         self._start_inline_edit(item)  # WPS 风格：内联编辑
                     return
 
@@ -913,6 +962,8 @@ class CanvasWidget(QWidget):
                     self._start_create_link(page_pos, page)
                 elif self._current_mode == "measure":
                     self._add_measure_point(page_pos, idx)
+                elif self._current_mode in ANNOT_MODES:
+                    self._annot_press(page_pos, idx, page)
                 self.update_view()
 
     def mouseMoveEvent(self, event: QMouseEvent):
@@ -942,6 +993,10 @@ class CanvasWidget(QWidget):
             self.update_view()
             return
 
+        if self._annot_drag is not None:
+            self._annot_move(pos)
+            return
+
         self._update_hover_cursor(pos)
 
     _HANDLE_CURSORS = None
@@ -958,6 +1013,10 @@ class CanvasWidget(QWidget):
             return
         if self._current_mode == "format_painter":
             self.setCursor(self._painter_cursor())
+            return
+        if self._current_mode in ANNOT_MODES:
+            markup = ANNOT_MODES[self._current_mode] in TEXT_MARKUP_TYPES
+            self.setCursor(Qt.CursorShape.IBeamCursor if markup else Qt.CursorShape.CrossCursor)
             return
         if self._current_mode != "select":
             self.setCursor(Qt.CursorShape.ArrowCursor)
@@ -980,7 +1039,13 @@ class CanvasWidget(QWidget):
             for item in reversed(self._document.pages[idx].content_items):
                 if item.visible and item.contains_point(page_pos):
                     self.setCursor(Qt.CursorShape.ArrowCursor if item.locked else Qt.CursorShape.SizeAllCursor)
+                    # 鼠标停在批注上时显示它的说明文字（与常见 PDF 阅读器一样）
+                    if isinstance(item, AnnotationItem) and item.note_text:
+                        QToolTip.showText(self.mapToGlobal(pos.toPoint()), item.note_text[:500], self)
+                    else:
+                        QToolTip.hideText()
                     return
+        QToolTip.hideText()
         self.setCursor(Qt.CursorShape.ArrowCursor)
 
     def mouseReleaseEvent(self, event: QMouseEvent):
@@ -991,6 +1056,10 @@ class CanvasWidget(QWidget):
         if self._drag_active:
             self._handle_drag_release()
             self._drag_active = False
+            self.update_view()
+            return
+        if self._annot_drag is not None and event.button() == Qt.MouseButton.LeftButton:
+            self._annot_release()
             self.update_view()
             return
         if self._box_selecting:
@@ -1052,6 +1121,7 @@ class CanvasWidget(QWidget):
             if self._current_mode == "format_painter":
                 self.stop_format_painter()
                 return
+            self._annot_drag = None
             self._selection.clear_selection()
             self.selection_changed.emit()
             self._current_mode = "select"
@@ -1210,13 +1280,18 @@ class CanvasWidget(QWidget):
                 add("al_center", "居中", None, not locked, hit.alignment == TextAlignment.CENTER, al)
                 add("al_right", "右对齐", None, not locked, hit.alignment == TextAlignment.RIGHT, al)
                 add("al_justify", "两端对齐", None, not locked, hit.alignment == TextAlignment.JUSTIFY, al)
-            rot = menu.addMenu("旋转")
-            add("rot90", "顺时针旋转 90°", None, not locked, None, rot)
-            add("rot270", "逆时针旋转 90°", None, not locked, None, rot)
-            add("rot180", "旋转 180°", None, not locked, None, rot)
-            rot.addSeparator()
-            add("rot_custom", "指定角度...", None, not locked, None, rot)
-            add("rot_reset", "取消旋转", None, not locked and bool(hit.rotation), None, rot)
+            if isinstance(hit, AnnotationItem):
+                # 批注：编辑说明、改颜色；PDF 批注不支持任意旋转
+                add("annot_text", "编辑批注内容...", None, not locked)
+                add("annot_color", "批注颜色...", None, not locked)
+            else:
+                rot = menu.addMenu("旋转")
+                add("rot90", "顺时针旋转 90°", None, not locked, None, rot)
+                add("rot270", "逆时针旋转 90°", None, not locked, None, rot)
+                add("rot180", "旋转 180°", None, not locked, None, rot)
+                rot.addSeparator()
+                add("rot_custom", "指定角度...", None, not locked, None, rot)
+                add("rot_reset", "取消旋转", None, not locked and bool(hit.rotation), None, rot)
             layer = menu.addMenu("排列")
             add("front", "置于顶层", None, not locked, None, layer)
             add("forward", "上移一层", None, not locked, None, layer)
@@ -1255,6 +1330,12 @@ class CanvasWidget(QWidget):
             self._insert_image()
         elif key == "edit":
             self._start_inline_edit(hit)
+        elif key == "annot_text":
+            self.edit_annotation_text(hit)
+        elif key == "annot_color":
+            color = QColorDialog.getColor(QColor.fromRgbF(*[float(c) for c in hit.color[:3]]), self, "批注颜色")
+            if color.isValid():
+                self._set_props(hit, "批注颜色", color=(color.redF(), color.greenF(), color.blueF()))
         elif key == "bold":
             self._set_props(hit, "加粗", bold=not hit.bold)
         elif key == "italic":
@@ -1381,6 +1462,8 @@ class CanvasWidget(QWidget):
         handle = self._selection.hit_test_handle(page_pos, self._zoom)
         if handle is not None and self._selection.selected_items:
             item = self._selection.selected_items[0]
+            if handle == HandleRole.ROTATE and isinstance(item, AnnotationItem):
+                return  # PDF 批注不能任意旋转
             if not item.locked:
                 self._begin_drag(handle, item, page_pos, page_idx)
             return
@@ -1945,3 +2028,344 @@ class CanvasWidget(QWidget):
     def _mark_modified(self):
         if self._document:
             self._document.modified = True
+
+    # ── 批注工具（高亮 / 下划线 / 删除线 / 注释 / 画笔 / 图形） ──
+    def set_annotation_mode(self, mode: Optional[str]):
+        """切换到某个批注工具（ANNOT_MODES 里的名字）；传 None 退回选择。"""
+        self._annot_drag = None
+        if self._inline_editor is not None:
+            self._finish_inline_edit()
+        if mode in ANNOT_MODES:
+            self._current_mode = mode
+            if self._selection.selected_items:
+                self._selection.clear_selection()
+                self.selection_changed.emit()
+        elif self._current_mode in ANNOT_MODES:
+            self._current_mode = "select"
+        self.setCursor(Qt.CursorShape.ArrowCursor)
+        self.update_view()
+
+    def annot_color(self, mode: str) -> tuple:
+        return tuple(self.annot_colors.get(mode, (0.9, 0.2, 0.2)))
+
+    def _annot_engine(self):
+        from ..core.annotations import AnnotationEngine
+        return AnnotationEngine(self._document, self.history if self.history is not None else CommandHistory())
+
+    def _view_to_page(self, view_pos: QPointF, page_idx: int) -> Point:
+        """视口坐标 → 指定页面的页面坐标（拖动越过页面边界时仍按起始页计算）。"""
+        page = self._document.pages[page_idx]
+        pw = self._page_dims(page)[0]
+        ox, oy = getattr(page, '_render_origin', (0.0, 0.0))
+        px = (view_pos.x() - (self._page_x_offset(pw) - ox * self._zoom)) / self._zoom
+        py = (view_pos.y() - (self._page_y_offset(page_idx) * self._zoom - self._scroll_y)
+              + oy * self._zoom) / self._zoom
+        return Point(px, py)
+
+    def _annot_press(self, page_pos: Point, page_idx: int, page):
+        mode = self._current_mode
+        kind = ANNOT_MODES[mode]
+        if kind == AnnotationType.NOTE:
+            self._place_note(page_pos, page)
+            return
+        drag = {"mode": mode, "kind": kind, "page": page_idx, "start": page_pos,
+                "end": page_pos, "points": [page_pos], "rects": []}
+        if kind in TEXT_MARKUP_TYPES:
+            drag["chars"] = self._annot_text_chars(page)
+        self._annot_drag = drag
+
+    def _annot_move(self, view_pos: QPointF):
+        import math
+        d = self._annot_drag
+        if d is None or not self._document:
+            return
+        p = self._view_to_page(view_pos, d["page"])
+        kind = d["kind"]
+        s = d["start"]
+        shift = bool(QApplication.keyboardModifiers() & Qt.KeyboardModifier.ShiftModifier)
+        if shift and kind in (AnnotationType.RECTANGLE, AnnotationType.ELLIPSE):
+            # Shift：正方形 / 正圆
+            side = max(abs(p.x - s.x), abs(p.y - s.y))
+            p = Point(s.x + (side if p.x >= s.x else -side), s.y + (side if p.y >= s.y else -side))
+        elif shift and kind in (AnnotationType.LINE, AnnotationType.ARROW):
+            # Shift：按 45° 吸附
+            length = math.hypot(p.x - s.x, p.y - s.y)
+            ang = round(math.atan2(p.y - s.y, p.x - s.x) / (math.pi / 4)) * (math.pi / 4)
+            p = Point(s.x + length * math.cos(ang), s.y + length * math.sin(ang))
+        d["end"] = p
+        if kind == AnnotationType.FREEHAND:
+            last = d["points"][-1]
+            if (abs(p.x - last.x) + abs(p.y - last.y)) * self._zoom >= 1.5:
+                d["points"].append(p)
+        elif kind in TEXT_MARKUP_TYPES:
+            d["rects"] = self._markup_line_rects(d)
+        self.update()
+
+    def _annot_release(self):
+        import math
+        d = self._annot_drag
+        self._annot_drag = None
+        if d is None or not self._document or not (0 <= d["page"] < len(self._document.pages)):
+            return
+        page = self._document.pages[d["page"]]
+        kind = d["kind"]
+        color = self.annot_color(d["mode"])
+        eng = self._annot_engine()
+        s, e = d["start"], d["end"]
+        item = None
+        if kind in TEXT_MARKUP_TYPES:
+            if abs(e.x - s.x) + abs(e.y - s.y) < 2:
+                return
+            item = eng.add_text_markup(page, kind, self._markup_line_rects(d), color)
+            if item is None and self.main_window is not None:
+                self.main_window.statusBar().showMessage("这里没有选到文字", 3000)
+        elif kind == AnnotationType.FREEHAND:
+            pts = list(d["points"])
+            if pts[-1] is not e:
+                pts.append(e)
+            item = eng.add_freehand_page_points(page, pts, color=color, line_width=self.annot_line_width)
+        elif kind in (AnnotationType.RECTANGLE, AnnotationType.ELLIPSE):
+            if abs(e.x - s.x) < 3 or abs(e.y - s.y) < 3:
+                return
+            item = eng.add_shape(page, kind, s, e, color=color, line_width=self.annot_line_width)
+        elif kind in (AnnotationType.LINE, AnnotationType.ARROW):
+            if math.hypot(e.x - s.x, e.y - s.y) < 3:
+                return
+            item = eng.add_shape(page, kind, s, e, color=color, line_width=self.annot_line_width)
+        if item is not None:
+            self._page_images_dirty = True
+            self._mark_modified()
+
+    def _place_note(self, page_pos: Point, page):
+        """注释工具：在点击处放一个便签，并输入内容。"""
+        text, ok = QInputDialog.getMultiLineText(self, "添加注释", "注释内容：", "")
+        if not ok:
+            return
+        size = 20.0
+        rect = Rect(page_pos.x - size / 2, page_pos.y - size / 2, size, size)
+        self._annot_engine().add_note(page, rect, text, color=self.annot_color("annot_note"))
+        self._page_images_dirty = True
+        self._mark_modified()
+        self.update_view()
+
+    def edit_annotation_text(self, item: AnnotationItem):
+        """编辑批注的说明文字（便签的内容，或高亮等附带的说明）。可撤销。"""
+        label = "注释内容：" if item.annotation_type == AnnotationType.NOTE else "批注说明："
+        text, ok = QInputDialog.getMultiLineText(self, "批注内容", label, item.note_text or "")
+        if ok and text != (item.note_text or ""):
+            self._set_props(item, "编辑批注内容", note_text=text)
+            self.update_view()
+
+    def selected_annotations(self) -> List[AnnotationItem]:
+        return [it for it in self._selection.selected_items if isinstance(it, AnnotationItem)]
+
+    def delete_annotations(self, scope: str = "selected") -> int:
+        """删除批注。scope: selected（选中的）/ page（当前页全部）/ all（全部页面）。可撤销。"""
+        if not self._document:
+            return 0
+        targets = []
+        if scope == "selected":
+            for it in self.selected_annotations():
+                if it.locked:
+                    continue
+                for page in self._document.pages:
+                    if it in page.content_items:
+                        targets.append((page, it))
+                        break
+        else:
+            pages = [self.current_page] if scope == "page" else list(self._document.pages)
+            for page in pages:
+                if page is None:
+                    continue
+                targets.extend((page, it) for it in page.content_items
+                               if isinstance(it, AnnotationItem) and not it.locked)
+        n = self._annot_engine().delete_annotations(targets)
+        if n:
+            removed = {id(it) for _, it in targets}
+            keep = [it for it in self._selection.selected_items if id(it) not in removed]
+            if keep:
+                self._selection.select_items(keep)
+            else:
+                self._selection.clear_selection()
+            self.selection_changed.emit()
+            self._page_images_dirty = True
+            self._mark_modified()
+            self.update_view()
+        return n
+
+    def apply_annotation_style(self, **props) -> int:
+        """把颜色 / 线宽应用到选中的批注上（一步撤销）。返回改动的条数。"""
+        items = [it for it in self.selected_annotations() if not it.locked]
+        if "line_width" in props:
+            items = [it for it in items if it.annotation_type in _ANNOT_WIDTH_TYPES]
+        n = self._annot_engine().set_props(items, "批注样式", **props)
+        if n:
+            self._page_images_dirty = True
+            self._mark_modified()
+            self.selection_changed.emit()
+            self.update_view()
+        return n
+
+    def _annot_text_chars(self, page) -> list:
+        """页面文字的字符框，按阅读顺序：[(行号, x0, y0, x1, y1, 字符), ...]。
+        用原 PDF 的文字层（已抹掉改过的原文），再补上新加 / 改过的文字。"""
+        from ..core.fitz_saver import page_for_display
+        from ..core import edit_tracking as et
+        chars = []
+        line_no = 0
+        fpage = page_for_display(page)
+        if fpage is not None:
+            try:
+                raw = fpage.get_text("rawdict")
+            except Exception:
+                logger.debug("读取文字层失败", exc_info=True)
+                raw = {}
+            for block in raw.get("blocks", []):
+                if block.get("type") != 0:
+                    continue
+                for line in block.get("lines", []):
+                    for span in line.get("spans", []):
+                        for ch in span.get("chars", []):
+                            x0, y0, x1, y1 = ch.get("bbox", (0, 0, 0, 0))
+                            if x1 - x0 <= 0 or y1 - y0 <= 0:
+                                continue
+                            chars.append((line_no, x0, y0, x1, y1, ch.get("c", "")))
+                    line_no += 1
+        for it in page.content_items:
+            if not (isinstance(it, TextItem) and it.visible and it.text and not it.rotation):
+                continue
+            if et.is_original(it) and not et.is_dirty(it):
+                continue
+            lines = it.text.split("\n")
+            longest = max(len(ln) for ln in lines) or 1
+            cw = it.rect.width / longest
+            lh = it.rect.height / max(1, len(lines))
+            for i, ln in enumerate(lines):
+                y0 = it.rect.y + i * lh
+                for j, c in enumerate(ln):
+                    x0 = it.rect.x + j * cw
+                    chars.append((line_no, x0, y0, x0 + cw, y0 + lh, c))
+                line_no += 1
+        return chars
+
+    @staticmethod
+    def _markup_line_rects(drag: dict) -> List[Rect]:
+        """把拖动范围换成每一行文字的矩形。
+
+        起点和终点都落在文字行上时，像选文字一样从起点的字选到终点的字（可跨行）；
+        否则选中拖出的框里的字；一个字也没有时，直接用拖出的框。"""
+        chars = drag.get("chars") or []
+        s, e = drag["start"], drag["end"]
+
+        def hit(p):
+            best, best_d = None, 1e9
+            for i, c in enumerate(chars):
+                if c[2] <= p.y <= c[4]:
+                    dist = 0.0 if c[1] <= p.x <= c[3] else min(abs(p.x - c[1]), abs(p.x - c[3]))
+                    if dist < best_d:
+                        best, best_d = i, dist
+                        if dist == 0.0:
+                            break
+            # 拖到行尾以外、行首左侧的空白里，仍算这一行的末字 / 首字
+            return best if best_d <= 200 else None
+
+        selected = []
+        si, ei = hit(s), hit(e)
+        if si is not None and ei is not None:
+            if si > ei:
+                si, ei, s, e = ei, si, e, s
+            if si < ei:
+                c = chars[si]
+                if s.x > (c[1] + c[3]) / 2 and c[0] == chars[si + 1][0]:
+                    si += 1
+                c = chars[ei]
+                if e.x < (c[1] + c[3]) / 2 and c[0] == chars[ei - 1][0]:
+                    ei -= 1
+            selected = chars[si:ei + 1]
+        else:
+            x0, x1 = sorted((s.x, e.x))
+            y0, y1 = sorted((s.y, e.y))
+            selected = [c for c in chars
+                        if x0 <= (c[1] + c[3]) / 2 <= x1 and y0 <= (c[2] + c[4]) / 2 <= y1]
+
+        rects: List[Rect] = []
+        if selected:
+            groups: Dict[int, list] = {}
+            order = []
+            for c in selected:
+                if c[0] not in groups:
+                    groups[c[0]] = []
+                    order.append(c[0])
+                groups[c[0]].append(c)
+            for ln in order:
+                g = groups[ln]
+                # 去掉行首行尾的空格
+                while g and not g[0][5].strip():
+                    g = g[1:]
+                while g and not g[-1][5].strip():
+                    g = g[:-1]
+                if not g:
+                    continue
+                x0 = min(c[1] for c in g)
+                y0 = min(c[2] for c in g)
+                x1 = max(c[3] for c in g)
+                y1 = max(c[4] for c in g)
+                rects.append(Rect(x0, y0, x1 - x0, y1 - y0))
+        if not rects:
+            x0, x1 = sorted((s.x, e.x))
+            y0, y1 = sorted((s.y, e.y))
+            if x1 - x0 >= 3 and y1 - y0 >= 3:
+                rects.append(Rect(x0, y0, x1 - x0, y1 - y0))
+        return rects
+
+    def _draw_annot_preview(self, painter: QPainter):
+        """拖动批注工具时的实时预览。"""
+        d = self._annot_drag
+        if d is None or not self._document or not (0 <= d["page"] < len(self._document.pages)):
+            return
+        from PyQt6.QtGui import QPolygonF
+        from ..rendering.page_renderer import draw_arrow_head
+        idx = d["page"]
+        page = self._document.pages[idx]
+        pw = self._page_dims(page)[0]
+        ox, oy = getattr(page, '_render_origin', (0.0, 0.0))
+        painter.save()
+        painter.translate(self._page_x_offset(pw) - ox * self._zoom,
+                          self._page_y_offset(idx) * self._zoom - self._scroll_y - oy * self._zoom)
+        painter.scale(self._zoom, self._zoom)
+        color = QColor.fromRgbF(*[max(0.0, min(1.0, float(c))) for c in self.annot_color(d["mode"])])
+        kind = d["kind"]
+        s, e = d["start"], d["end"]
+        lw = max(0.5, float(self.annot_line_width))
+        pen = QPen(QBrush(color), lw, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap,
+                   Qt.PenJoinStyle.RoundJoin)
+        if kind in TEXT_MARKUP_TYPES:
+            for r in d.get("rects") or []:
+                if kind == AnnotationType.HIGHLIGHT:
+                    fill = QColor(color)
+                    fill.setAlphaF(0.45)
+                    painter.fillRect(QRectF(r.x, r.y, r.width, r.height), fill)
+                else:
+                    t = max(0.6, r.height / 14.0)
+                    painter.setPen(QPen(QBrush(color), t))
+                    y = r.y + r.height - t if kind == AnnotationType.UNDERLINE else r.y + r.height * 0.55
+                    painter.drawLine(QPointF(r.x, y), QPointF(r.x + r.width, y))
+        elif kind == AnnotationType.FREEHAND:
+            painter.setPen(pen)
+            pts = [QPointF(p.x, p.y) for p in d["points"]] + [QPointF(e.x, e.y)]
+            painter.drawPolyline(QPolygonF(pts))
+        elif kind in (AnnotationType.RECTANGLE, AnnotationType.ELLIPSE):
+            painter.setPen(pen)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            r = QRectF(min(s.x, e.x), min(s.y, e.y), abs(e.x - s.x), abs(e.y - s.y))
+            if kind == AnnotationType.RECTANGLE:
+                painter.drawRect(r)
+            else:
+                painter.drawEllipse(r)
+        elif kind in (AnnotationType.LINE, AnnotationType.ARROW):
+            painter.setPen(pen)
+            p0, p1 = QPointF(s.x, s.y), QPointF(e.x, e.y)
+            painter.drawLine(p0, p1)
+            if kind == AnnotationType.ARROW:
+                draw_arrow_head(painter, p0, p1, max(6.0, lw * 4))
+        painter.restore()

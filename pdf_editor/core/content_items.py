@@ -40,6 +40,15 @@ class AnnotationType(Enum):
     STRIKEOUT = "strikeout"
     NOTE = "note"
     FREEHAND = "freehand"
+    # 图形批注（对应 PDF 的 Square / Circle / Line 注释）
+    RECTANGLE = "rectangle"
+    ELLIPSE = "ellipse"
+    LINE = "line"
+    ARROW = "arrow"
+
+
+# 文字标记类批注（按文字行分段，每段一个四边形）
+TEXT_MARKUP_TYPES = (AnnotationType.HIGHLIGHT, AnnotationType.UNDERLINE, AnnotationType.STRIKEOUT)
 
 
 # ----------------------------------------------------------------------
@@ -429,16 +438,64 @@ class FormulaItem(ContentItem):
 # 注释项（高亮、下划线等）
 # ----------------------------------------------------------------------
 class AnnotationItem(ContentItem):
-    """代表文本标记注释（高亮、下划线、删除线）和便签笔记。"""
+    """代表文本标记注释（高亮、下划线、删除线）、便签、画笔和图形批注。
+
+    几何数据都相对 rect 左上角记录（单位 pt）：
+    - quads：文字标记每一行的矩形；
+    - freehand_points：画笔第一笔，或直线 / 箭头的起点和终点；
+    - strokes：画笔的其余笔画（从 PDF 读入的多笔墨迹）。
+    base_size 记录这些坐标对应的 rect 大小，拖动控制点改变大小后按比例缩放。
+    """
 
     def __init__(self, ann_type: AnnotationType = AnnotationType.HIGHLIGHT, **kwargs):
+        ann_type = kwargs.pop("annotation_type", ann_type)
         super().__init__(**kwargs)
         self.annotation_type: AnnotationType = ann_type
         self.color: Tuple[float, float, float] = kwargs.get("color", (1, 1, 0))  # 默认黄色高亮
-        # 如果是便签，存储文本内容
+        # 便签文本，或其它批注附带的说明文字
         self.note_text: str = kwargs.get("note_text", "")
         # 如果是自由画笔，存储路径点
         self.freehand_points: List[Point] = kwargs.get("freehand_points", [])
+        self.strokes: List[List[Point]] = kwargs.get("strokes", [])
+        self.quads: List[Rect] = kwargs.get("quads", [])
+        self.line_width: float = kwargs.get("line_width", 1.5)
+        self.fill_color: Optional[Tuple[float, float, float]] = kwargs.get("fill_color", None)
+        self.author: str = kwargs.get("author", "")
+        self.base_size: Optional[Tuple[float, float]] = kwargs.get("base_size", None)
+
+    # ── 几何换算 ──
+    def _scale(self) -> Tuple[float, float]:
+        if not self.base_size:
+            return 1.0, 1.0
+        bw, bh = self.base_size
+        sx = self._rect.width / bw if bw > 1e-6 else 1.0
+        sy = self._rect.height / bh if bh > 1e-6 else 1.0
+        return sx, sy
+
+    def local_strokes(self) -> List[List[Point]]:
+        """所有笔画（相对 rect 左上角、已按当前大小缩放）。"""
+        sx, sy = self._scale()
+        result = []
+        for stroke in [self.freehand_points] + list(self.strokes or []):
+            if stroke:
+                result.append([Point(p.x * sx, p.y * sy) for p in stroke])
+        return result
+
+    def page_strokes(self) -> List[List[Point]]:
+        """所有笔画（页面坐标）。"""
+        ox, oy = self._rect.x, self._rect.y
+        return [[Point(ox + p.x, oy + p.y) for p in s] for s in self.local_strokes()]
+
+    def local_quads(self) -> List[Rect]:
+        """文字标记的各行矩形（相对 rect 左上角）。没有分行数据时用整个 rect。"""
+        if not self.quads:
+            return [Rect(0, 0, self._rect.width, self._rect.height)]
+        sx, sy = self._scale()
+        return [Rect(q.x * sx, q.y * sy, q.width * sx, q.height * sy) for q in self.quads]
+
+    def page_quads(self) -> List[Rect]:
+        ox, oy = self._rect.x, self._rect.y
+        return [Rect(ox + q.x, oy + q.y, q.width, q.height) for q in self.local_quads()]
 
     def to_operators(self) -> List[str]:
         return []

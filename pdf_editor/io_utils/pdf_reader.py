@@ -81,6 +81,7 @@ def parse_page_content(
             _extract_shapes(page, fitz_page)
             _extract_links(page, fitz_page)
             _extract_form_fields(page, fitz_page)
+            _extract_annotations(page, fitz_page)
     except Exception as e:
         logger.exception("解析页面内容时出错: %s", e)
 
@@ -533,3 +534,170 @@ def _extract_form_fields(page: Page, fitz_page: fitz.Page) -> None:
 
     logger.debug("提取表单域完成，共添加 %d 个 FormFieldItem。",
                  len(page.get_items_of_type(FormFieldItem)))
+
+# ----------------------------------------------------------------------
+# 批注提取
+# ----------------------------------------------------------------------
+# PDF 注释类型编号（与 PyMuPDF 的 PDF_ANNOT_* 常量一致）
+_ANNOT_TEXT = getattr(fitz, "PDF_ANNOT_TEXT", 0)
+_ANNOT_LINE = getattr(fitz, "PDF_ANNOT_LINE", 3)
+_ANNOT_SQUARE = getattr(fitz, "PDF_ANNOT_SQUARE", 4)
+_ANNOT_CIRCLE = getattr(fitz, "PDF_ANNOT_CIRCLE", 5)
+_ANNOT_HIGHLIGHT = getattr(fitz, "PDF_ANNOT_HIGHLIGHT", 8)
+_ANNOT_UNDERLINE = getattr(fitz, "PDF_ANNOT_UNDERLINE", 9)
+_ANNOT_STRIKEOUT = getattr(fitz, "PDF_ANNOT_STRIKE_OUT", 11)
+_ANNOT_INK = getattr(fitz, "PDF_ANNOT_INK", 15)
+_ANNOT_HIDDEN = getattr(fitz, "PDF_ANNOT_IS_HIDDEN", 2)
+_ANNOT_LOCKED = getattr(fitz, "PDF_ANNOT_IS_LOCKED", 128)
+_LE_NONE = getattr(fitz, "PDF_ANNOT_LE_NONE", 0)
+
+_ANNOT_KINDS = {
+    _ANNOT_HIGHLIGHT: AnnotationType.HIGHLIGHT,
+    _ANNOT_UNDERLINE: AnnotationType.UNDERLINE,
+    _ANNOT_STRIKEOUT: AnnotationType.STRIKEOUT,
+    _ANNOT_TEXT: AnnotationType.NOTE,
+    _ANNOT_INK: AnnotationType.FREEHAND,
+    _ANNOT_SQUARE: AnnotationType.RECTANGLE,
+    _ANNOT_CIRCLE: AnnotationType.ELLIPSE,
+    _ANNOT_LINE: AnnotationType.LINE,
+}
+
+
+def annot_signature(annot) -> tuple:
+    """用来在复制出来的页面上重新找到同一条原批注：(类型编号, 外框, /NM 名称)。
+    外框用 annot.rect 原值（与保存时比对用的是同一套坐标）。"""
+    r = annot.rect
+    try:
+        name = (annot.info or {}).get("id", "") or ""
+    except Exception:
+        name = ""
+    return (annot.type[0], (round(r.x0, 2), round(r.y0, 2), round(r.x1, 2), round(r.y1, 2)), name)
+
+
+def _annot_rgb(values) -> Optional[Tuple[float, float, float]]:
+    """PDF 颜色数组（灰度 / RGB / CMYK）→ RGB 0~1。"""
+    if not values:
+        return None
+    v = [float(c) for c in values]
+    if len(v) == 1:
+        return (v[0], v[0], v[0])
+    if len(v) == 3:
+        return (v[0], v[1], v[2])
+    if len(v) == 4:
+        c, m, y, k = v
+        return ((1 - c) * (1 - k), (1 - m) * (1 - k), (1 - y) * (1 - k))
+    return None
+
+
+def _extract_annotations(page: Page, fitz_page: fitz.Page) -> None:
+    """把原文件里已有的高亮、下划线、删除线、便签、墨迹和图形批注读成 AnnotationItem。
+
+    读进来的批注与其它原始内容一样标记为“原始内容”：没改动时保存会原样保留
+    原文件里的那条批注（不会重复写入）；改过或删除时，保存会删掉原来那条，
+    再按新内容写一条（见 fitz_saver.apply_erasures）。
+    """
+    try:
+        annots = list(fitz_page.annots())
+    except Exception as e:
+        logger.warning("读取批注失败: %s", e)
+        return
+    # PyMuPDF 的批注坐标是未旋转页面坐标；页面上其它内容（get_text 等）
+    # 是按页面旋转后的坐标，这里统一换算过去
+    to_page = fitz_page.rotation_matrix if fitz_page.rotation else None
+
+    def conv_point(pt) -> Point:
+        p = fitz.Point(pt)
+        if to_page is not None:
+            p = p * to_page
+        return Point(p.x, p.y)
+
+    count = 0
+    for annot in annots:
+        try:
+            code = annot.type[0]
+            kind = _ANNOT_KINDS.get(code)
+            if kind is None:
+                continue
+            flags = int(getattr(annot, "flags", 0) or 0)
+            if flags & _ANNOT_HIDDEN:
+                continue
+            frect = fitz.Rect(annot.rect)
+            if to_page is not None:
+                frect = frect * to_page
+            frect.normalize()
+            rect = Rect(frect.x0, frect.y0, frect.width, frect.height)
+
+            colors = annot.colors or {}
+            color = _annot_rgb(colors.get("stroke")) or (1.0, 0.9, 0.2)
+            fill = _annot_rgb(colors.get("fill"))
+            try:
+                opacity = float(annot.opacity)
+            except Exception:
+                opacity = 1.0
+            if opacity < 0 or opacity > 1:
+                opacity = 1.0
+            border = getattr(annot, "border", None) or {}
+            width = float(border.get("width", 1.0) or 1.0)
+            if width <= 0:
+                width = 1.0
+            info = annot.info or {}
+
+            item = AnnotationItem(
+                kind,
+                rect=rect,
+                color=color,
+                fill_color=fill if kind in (AnnotationType.RECTANGLE, AnnotationType.ELLIPSE) else None,
+                note_text=info.get("content", "") or "",
+                author=info.get("title", "") or "",
+                opacity=opacity,
+                line_width=width,
+                base_size=(rect.width, rect.height),
+                locked=bool(flags & _ANNOT_LOCKED),
+            )
+
+            vertices = annot.vertices or []
+            if kind in (AnnotationType.HIGHLIGHT, AnnotationType.UNDERLINE, AnnotationType.STRIKEOUT):
+                # QuadPoints：每 4 个点一个四边形
+                pts = [conv_point(v) for v in vertices]
+                quads = []
+                for i in range(0, len(pts) - 3, 4):
+                    group = pts[i:i + 4]
+                    xs = [p.x for p in group]
+                    ys = [p.y for p in group]
+                    quads.append(Rect(min(xs) - rect.x, min(ys) - rect.y,
+                                      max(xs) - min(xs), max(ys) - min(ys)))
+                item.quads = quads
+            elif kind == AnnotationType.FREEHAND:
+                strokes = []
+                for stroke in vertices:
+                    pts = [conv_point(v) for v in stroke]
+                    strokes.append([Point(p.x - rect.x, p.y - rect.y) for p in pts])
+                strokes = [s for s in strokes if s]
+                if not strokes:
+                    continue
+                item.freehand_points = strokes[0]
+                item.strokes = strokes[1:]
+            elif kind == AnnotationType.LINE:
+                pts = [conv_point(v) for v in vertices][:2]
+                if len(pts) < 2:
+                    continue
+                item.freehand_points = [Point(p.x - rect.x, p.y - rect.y) for p in pts]
+                try:
+                    ends = annot.line_ends or (_LE_NONE, _LE_NONE)
+                    start_le, end_le = int(ends[0]), int(ends[1])
+                    if start_le != _LE_NONE or end_le != _LE_NONE:
+                        item.annotation_type = AnnotationType.ARROW
+                        if end_le == _LE_NONE:
+                            # 只有起点带箭头：调换方向，箭头统一画在终点
+                            item.freehand_points.reverse()
+                except Exception:
+                    pass
+
+            item._src_annot = annot_signature(annot)
+            page.add_item(item)
+            count += 1
+        except Exception as e:
+            logger.debug("处理批注时出错: %s", e)
+
+    if count:
+        logger.debug("提取批注完成，共添加 %d 个 AnnotationItem。", count)
