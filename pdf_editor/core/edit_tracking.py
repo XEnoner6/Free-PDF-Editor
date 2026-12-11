@@ -11,7 +11,8 @@
 
 from typing import Any, Dict, List, Optional, Tuple
 
-from .content_items import ContentItem, TextItem, ImageItem, ShapeItem, LinkItem, AnnotationItem
+from .content_items import (ContentItem, TextItem, ImageItem, ShapeItem, LinkItem, AnnotationItem,
+                            FormFieldItem)
 
 _ORIG_ATTR = "_orig_state"
 _ORIG_RECT_ATTR = "_orig_rect"
@@ -82,7 +83,23 @@ def snapshot(item: ContentItem) -> Dict[str, Any]:
             # 原批注保留原透明度，任何改动都算改过
             opacity=round(float(item.opacity), 3),
         )
+    elif isinstance(item, FormFieldItem):
+        state.update(form=form_state(item))
     return state
+
+
+def form_state(item) -> tuple:
+    """表单域的值和属性（填写 / 设计后与原来不同就算改过）。"""
+    return (
+        item.field_type, item.field_name or "", str(item.default_value if item.default_value is not None else ""),
+        tuple(getattr(item, "options", None) or ()), bool(getattr(item, "required", False)),
+        bool(getattr(item, "read_only", False)), bool(getattr(item, "multiline", False)),
+    )
+
+
+def is_form_original(item: ContentItem) -> bool:
+    """原文件里的表单域：保存时就地修改原 widget，不另写新的。"""
+    return isinstance(item, FormFieldItem) and is_original(item) and hasattr(item, "_src_widget")
 
 
 def mark_original(item: ContentItem) -> None:
@@ -171,4 +188,5 @@ __all__ = [
     "snapshot", "mark_original", "mark_page_originals", "is_original",
     "original_rect", "is_dirty", "needs_overlay", "effective_opacity",
     "needs_write", "erased_originals", "erase_signature", "has_edits",
+    "form_state", "is_form_original",
 ]

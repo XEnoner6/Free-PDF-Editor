@@ -419,6 +419,9 @@ class MainWindow(QMainWindow):
         from .reading_view_ui import create_reading_actions
         create_page_tool_actions(self)
         create_reading_actions(self)
+        # 签名（手写 / 输入 / 图片签名）与表单（填写、设计表单域、导出导入数据）
+        from .sign_form_ui import create_sign_form_actions
+        create_sign_form_actions(self)
 
         self.toggle_ribbon_action = QAction("折叠功能区", self)
         self.toggle_ribbon_action.setShortcut(QKeySequence("Ctrl+F1"))
@@ -524,9 +527,13 @@ class MainWindow(QMainWindow):
         self._refresh_annot_color_icon()
         g.add_large(self.annot_color_action)  # 图标带当前颜色，自己画
         g.add_large(self.annot_width_action, "annot_width")
+        from .sign_form_ui import add_sign_group, add_form_ribbon_page
+        add_sign_group(self, an)
         g = an.add_group("管理")
         g.add_large(tb.select_action, "tool_select")
         g.add_large(self.annot_delete_action, "annot_delete")
+
+        add_form_ribbon_page(self, r)
 
         pg = r.add_page("页面")
         g = pg.add_group("插入与删除")
@@ -773,6 +780,9 @@ class MainWindow(QMainWindow):
         self.canvas.format_painter_finished.connect(lambda: self.format_painter_action.setChecked(False))
         # ── 裁剪页面：框出区域后确认边距和范围 ──
         self.canvas.crop_box_drawn.connect(self._page_tools.on_crop_box_drawn)
+        # ── 放好签名 / 表单域后，功能区按钮复位 ──
+        self.canvas.place_finished.connect(self._sign_form.on_place_finished)
+        self.form_toolbar.field_type_selected.connect(self._sign_form.on_field_type_selected)
         # ── 恢复上次的阅读方式（单页 / 双页、连续阅读、护眼 / 夜间） ──
         self._reading_view.apply_saved_settings()
         self._global_hotkey = GlobalHotkey(SCREEN_HOTKEY, self._screen_translate)
@@ -1228,6 +1238,7 @@ class MainWindow(QMainWindow):
                 act.setChecked(False)
         if keep not in self._annot_mode_actions and self.canvas._current_mode.startswith("annot_"):
             self.canvas.set_annotation_mode(None)
+        self._sign_form.leave_modes(keep)
 
     # ------------------------------------------------------------------
     # 批注
@@ -1637,6 +1648,7 @@ class MainWindow(QMainWindow):
             self.format_painter_action.setChecked(False)
             for act in self._annot_mode_actions.values():
                 act.setChecked(False)
+            self._sign_form.uncheck_all()
 
     def _on_tool_mode_changed(self, mode: str):
         """工具栏模式切换 → 同步画布模式。"""
@@ -1680,7 +1692,11 @@ class MainWindow(QMainWindow):
         old_value = getattr(item, prop_name)
         if old_value == new_value:
             return
-        if prop_name in ("rect", "rotation"):
+        from ..core.content_items import FormFieldItem
+        if isinstance(item, FormFieldItem) and prop_name == "default_value" and self.form_editor:
+            # 填写走表单逻辑：同名的域一起改，单选按钮同组互斥
+            self.form_editor.fill(item, new_value)
+        elif prop_name in ("rect", "rotation"):
             from ..core.operators import SetGeometryCommand
             from ..utils.geometry import Rect
             r = item.rect
@@ -1935,6 +1951,7 @@ class MainWindow(QMainWindow):
                 act.setChecked(False)
             if hasattr(self, "canvas") and self.canvas._current_mode.startswith("annot_"):
                 self.canvas.set_annotation_mode(None)
+        self._sign_form.set_enabled(has_doc)
 
         can_undo = self.history.can_undo
         can_redo = self.history.can_redo

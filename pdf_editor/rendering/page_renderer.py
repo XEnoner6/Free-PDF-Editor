@@ -89,6 +89,8 @@ class PageRenderer:
         self.show_item_bounds: bool = False
         # 跟踪渲染原点偏移（当内容项超出 media_box 时）
         self._page_origin: tuple = (0.0, 0.0)
+        # 高亮显示表单域（WPS 式：可填写的区域加浅色底，必填的加红框）
+        self.highlight_form_fields: bool = True
 
     def render_page(self, page: Page, zoom: float = 1.0,
                     mode: Optional[str] = None) -> QImage:
@@ -170,6 +172,8 @@ class PageRenderer:
         try:
             # 将内容绘制偏移到渲染区域内
             self._draw_content_items(painter, page.content_items, zoom)
+            if self.highlight_form_fields:
+                self._draw_form_highlights(painter, page.content_items, zoom)
             # 仅绘制可见覆盖层项的边界（opacity>0.5），透明项不画虚线框
             self._draw_item_bounds(painter, page.content_items, zoom)
         finally:
@@ -473,17 +477,36 @@ class PageRenderer:
     def _draw_form_field_item(
         self, painter: QPainter, item: FormFieldItem, zoom: float
     ) -> None:
-        """绘制表单域占位符。"""
-        w = item.rect.width * zoom
-        h = item.rect.height * zoom
-        rectf = QRectF(0, 0, w, h)
-        pen = QPen(QColor(100, 100, 100))
-        pen.setStyle(Qt.PenStyle.DashLine)
-        painter.setPen(pen)
-        painter.setBrush(QColor(255, 255, 255, 100))
-        painter.drawRect(rectf)
-        painter.setPen(QPen(Qt.GlobalColor.black))
-        painter.drawText(rectf, Qt.AlignmentFlag.AlignCenter, f"[{item.field_type}]")
+        """画新加的或改过的表单域（坐标原点已在域的左上角）。外观接近保存后阅读器里的样子。"""
+        draw_form_field(painter, item, zoom)
+
+    def _draw_form_highlights(
+        self, painter: QPainter, items: List[ContentItem], zoom: float
+    ) -> None:
+        """高亮显示表单域：浅蓝色底；必填的域加红色边框。"""
+        fill = QColor(204, 215, 255, 90)
+        for item in items:
+            if not isinstance(item, FormFieldItem) or not item.visible:
+                continue
+            if item.field_type in ("signature", "button"):
+                continue
+            painter.save()
+            try:
+                self._apply_item_transform(painter, item, zoom)
+                painter.setOpacity(1.0)
+                r = QRectF(0, 0, item.rect.width * zoom, item.rect.height * zoom)
+                if item.field_type == "radio":
+                    painter.setPen(Qt.PenStyle.NoPen)
+                    painter.setBrush(fill)
+                    painter.drawEllipse(r)
+                else:
+                    painter.fillRect(r, fill)
+                if item.required:
+                    painter.setPen(QPen(QColor(220, 40, 40), max(1.0, zoom * 0.8)))
+                    painter.setBrush(Qt.BrushStyle.NoBrush)
+                    painter.drawRect(r.adjusted(0.5, 0.5, -0.5, -0.5))
+            finally:
+                painter.restore()
 
     def _draw_link_item(
         self, painter: QPainter, item: LinkItem, zoom: float
@@ -700,6 +723,93 @@ def draw_annotation(painter: QPainter, item: AnnotationItem, zoom: float) -> Non
         painter.drawLine(p0, p1)
         if t == AnnotationType.ARROW:
             draw_arrow_head(painter, p0, p1, max(6.0, width_pt * 4) * zoom)
+
+
+def draw_form_field(painter: QPainter, item: FormFieldItem, zoom: float) -> None:
+    """在 painter 当前坐标系（原点 = 域外框左上角，1pt = zoom 像素）里画表单域。"""
+    from PyQt6.QtGui import QPainterPath
+    from ..core import form_data
+    w = item.rect.width * zoom
+    h = item.rect.height * zoom
+    r = QRectF(0, 0, w, h)
+    border = QPen(QColor(110, 110, 110), max(1.0, zoom * 0.75))
+    ftype = item.field_type
+    if ftype in ("signature", "button"):
+        painter.setPen(QPen(QColor(120, 120, 120), 1, Qt.PenStyle.DashLine))
+        painter.setBrush(QColor(255, 255, 255, 120))
+        painter.drawRect(r)
+        painter.setPen(QColor(90, 90, 90))
+        painter.drawText(r, Qt.AlignmentFlag.AlignCenter,
+                         form_data.TYPE_LABELS.get(ftype, ftype))
+        return
+    if ftype == "radio":
+        side = min(w, h)
+        c = QRectF((w - side) / 2, (h - side) / 2, side, side)
+        painter.setPen(border)
+        painter.setBrush(QColor(255, 255, 255))
+        painter.drawEllipse(c.adjusted(0.5, 0.5, -0.5, -0.5))
+        if form_data.is_checked(item):
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(30, 30, 30))
+            d = side * 0.26
+            painter.drawEllipse(c.adjusted(d, d, -d, -d))
+        return
+    painter.setPen(border)
+    painter.setBrush(QColor(255, 255, 255))
+    painter.drawRect(r.adjusted(0.5, 0.5, -0.5, -0.5))
+    if ftype == "checkbox":
+        if form_data.is_checked(item):
+            path = QPainterPath()
+            path.moveTo(w * 0.2, h * 0.52)
+            path.lineTo(w * 0.42, h * 0.75)
+            path.lineTo(w * 0.8, h * 0.25)
+            pen = QPen(QColor(30, 30, 30), max(1.2, min(w, h) * 0.12),
+                       Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+            painter.setPen(pen)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawPath(path)
+        return
+    size_pt = float(item.font_size or 0) or max(6.0, min(12.0, item.rect.height * 0.62))
+    font = QFont()
+    font.setPixelSize(max(1, int(round(size_pt * zoom))))
+    painter.setFont(font)
+    painter.setPen(QColor(0, 0, 0))
+    pad = 2.0 * zoom
+    value = "" if item.default_value is None else str(item.default_value)
+    if ftype == "listbox":
+        line_h = size_pt * 1.25 * zoom
+        y = pad * 0.5
+        for opt in item.options or []:
+            if y + line_h > h + 0.5:
+                break
+            row = QRectF(0, y, w, line_h)
+            if opt == value:
+                painter.fillRect(row.adjusted(1, 0, -1, 0), QColor(153, 193, 241))
+            painter.drawText(row.adjusted(pad, 0, -pad, 0),
+                             int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft), opt)
+            y += line_h
+        return
+    text_rect = r.adjusted(pad, 0, -pad, 0)
+    if ftype == "combobox":
+        aw = min(h, w * 0.3)
+        text_rect.setRight(w - aw - pad)
+        painter.save()
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(90, 90, 90))
+        cx, cy, a = w - aw / 2, h / 2, aw * 0.18
+        from PyQt6.QtGui import QPolygonF
+        painter.drawPolygon(QPolygonF([QPointF(cx - a, cy - a * 0.5), QPointF(cx + a, cy - a * 0.5),
+                                       QPointF(cx, cy + a * 0.6)]))
+        painter.restore()
+    if not value:
+        return
+    if ftype == "text" and item.multiline:
+        flags = int(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft) | int(Qt.TextFlag.TextWordWrap)
+        painter.drawText(text_rect.adjusted(0, pad * 0.5, 0, 0), flags, value)
+    else:
+        fm = painter.fontMetrics()
+        shown = fm.elidedText(value.replace("\n", " "), Qt.TextElideMode.ElideRight, int(text_rect.width()))
+        painter.drawText(text_rect, int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft), shown)
 
 
 def draw_arrow_head(painter: QPainter, p0: QPointF, p1: QPointF, length: float) -> None:

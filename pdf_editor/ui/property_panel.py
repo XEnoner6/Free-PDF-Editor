@@ -12,12 +12,12 @@ from PyQt6.QtGui import QColor
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QFormLayout, QGroupBox, QLabel,
     QDoubleSpinBox, QSpinBox, QCheckBox, QComboBox, QPushButton,
-    QColorDialog, QScrollArea, QFrame, QInputDialog,
+    QColorDialog, QScrollArea, QFrame, QInputDialog, QLineEdit, QPlainTextEdit,
 )
 
 from ..core.content_items import (
     ContentItem, TextItem, ImageItem, ShapeItem, FormulaItem,
-    AnnotationItem, TextAlignment, ShapeType, AnnotationType,
+    AnnotationItem, TextAlignment, ShapeType, AnnotationType, FormFieldItem,
 )
 from ..utils.geometry import Rect
 
@@ -225,6 +225,48 @@ class PropertyPanel(QWidget):
         annot_layout.addRow(self._btn_annot_text)
         self._form_layout.addWidget(self._group_annot)
 
+        # 表单域属性组
+        self._group_field = QGroupBox("表单域")
+        fl = QFormLayout(self._group_field)
+        self._lbl_field_type = QLabel()
+        self._edit_field_name = QLineEdit()
+        self._edit_field_name.setToolTip("域名称：导出 / 导入表单数据时用它对应；同名的单选按钮为一组")
+        self._edit_field_name.editingFinished.connect(self._on_field_name_changed)
+        self._edit_field_value = QLineEdit()
+        self._edit_field_value.setToolTip("域里现在填的内容（也是打开文件时看到的默认值）")
+        self._edit_field_value.editingFinished.connect(self._on_field_value_changed)
+        self._chk_field_checked = QCheckBox("选中")
+        self._chk_field_checked.toggled.connect(self._on_field_checked_changed)
+        self._combo_field_value = QComboBox()
+        self._combo_field_value.currentIndexChanged.connect(self._on_field_choice_changed)
+        self._edit_field_options = QPlainTextEdit()
+        self._edit_field_options.setPlaceholderText("一行一个选项")
+        self._edit_field_options.setFixedHeight(80)
+        self._btn_field_options = QPushButton("应用选项")
+        self._btn_field_options.clicked.connect(self._on_field_options_apply)
+        self._edit_field_export = QLineEdit()
+        self._edit_field_export.setToolTip("选中时导出的值；同一组单选按钮里每个按钮的值应不同")
+        self._edit_field_export.editingFinished.connect(self._on_field_export_changed)
+        self._chk_field_required = QCheckBox("必填")
+        self._chk_field_readonly = QCheckBox("只读")
+        self._chk_field_multiline = QCheckBox("多行")
+        for chk, prop in ((self._chk_field_required, "required"), (self._chk_field_readonly, "read_only"),
+                          (self._chk_field_multiline, "multiline")):
+            chk.toggled.connect(lambda v, pr=prop: self._on_field_flag_changed(pr, v))
+        fl.addRow("类型:", self._lbl_field_type)
+        fl.addRow("名称:", self._edit_field_name)
+        fl.addRow("值:", self._edit_field_value)
+        fl.addRow("值:", self._combo_field_value)
+        fl.addRow("", self._chk_field_checked)
+        fl.addRow("导出值:", self._edit_field_export)
+        fl.addRow("选项:", self._edit_field_options)
+        fl.addRow("", self._btn_field_options)
+        fl.addRow("", self._chk_field_required)
+        fl.addRow("", self._chk_field_readonly)
+        fl.addRow("", self._chk_field_multiline)
+        self._field_layout = fl
+        self._form_layout.addWidget(self._group_field)
+
         # 底部弹簧
         self._form_layout.addStretch()
 
@@ -262,7 +304,7 @@ class PropertyPanel(QWidget):
         self._spin_rotation.setValue(item.rotation)
         self._spin_opacity.setValue(item.opacity)
         # PDF 批注不能任意旋转
-        self._spin_rotation.setEnabled(not isinstance(item, AnnotationItem))
+        self._spin_rotation.setEnabled(not isinstance(item, (AnnotationItem, FormFieldItem)))
         self._group_general.setVisible(True)
 
         # 类型专属
@@ -281,6 +323,9 @@ class PropertyPanel(QWidget):
         elif isinstance(item, AnnotationItem):
             self._populate_annotation(item)
             self._group_annot.setVisible(True)
+        elif isinstance(item, FormFieldItem):
+            self._populate_field(item)
+            self._group_field.setVisible(True)
         # 其他类型暂不显示额外属性（可扩展）
 
         self._ignore_updates = False
@@ -366,6 +411,102 @@ class PropertyPanel(QWidget):
         if ok and text != (item.note_text or ""):
             self._lbl_annot_text.setText(text[:120] + ("…" if len(text) > 120 else "") if text else "（无）")
             self.property_change_request.emit(item, "note_text", text)
+
+    # ── 表单域 ──
+    def _set_field_row(self, widget, visible: bool):
+        widget.setVisible(visible)
+        label = self._field_layout.labelForField(widget)
+        if label is not None:
+            label.setVisible(visible)
+
+    def _populate_field(self, item: FormFieldItem):
+        from ..core import form_data
+        from ..core import edit_tracking as et
+        ftype = item.field_type
+        self._lbl_field_type.setText(form_data.TYPE_LABELS.get(ftype, ftype))
+        self._edit_field_name.setText(item.field_name or "")
+        original = et.is_form_original(item)
+        # 原文件里的表单域保留原名称（导出数据、脚本都靠名称对应）
+        self._edit_field_name.setReadOnly(original)
+        self._edit_field_name.setToolTip("原文件里的表单域保留原名称" if original
+                                         else "域名称：导出 / 导入表单数据时用它对应；同名的单选按钮为一组")
+        value = "" if item.default_value is None else str(item.default_value)
+        is_text, is_check = ftype == "text", ftype in ("checkbox", "radio")
+        is_choice = ftype in ("combobox", "listbox")
+        fillable = is_text or is_check or is_choice
+        self._edit_field_value.setText(value)
+        self._chk_field_checked.setChecked(form_data.is_checked(item))
+        self._combo_field_value.clear()
+        self._combo_field_value.addItem("（空）", "")
+        for opt in item.options or []:
+            self._combo_field_value.addItem(opt, opt)
+        idx = self._combo_field_value.findData(value)
+        self._combo_field_value.setCurrentIndex(max(0, idx))
+        self._edit_field_options.setPlainText("\n".join(item.options or []))
+        self._edit_field_export.setText(item.on_state or "Yes")
+        self._edit_field_export.setReadOnly(original)
+        self._chk_field_required.setChecked(bool(item.required))
+        self._chk_field_readonly.setChecked(bool(item.read_only))
+        self._chk_field_multiline.setChecked(bool(item.multiline))
+        self._set_field_row(self._edit_field_value, is_text)
+        self._set_field_row(self._combo_field_value, is_choice)
+        self._set_field_row(self._chk_field_checked, is_check)
+        self._set_field_row(self._edit_field_export, is_check)
+        self._set_field_row(self._edit_field_options, is_choice)
+        self._set_field_row(self._btn_field_options, is_choice)
+        for w in (self._chk_field_required, self._chk_field_readonly):
+            self._set_field_row(w, fillable)
+        self._set_field_row(self._chk_field_multiline, is_text)
+
+    def _current_field(self) -> Optional[FormFieldItem]:
+        if self._ignore_updates or len(self._current_items) != 1:
+            return None
+        item = self._current_items[0]
+        return item if isinstance(item, FormFieldItem) else None
+
+    def _on_field_name_changed(self):
+        item = self._current_field()
+        name = self._edit_field_name.text().strip()
+        if item is not None and name and name != item.field_name and not self._edit_field_name.isReadOnly():
+            self.property_change_request.emit(item, "field_name", name)
+
+    def _on_field_value_changed(self):
+        item = self._current_field()
+        if item is not None and item.field_type == "text":
+            self.property_change_request.emit(item, "default_value", self._edit_field_value.text())
+
+    def _on_field_checked_changed(self, checked: bool):
+        from ..core import form_data
+        item = self._current_field()
+        if item is not None and item.field_type in ("checkbox", "radio"):
+            self.property_change_request.emit(item, "default_value", form_data.check_value(item, checked))
+
+    def _on_field_choice_changed(self, _index: int):
+        item = self._current_field()
+        if item is not None and item.field_type in ("combobox", "listbox"):
+            self.property_change_request.emit(item, "default_value", self._combo_field_value.currentData() or "")
+
+    def _on_field_options_apply(self):
+        from ..core import form_data
+        item = self._current_field()
+        if item is None:
+            return
+        opts = form_data.parse_options(self._edit_field_options.toPlainText())
+        self.property_change_request.emit(item, "options", opts)
+
+    def _on_field_export_changed(self):
+        item = self._current_field()
+        value = self._edit_field_export.text().strip()
+        if item is None or not value or value == item.on_state or self._edit_field_export.isReadOnly():
+            return
+        if value in ("Off", "off"):
+            return
+        self.property_change_request.emit(item, "on_state", value)
+
+    def _on_field_flag_changed(self, prop: str, value: bool):
+        item = self._current_field()
+        if item is not None:
+            self.property_change_request.emit(item, prop, bool(value))
 
     def _populate_formula(self, item: FormulaItem):
         self._spin_formula_size.setValue(item.font_size)
@@ -539,7 +680,7 @@ class PropertyPanel(QWidget):
         """隐藏所有属性组，重置提示。"""
         self._multi_label.setVisible(False)
         for group in [self._group_general, self._group_text, self._group_image,
-                      self._group_shape, self._group_formula, self._group_annot]:
+                      self._group_shape, self._group_formula, self._group_annot, self._group_field]:
             group.setVisible(False)
 
     @staticmethod

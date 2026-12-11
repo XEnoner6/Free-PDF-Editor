@@ -204,8 +204,12 @@ def _add_redact(fpage: "fitz.Page", rect: "fitz.Rect") -> None:
     fpage.add_redact_annot(_derotate(fpage, rect), fill=False, cross_out=False)
 
 
-def apply_erasures(fpage: "fitz.Page", page) -> int:
-    """在 fitz 页面上抹掉被修改 / 删除的原始内容，返回抹掉的数量。"""
+def apply_erasures(fpage: "fitz.Page", page, for_display: bool = False) -> int:
+    """在 fitz 页面上抹掉被修改 / 删除的原始内容，返回抹掉的数量。
+
+    for_display=True 用于编辑画面背景：改过的原表单域直接去掉，由画布按新值画出
+    （中文等值不依赖 PDF 内置字体也能正确显示）；保存时则就地修改原 widget。
+    """
     items = et.erased_originals(page)
     if not items:
         return 0
@@ -215,10 +219,15 @@ def apply_erasures(fpage: "fitz.Page", page) -> int:
     shapes: List[fitz.Rect] = []
     links: List[fitz.Rect] = []
     annots: List[AnnotationItem] = []
+    forms: List[FormFieldItem] = []
     for item in items:
         if isinstance(item, AnnotationItem):
             # 批注不是页面内容，按“删掉原注释”处理，不能用涂抹区域
             annots.append(item)
+            continue
+        if isinstance(item, FormFieldItem):
+            # 表单域也是批注（widget）：就地改值 / 位置，删除的才删掉
+            forms.append(item)
             continue
         r = et.original_rect(item)
         if r is None:
@@ -241,6 +250,9 @@ def apply_erasures(fpage: "fitz.Page", page) -> int:
     # 0) 批注：先删原批注（redaction 本身也是一种批注，互不影响）
     if annots:
         count += _erase_annotations(fpage, annots)
+    # 0.5) 原表单域：保存时就地改值 / 移动，删除的删掉；编辑画面背景里改过的也先去掉
+    if forms:
+        count += sync_form_fields(fpage, page, forms, remove_changed=for_display)
     # 1) 文字：只删文字，图片和图形保持不动
     if texts:
         for rect in texts:
@@ -571,23 +583,161 @@ def _write_link(fpage: "fitz.Page", item: LinkItem) -> None:
         fpage.insert_link({"kind": fitz.LINK_GOTO, "from": rect, "page": int(item.page_link)})
 
 
+# ----------------------------------------------------------------------
+# 表单域（AcroForm widget）
+# ----------------------------------------------------------------------
+_WIDGET_TYPES = {
+    "text": getattr(fitz, "PDF_WIDGET_TYPE_TEXT", 7),
+    "checkbox": getattr(fitz, "PDF_WIDGET_TYPE_CHECKBOX", 2),
+    "radio": getattr(fitz, "PDF_WIDGET_TYPE_RADIOBUTTON", 5),
+    "combobox": getattr(fitz, "PDF_WIDGET_TYPE_COMBOBOX", 3),
+    "listbox": getattr(fitz, "PDF_WIDGET_TYPE_LISTBOX", 4),
+}
+_FIELD_READ_ONLY = getattr(fitz, "PDF_FIELD_IS_READ_ONLY", 1)
+_FIELD_REQUIRED = getattr(fitz, "PDF_FIELD_IS_REQUIRED", 2)
+_TX_MULTILINE = getattr(fitz, "PDF_TX_FIELD_IS_MULTILINE", 4096)
+
+
+def _field_flags(item: FormFieldItem, old: int = 0) -> int:
+    flags = int(old or 0) & ~(_FIELD_READ_ONLY | _FIELD_REQUIRED)
+    if item.read_only:
+        flags |= _FIELD_READ_ONLY
+    if item.required:
+        flags |= _FIELD_REQUIRED
+    if item.field_type == "text":
+        flags = (flags | _TX_MULTILINE) if item.multiline else (flags & ~_TX_MULTILINE)
+    return flags
+
+
+def _is_checked(item: FormFieldItem) -> bool:
+    from .form_data import is_checked
+    return is_checked(item)
+
+
+def _set_widget_value(widget, item: FormFieldItem) -> None:
+    if item.field_type in ("checkbox", "radio"):
+        # PyMuPDF：True / False 设勾选状态（True 即该按钮自己的导出值）
+        widget.field_value = bool(_is_checked(item))
+    elif item.field_type in ("text", "combobox", "listbox"):
+        widget.field_value = "" if item.default_value is None else str(item.default_value)
+
+
+def _mark_need_appearances(fpage: "fitz.Page") -> None:
+    """有表单值改动时让阅读器按值重新生成外观（中文等内置字体没有的字也能正常显示）。"""
+    try:
+        fpage.parent._pdfedit_form_changed = True
+    except Exception:
+        pass
+
+
+def _find_widget(widgets, sig) -> Optional[object]:
+    code, name, box = sig
+    for w in widgets:
+        try:
+            if int(w.field_type) != code or (w.field_name or "") != name:
+                continue
+            r = w.rect
+            if all(abs(a - b) <= 0.6 for a, b in zip((r.x0, r.y0, r.x1, r.y1), box)):
+                return w
+        except Exception:
+            continue
+    return None
+
+
+def sync_form_fields(fpage: "fitz.Page", page, items: List[FormFieldItem],
+                     remove_changed: bool = False) -> int:
+    """把改过 / 删除的原表单域同步到 fpage 上原来的 widget。
+
+    原 widget 就地修改（名称、类型、外观样式、脚本等都保留），不会重复添加；
+    删除或隐藏的域删掉原 widget。单选按钮先处理取消的，再处理选中的，
+    避免后改的“取消”把整组的值清掉。
+    """
+    current = {id(it) for it in page.content_items}
+    try:
+        widgets = list(fpage.widgets())
+    except Exception:
+        logger.debug("读取表单域失败", exc_info=True)
+        return 0
+    deletes, updates = [], []
+    for item in items:
+        sig = getattr(item, "_src_widget", None)
+        if not sig:
+            continue
+        w = _find_widget(widgets, sig)
+        if w is None:
+            logger.debug("没有找到原表单域 %s", sig)
+            continue
+        if remove_changed or id(item) not in current or not item.visible:
+            deletes.append(w)
+        else:
+            updates.append((item, w))
+    count = 0
+    for w in deletes:
+        try:
+            fpage.delete_widget(w)
+            count += 1
+        except Exception:
+            logger.debug("删除原表单域失败", exc_info=True)
+    updates.sort(key=lambda iw: 1 if (iw[0].field_type == "radio" and _is_checked(iw[0])) else 0)
+    for item, w in updates:
+        try:
+            orig = et.original_rect(item)
+            r = item.rect
+            if orig is None or any(abs(a - b) > 0.01 for a, b in zip(orig, (r.x, r.y, r.width, r.height))):
+                nr = _derotate(fpage, _item_frect(item))
+                nr.normalize()
+                w.rect = nr
+            if item.field_type in ("combobox", "listbox"):
+                opts = list(item.options or [])
+                if opts and opts != _plain_choices(w):
+                    w.choice_values = opts
+            w.field_flags = _field_flags(item, getattr(w, "field_flags", 0))
+            _set_widget_value(w, item)
+            w.update()
+            _mark_need_appearances(fpage)
+            count += 1
+        except Exception:
+            logger.exception("修改原表单域 %s 失败", item.field_name)
+    return count
+
+
+def _plain_choices(widget) -> List[str]:
+    out = []
+    for v in (getattr(widget, "choice_values", None) or []):
+        if isinstance(v, (list, tuple)):
+            v = v[-1] if v else ""
+        out.append(str(v))
+    return out
+
+
 def _write_form_field(fpage: "fitz.Page", item: FormFieldItem) -> None:
-    kinds = {
-        "text": getattr(fitz, "PDF_WIDGET_TYPE_TEXT", 7),
-        "checkbox": getattr(fitz, "PDF_WIDGET_TYPE_CHECKBOX", 2),
-        "radio": getattr(fitz, "PDF_WIDGET_TYPE_RADIOBUTTON", 5),
-    }
-    kind = kinds.get(item.field_type)
+    """新加的表单域写成真正的 AcroForm widget。原文件里的域由 sync_form_fields 就地修改。"""
+    if et.is_form_original(item):
+        return
+    kind = _WIDGET_TYPES.get(item.field_type)
     if kind is None:
         logger.info("暂不支持写入 %s 类型的表单域，已跳过。", item.field_type)
         return
     widget = fitz.Widget()
     widget.field_type = kind
-    widget.rect = _derotate(fpage, _item_frect(item))
+    rect = _derotate(fpage, _item_frect(item))
+    rect.normalize()
+    widget.rect = rect
     widget.field_name = item.field_name or f"field_{id(item)}"
-    if item.field_type == "text":
-        widget.field_value = item.default_value or ""
+    widget.field_flags = _field_flags(item)
+    widget.border_color = (0.45, 0.45, 0.45)
+    widget.border_width = 1
+    if item.tooltip:
+        widget.field_label = item.tooltip
+    if item.field_type in ("text", "combobox", "listbox"):
+        widget.text_font = "Helv"
+        widget.text_fontsize = float(item.font_size or 0)
+        widget.text_color = (0, 0, 0)
+    if item.field_type in ("combobox", "listbox"):
+        widget.choice_values = list(item.options or [])
+    _set_widget_value(widget, item)
     fpage.add_widget(widget)
+    _mark_need_appearances(fpage)
 
 
 def _write_raster(fpage: "fitz.Page", item: ContentItem) -> None:
@@ -656,7 +806,7 @@ def page_for_display(page) -> Optional["fitz.Page"]:
         tmp = fitz.open()
         tmp.insert_pdf(src.parent, from_page=src.number, to_page=src.number)
         fp = tmp[0]
-        apply_erasures(fp, page)
+        apply_erasures(fp, page, for_display=True)
         page._display_cache = (sig, tmp, fp, src)
         return fp
     except Exception:
@@ -864,6 +1014,12 @@ def build_output(document) -> "fitz.Document":
                 out.set_toc(fixed)
         except Exception:
             logger.exception("复制书签失败，已跳过。")
+
+    if getattr(out, "_pdfedit_form_changed", False):
+        try:
+            out.need_appearances(True)
+        except Exception:
+            logger.debug("设置 NeedAppearances 失败", exc_info=True)
 
     if getattr(out, "_pdfedit_full_fonts", False):
         try:

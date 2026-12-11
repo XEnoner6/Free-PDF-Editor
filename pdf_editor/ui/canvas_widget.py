@@ -79,6 +79,18 @@ DEFAULT_ANNOT_COLORS = {
     "annot_line": (0.90, 0.20, 0.20),
 }
 
+# 表单工具：画布模式名 → 表单域类型（拖出或单击放置新表单域）
+FORM_TOOL_MODES = {
+    "form_text": "text",
+    "form_checkbox": "checkbox",
+    "form_radio": "radio",
+    "form_combobox": "combobox",
+    "form_listbox": "listbox",
+}
+# 放置手写签名
+SIGN_PLACE_MODE = "sign_place"
+PLACE_MODES = tuple(FORM_TOOL_MODES) + (SIGN_PLACE_MODE,)
+
 # 这些批注有线宽（高亮 / 下划线 / 删除线 / 便签没有）
 _ANNOT_WIDTH_TYPES = (AnnotationType.FREEHAND, AnnotationType.RECTANGLE, AnnotationType.ELLIPSE,
                       AnnotationType.LINE, AnnotationType.ARROW)
@@ -126,6 +138,57 @@ class InlineTextEditor(QPlainTextEdit):
         (self.committed if ok else self.cancelled).emit()
 
 
+class FieldTextEdit(InlineTextEditor):
+    """填写多行文本域：大小固定、自动换行；Enter 确认，Shift+Enter 换行，Esc 取消。"""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.textChanged.disconnect(self._fit_to_text)
+        self.setLineWrapMode(QPlainTextEdit.LineWrapMode.WidgetWidth)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+
+    def _finish(self, ok: bool, go_next: bool = False):
+        super()._finish(ok)
+
+
+class FieldLineEdit(QLineEdit):
+    """填写单行文本域用的输入框：Enter 确认，Tab 确认并跳到下一个域，Esc 取消。"""
+    committed = pyqtSignal(bool)   # 参数：是否跳到下一个域
+    cancelled = pyqtSignal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._done = False
+
+    def event(self, ev):
+        # Tab 默认会切换焦点，这里拦下来当作“下一个域”
+        if ev.type() == ev.Type.KeyPress and ev.key() in (Qt.Key.Key_Tab, Qt.Key.Key_Backtab):
+            self._finish(True, ev.key() == Qt.Key.Key_Tab)
+            return True
+        return super().event(ev)
+
+    def keyPressEvent(self, event):
+        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            self._finish(True, False)
+        elif event.key() == Qt.Key.Key_Escape:
+            self._finish(False, False)
+        else:
+            super().keyPressEvent(event)
+
+    def focusOutEvent(self, event):
+        super().focusOutEvent(event)
+        self._finish(True, False)
+
+    def _finish(self, ok: bool, go_next: bool):
+        if self._done:
+            return
+        self._done = True
+        if ok:
+            self.committed.emit(go_next)
+        else:
+            self.cancelled.emit()
+
+
 class CanvasWidget(QWidget):
     """PDF 连续页面画布，支持编辑与预览。"""
 
@@ -138,6 +201,8 @@ class CanvasWidget(QWidget):
     format_painter_finished = pyqtSignal()
     # 裁剪页面：在第几页框出了要保留的区域 → (页面索引, 显示方向的上右下左边距（磅）)
     crop_box_drawn = pyqtSignal(int, object)
+    # 放好了一个签名或新表单域（工具用一次就回到选择）
+    place_finished = pyqtSignal()
 
     def __init__(self, main_window=None, parent=None):
         super().__init__(parent)
@@ -205,6 +270,15 @@ class CanvasWidget(QWidget):
         self._annot_drag: Optional[dict] = None
         self.annot_colors: Dict[str, tuple] = dict(DEFAULT_ANNOT_COLORS)
         self.annot_line_width: float = 1.5
+        # 签名 / 表单：放置时拖出的框、要放的签名图片、鼠标位置（预览用）
+        self._place_drag: Optional[dict] = None
+        self._sign_png: Optional[bytes] = None
+        self._sign_image: Optional[QImage] = None
+        self._sign_hover: Optional[Tuple[int, Point]] = None
+        # 编辑表单域（设计）：开着时表单域像普通对象一样选中、移动；关着时单击就是填写
+        self.form_design: bool = False
+        self._fill_editor = None
+        self._fill_item: Optional[FormFieldItem] = None
 
         # 阅读方式（WPS 式）：每行几页、是否连续滚动；页面着色（护眼 / 夜间，只影响显示）
         self._columns: int = 1
@@ -299,7 +373,9 @@ class CanvasWidget(QWidget):
         self.update_view()
 
     def _finish_inline_edit(self):
-        """提交就地编辑（没有正在编辑的文字时什么也不做）。"""
+        """提交就地编辑（没有正在编辑的文字时什么也不做）。正在填写的表单域一并提交。"""
+        if self._fill_editor is not None:
+            self._fill_editor._finish(True, False)
         if not self._inline_editor or not self._editing_text_item:
             return
         item, is_new = self._editing_text_item, self._editing_is_new
@@ -354,6 +430,8 @@ class CanvasWidget(QWidget):
         """设置要显示的文档。keep_view=True 时保留缩放和滚动位置（保存后重新载入用）。"""
         if self._inline_editor is not None:
             self._close_inline_editor()
+        self._close_fill_editor()
+        self._place_drag = None
         self._document = document
         self._page_images_dirty = True
         self._cached_images.clear()
@@ -888,6 +966,7 @@ class CanvasWidget(QWidget):
         self._draw_box_selection(painter)
         self._draw_capture_overlay(painter)
         self._draw_annot_preview(painter)
+        self._draw_place_preview(painter)
 
     def _draw_selection_overlay(self, painter: QPainter):
         if not self._selection.has_selection:
@@ -1033,7 +1112,7 @@ class CanvasWidget(QWidget):
     def mousePressEvent(self, event: QMouseEvent):
         pos = event.position()
         self.setFocus()
-        if self._inline_editor:
+        if self._inline_editor or self._fill_editor is not None:
             self._finish_inline_edit()
         if event.button() == Qt.MouseButton.MiddleButton:
             self._panning = True
@@ -1082,6 +1161,8 @@ class CanvasWidget(QWidget):
                     self._add_measure_point(page_pos, idx)
                 elif self._current_mode in ANNOT_MODES:
                     self._annot_press(page_pos, idx, page)
+                elif self._current_mode in PLACE_MODES:
+                    self._place_drag = {"page": idx, "start": page_pos, "end": page_pos}
                 self.update_view()
 
     def mouseMoveEvent(self, event: QMouseEvent):
@@ -1115,6 +1196,15 @@ class CanvasWidget(QWidget):
             self._annot_move(pos)
             return
 
+        if self._place_drag is not None:
+            self._place_drag["end"] = self._view_to_page(pos, self._place_drag["page"])
+            self.update()
+            return
+        if self._current_mode == SIGN_PLACE_MODE:
+            idx, page_pos = self._to_page_coord(pos)
+            self._sign_hover = (idx, page_pos) if idx >= 0 else None
+            self.update()
+
         self._update_hover_cursor(pos)
 
     _HANDLE_CURSORS = None
@@ -1126,7 +1216,8 @@ class CanvasWidget(QWidget):
         if self._current_mode == "text":
             self.setCursor(Qt.CursorShape.IBeamCursor)
             return
-        if self._current_mode in ("capture", "link", "measure", "translate", "crop"):
+        if self._current_mode in ("capture", "link", "measure", "translate", "crop") \
+                or self._current_mode in PLACE_MODES:
             self.setCursor(Qt.CursorShape.CrossCursor)
             return
         if self._current_mode == "format_painter":
@@ -1156,6 +1247,14 @@ class CanvasWidget(QWidget):
         if 0 <= idx < len(self._document.pages):
             for item in reversed(self._document.pages[idx].content_items):
                 if item.visible and item.contains_point(page_pos):
+                    if isinstance(item, FormFieldItem) and not self.form_design:
+                        # 填写表单：文本类显示输入光标，其它显示手形
+                        self.setCursor(Qt.CursorShape.IBeamCursor if item.field_type == "text"
+                                       else Qt.CursorShape.PointingHandCursor)
+                        tip = item.tooltip or item.field_name
+                        if tip:
+                            QToolTip.showText(self.mapToGlobal(pos.toPoint()), tip[:200], self)
+                        return
                     self.setCursor(Qt.CursorShape.ArrowCursor if item.locked else Qt.CursorShape.SizeAllCursor)
                     # 鼠标停在批注上时显示它的说明文字（与常见 PDF 阅读器一样）
                     if isinstance(item, AnnotationItem) and item.note_text:
@@ -1180,6 +1279,10 @@ class CanvasWidget(QWidget):
             self._annot_release()
             self.update_view()
             return
+        if self._place_drag is not None and event.button() == Qt.MouseButton.LeftButton:
+            self._finish_place()
+            self.update_view()
+            return
         if self._box_selecting:
             self._box_selecting = False
             self._finish_box_selection()
@@ -1200,7 +1303,7 @@ class CanvasWidget(QWidget):
             return
 
     def wheelEvent(self, event: QWheelEvent):
-        if self._inline_editor:
+        if self._inline_editor or self._fill_editor is not None:
             self._finish_inline_edit()
         delta = event.angleDelta().y()
         if event.modifiers() & Qt.KeyboardModifier.ControlModifier:
@@ -1252,6 +1355,8 @@ class CanvasWidget(QWidget):
                 self.stop_format_painter()
                 return
             self._annot_drag = None
+            self._place_drag = None
+            self._sign_hover = None
             self._selection.clear_selection()
             self.selection_changed.emit()
             self._current_mode = "select"
@@ -1596,8 +1701,8 @@ class CanvasWidget(QWidget):
         handle = self._selection.hit_test_handle(page_pos, self._zoom)
         if handle is not None and self._selection.selected_items:
             item = self._selection.selected_items[0]
-            if handle == HandleRole.ROTATE and isinstance(item, AnnotationItem):
-                return  # PDF 批注不能任意旋转
+            if handle == HandleRole.ROTATE and isinstance(item, (AnnotationItem, FormFieldItem)):
+                return  # PDF 批注、表单域不能任意旋转
             if not item.locked:
                 self._begin_drag(handle, item, page_pos, page_idx)
             return
@@ -1608,6 +1713,14 @@ class CanvasWidget(QWidget):
             if item.visible and item.contains_point(page_pos):
                 hit = item
                 break
+
+        if isinstance(hit, FormFieldItem) and not self.form_design and not shift_held:
+            # 与 WPS / 常见阅读器一样：单击表单域就是填写；要移动表单域请打开“编辑表单域”
+            if self._selection.selected_items:
+                self._selection.clear_selection()
+                self.selection_changed.emit()
+            self.fill_field(hit, page_idx)
+            return
 
         if hit:
             if shift_held:
@@ -2490,3 +2603,266 @@ class CanvasWidget(QWidget):
             if kind == AnnotationType.ARROW:
                 draw_arrow_head(painter, p0, p1, max(6.0, lw * 4))
         painter.restore()
+
+    # ── 签名 / 表单：放置 ──
+    def set_place_mode(self, mode: Optional[str], sign_png: Optional[bytes] = None):
+        """进入放置模式：放手写签名（SIGN_PLACE_MODE）或新表单域（FORM_TOOL_MODES）；None 回到选择。"""
+        self._place_drag = None
+        self._sign_hover = None
+        if self._inline_editor is not None or self._fill_editor is not None:
+            self._finish_inline_edit()
+        if mode in PLACE_MODES:
+            if mode == SIGN_PLACE_MODE:
+                img = QImage()
+                if not sign_png or not img.loadFromData(sign_png) or img.isNull():
+                    return False
+                self._sign_png = sign_png
+                self._sign_image = img
+            self._current_mode = mode
+            if self._selection.selected_items:
+                self._selection.clear_selection()
+                self.selection_changed.emit()
+            self.setCursor(Qt.CursorShape.CrossCursor)
+        else:
+            if self._current_mode in PLACE_MODES:
+                self._current_mode = "select"
+            self._sign_png = None
+            self._sign_image = None
+            self.setCursor(Qt.CursorShape.ArrowCursor)
+        self.update_view()
+        return True
+
+    def _form_editor(self):
+        from ..core.form_editor import FormEditor
+        return FormEditor(self._document, self.history if self.history is not None else CommandHistory())
+
+    def _place_rect(self, drag: dict, mode: str) -> Optional[Rect]:
+        """拖出的框（太小就当单击）→ 要放的外框（页面坐标）。"""
+        from ..core import form_data
+        s, e = drag["start"], drag["end"]
+        moved = abs(e.x - s.x) * self._zoom >= 4 or abs(e.y - s.y) * self._zoom >= 4
+        box = (s.x, s.y, e.x, e.y) if moved else None
+        if mode == SIGN_PLACE_MODE:
+            from ..core.signature_store import place_rect
+            img = self._sign_image
+            if img is None or img.isNull():
+                return None
+            x, y, w, h = place_rect(img.width(), img.height(), s.x, s.y, box)
+        else:
+            x, y, w, h = form_data.default_rect(FORM_TOOL_MODES[mode], s.x, s.y, box)
+        return Rect(x, y, w, h)
+
+    def _finish_place(self):
+        d = self._place_drag
+        self._place_drag = None
+        mode = self._current_mode
+        if d is None or mode not in PLACE_MODES or not self._document \
+                or not (0 <= d["page"] < len(self._document.pages)):
+            return
+        page = self._document.pages[d["page"]]
+        rect = self._place_rect(d, mode)
+        if rect is None:
+            return
+        item = None
+        if mode == SIGN_PLACE_MODE:
+            if self.image_editor is None or not self._sign_png:
+                return
+            # 手写签名作为一张透明背景图片放到页面上（可移动、缩放，保存时写进页面内容）
+            item = self.image_editor.add_image(page, self._sign_png, rect, keep_aspect_ratio=True)
+            item.name = "签名"
+            item.custom_data = dict(item.custom_data or {}, signature=True)
+            msg = "已放置签名，可拖动调整位置和大小"
+        else:
+            ftype = FORM_TOOL_MODES[mode]
+            item = self._form_editor().add_form_field(page, ftype, rect)
+            msg = f"已添加{item.name}“{item.field_name}”，可在右侧属性里改名称、选项"
+        self._page_images_dirty = True
+        self._mark_modified()
+        self.set_place_mode(None)
+        if item is not None:
+            self._selection.select(item, add_to_selection=False)
+            self.selection_changed.emit()
+        if self.main_window is not None:
+            self.main_window.statusBar().showMessage(msg, 5000)
+        self.place_finished.emit()
+
+    def _draw_place_preview(self, painter: QPainter):
+        """放签名 / 表单域时的预览：拖动中的框，或跟着鼠标的签名虚影。"""
+        mode = self._current_mode
+        if mode not in PLACE_MODES or not self._document:
+            return
+        if self._place_drag is not None:
+            idx = self._place_drag["page"]
+            rect = self._place_rect(self._place_drag, mode)
+        elif mode == SIGN_PLACE_MODE and self._sign_hover is not None:
+            idx, pos = self._sign_hover
+            rect = self._place_rect({"start": pos, "end": pos}, mode)
+        else:
+            return
+        if rect is None or not (0 <= idx < len(self._document.pages)):
+            return
+        painter.save()
+        painter.translate(*self._page_origin_view(idx))
+        painter.scale(self._zoom, self._zoom)
+        r = QRectF(rect.x, rect.y, rect.width, rect.height)
+        if mode == SIGN_PLACE_MODE and self._sign_image is not None:
+            painter.setOpacity(0.6)
+            painter.drawImage(r, self._sign_image)
+            painter.setOpacity(1.0)
+        pen = QPen(QColor(0, 120, 215), 1.2 / self._zoom, Qt.PenStyle.DashLine)
+        painter.setPen(pen)
+        painter.setBrush(QColor(0, 120, 215, 20) if mode != SIGN_PLACE_MODE else Qt.BrushStyle.NoBrush)
+        painter.drawRect(r)
+        painter.restore()
+
+    # ── 表单：填写 ──
+    def set_form_design(self, on: bool):
+        """编辑表单域（设计）开关。打开时表单域可以选中、移动、改属性；关闭时单击即填写。"""
+        self.form_design = bool(on)
+        if not on:
+            keep = [it for it in self._selection.selected_items if not isinstance(it, FormFieldItem)]
+            if len(keep) != len(self._selection.selected_items):
+                if keep:
+                    self._selection.select_items(keep)
+                else:
+                    self._selection.clear_selection()
+                self.selection_changed.emit()
+        self.update_view()
+
+    def _after_form_change(self):
+        self._page_images_dirty = True
+        self._mark_modified()
+        self.update_view()
+
+    def fill_field(self, item: FormFieldItem, page_idx: int):
+        """单击表单域：文本框打开输入框，复选框 / 单选按钮切换，下拉列表弹出选项。"""
+        status = self.main_window.statusBar() if self.main_window is not None else None
+        if item.read_only:
+            if status is not None:
+                status.showMessage("这个表单域是只读的，不能填写", 3000)
+            return
+        ftype = item.field_type
+        if ftype in ("checkbox", "radio"):
+            if self._form_editor().toggle(item):
+                self._after_form_change()
+        elif ftype == "text":
+            self._start_fill_edit(item, page_idx)
+        elif ftype in ("combobox", "listbox"):
+            self._show_choice_menu(item, page_idx)
+        elif status is not None:
+            if ftype == "signature":
+                status.showMessage("这是数字签名域（需要证书），本软件不做数字签名；"
+                                   "可以用“签名”在这里放一个手写签名", 6000)
+            else:
+                status.showMessage("按钮类表单域不能在这里使用", 3000)
+
+    def _field_view_rect(self, item: FormFieldItem, page_idx: int) -> QRectF:
+        vx, vy = self._page_origin_view(page_idx)
+        r = item.rect
+        return QRectF(vx + r.x * self._zoom, vy + r.y * self._zoom,
+                      r.width * self._zoom, r.height * self._zoom)
+
+    def _start_fill_edit(self, item: FormFieldItem, page_idx: int):
+        self._close_fill_editor()
+        self._ensure_visible(item, page_idx)
+        vr = self._field_view_rect(item, page_idx)
+        size_pt = float(item.font_size or 0) or max(6.0, min(12.0, item.rect.height * 0.62))
+        font = QFont()
+        font.setPixelSize(max(8, int(round(size_pt * self._zoom))))
+        value = "" if item.default_value is None else str(item.default_value)
+        if item.multiline:
+            editor = FieldTextEdit(self)
+            editor.setPlainText(value)
+            editor.committed.connect(lambda: self._commit_fill(False))
+            editor.cancelled.connect(self._close_fill_editor)
+            editor.resize(max(40, int(vr.width())), max(24, int(vr.height())))
+        else:
+            editor = FieldLineEdit(self)
+            editor.setText(value)
+            editor.committed.connect(self._commit_fill)
+            editor.cancelled.connect(self._close_fill_editor)
+            editor.setGeometry(int(vr.x()), int(vr.y()), max(40, int(vr.width())), max(18, int(vr.height())))
+        editor.setFont(font)
+        editor.setStyleSheet("border:1px solid #2b79d8;background:rgba(255,255,255,0.98);padding:0 2px;")
+        editor.move(int(vr.x()), int(vr.y()))
+        self._fill_editor = editor
+        self._fill_item = item
+        editor.show()
+        editor.setFocus()
+        if isinstance(editor, FieldLineEdit):
+            editor.selectAll()
+        if self.main_window is not None:
+            name = item.field_name or "文本框"
+            self.main_window.statusBar().showMessage(
+                f"填写“{name}”：Enter 确认，Tab 跳到下一个，Esc 取消", 5000)
+
+    def _ensure_visible(self, item: FormFieldItem, page_idx: int):
+        vr = self._field_view_rect(item, page_idx)
+        if vr.top() < 0 or vr.bottom() > self._view_h():
+            self._scroll_y += vr.top() - self._view_h() / 3
+            self.update_view()
+
+    def _close_fill_editor(self):
+        editor = self._fill_editor
+        self._fill_editor = None
+        self._fill_item = None
+        if editor is not None:
+            editor.hide()
+            editor.deleteLater()
+            self.setFocus()
+
+    def _commit_fill(self, go_next: bool = False):
+        editor, item = self._fill_editor, self._fill_item
+        if editor is None or item is None:
+            return
+        text = editor.toPlainText() if isinstance(editor, FieldTextEdit) else editor.text()
+        self._close_fill_editor()
+        if self._document is not None and self._form_editor().fill(item, text):
+            self._after_form_change()
+        if go_next:
+            nxt = self._next_field(item)
+            if nxt is not None:
+                QTimer.singleShot(0, lambda: self.fill_field(*nxt))
+
+    def _next_field(self, item: FormFieldItem):
+        """按页面顺序（从上到下、从左到右）找下一个可以填写的文本 / 选择类表单域。"""
+        if not self._document:
+            return None
+        order = []
+        for pi, page in enumerate(self._document.pages):
+            fields = [it for it in page.content_items if isinstance(it, FormFieldItem)
+                      and it.visible and not it.read_only
+                      and it.field_type in ("text", "combobox", "listbox", "checkbox", "radio")]
+            fields.sort(key=lambda f: (round(f.rect.y / 4), f.rect.x))
+            order.extend((f, pi) for f in fields)
+        for i, (f, _pi) in enumerate(order):
+            if f is item:
+                for f2, pi2 in order[i + 1:]:
+                    if f2.field_type in ("text", "combobox", "listbox"):
+                        return f2, pi2
+                return None
+        return None
+
+    def _show_choice_menu(self, item: FormFieldItem, page_idx: int):
+        options = list(item.options or [])
+        menu = QMenu(self)
+        current = "" if item.default_value is None else str(item.default_value)
+        if not options:
+            act = menu.addAction("（没有选项，请在“编辑表单域”里添加）")
+            act.setEnabled(False)
+        for opt in options:
+            act = menu.addAction(opt)
+            act.setCheckable(True)
+            act.setChecked(opt == current)
+            act.setData(opt)
+        if current:
+            menu.addSeparator()
+            act = menu.addAction("清空")
+            act.setData("")
+        vr = self._field_view_rect(item, page_idx)
+        menu.setMinimumWidth(max(80, int(vr.width())))
+        chosen = menu.exec(self.mapToGlobal(QPointF(vr.left(), vr.bottom()).toPoint()))
+        if chosen is None or chosen.data() is None:
+            return
+        if self._form_editor().fill(item, str(chosen.data())):
+            self._after_form_change()

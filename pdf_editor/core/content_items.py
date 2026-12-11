@@ -301,6 +301,9 @@ class ImageItem(ContentItem):
         d.update({
             "image_path": self.image_data if isinstance(self.image_data, str) else "",
             "image_bytes_len": len(self.image_data) if isinstance(self.image_data, bytes) else 0,
+            # 图片字节（截图、签名等）一并带上，复制粘贴后图片不会丢
+            "image_b64": (__import__("base64").b64encode(self.image_data).decode("ascii")
+                          if isinstance(self.image_data, bytes) and len(self.image_data) < 8_000_000 else ""),
             "keep_aspect_ratio": self.keep_aspect_ratio,
             "clip_rect": self.clip_rect.to_tuple() if self.clip_rect else None,
             "original_size": self.original_size,
@@ -310,7 +313,15 @@ class ImageItem(ContentItem):
     @classmethod
     def from_dict(cls, data: dict) -> "ImageItem":
         image_data = data.get("image_path", "") or data.get("image_data", b"")
+        if not image_data and data.get("image_b64"):
+            try:
+                image_data = __import__("base64").b64decode(data["image_b64"])
+            except Exception:
+                image_data = b""
         item = cls(image_data=image_data)
+        item.name = data.get("name", "") or ""
+        if isinstance(data.get("custom_data"), dict):
+            item.custom_data = dict(data["custom_data"])
         item._rect = Rect.from_tuple(data.get("rect", (0, 0, 100, 100)))
         item.rotation = data.get("rotation", 0)
         item.opacity = data.get("opacity", 1.0)
@@ -509,16 +520,53 @@ class AnnotationItem(ContentItem):
 
 
 # ----------------------------------------------------------------------
-# 表单域项（简化）
+# 表单域项
 # ----------------------------------------------------------------------
+# 可以填写 / 设计的表单域类型
+FORM_FIELD_TYPES = ("text", "checkbox", "radio", "combobox", "listbox")
+
+
 class FormFieldItem(ContentItem):
-    """表示 PDF 表单域（文本框、复选框等），简化为占位符。"""
+    """PDF 表单域（AcroForm widget）：文本框、复选框、单选按钮、下拉列表、列表框。
+
+    - default_value：域的当前值（保存时写进 PDF 的值）。文本框 / 列表是文字；
+      复选框 / 单选按钮是选中时的导出值（on_state，如 "Yes"）或 "Off"。
+    - options：下拉列表 / 列表框的选项。
+    - 从原文件读入的域带有 _src_widget（类型编号, 原名称, 原外框），保存时按它找回
+      原来的 widget 并就地修改，名称和类型保持不变，不会重复写入。
+    """
 
     def __init__(self, field_type: str = "text", **kwargs):
         super().__init__(**kwargs)
-        self.field_type: str = field_type  # text, checkbox, radio, signature
+        self.field_type: str = field_type  # text, checkbox, radio, combobox, listbox, signature, button
         self.field_name: str = kwargs.get("field_name", "")
         self.default_value: str = kwargs.get("default_value", "")
+        self.options: List[str] = list(kwargs.get("options", None) or [])
+        self.required: bool = bool(kwargs.get("required", False))
+        self.read_only: bool = bool(kwargs.get("read_only", False))
+        self.multiline: bool = bool(kwargs.get("multiline", False))
+        self.on_state: str = kwargs.get("on_state", "Yes") or "Yes"
+        self.font_size: float = float(kwargs.get("font_size", 0.0) or 0.0)  # 0 = 自动
+        self.tooltip: str = kwargs.get("tooltip", "")
+
+    @property
+    def value(self) -> str:
+        return self.default_value
+
+    @value.setter
+    def value(self, v: str):
+        self.default_value = v
+
+    @property
+    def is_check(self) -> bool:
+        return self.field_type in ("checkbox", "radio")
+
+    @property
+    def checked(self) -> bool:
+        v = self.default_value
+        if isinstance(v, bool):
+            return v
+        return bool(v) and str(v) not in ("Off", "off", "False", "false", "0")
 
     def to_operators(self) -> List[str]:
         return []
@@ -526,6 +574,20 @@ class FormFieldItem(ContentItem):
     def contains_point(self, point: Point) -> bool:
         bbox = self.get_transformed_rect()
         return bbox.contains(point)
+
+    def to_dict(self) -> dict:
+        d = super().to_dict()
+        d.update({
+            "field_type": self.field_type,
+            "field_name": self.field_name,
+            "value": self.default_value,
+            "options": list(self.options),
+            "required": self.required,
+            "read_only": self.read_only,
+            "multiline": self.multiline,
+            "on_state": self.on_state,
+        })
+        return d
 
 
 # ----------------------------------------------------------------------

@@ -486,48 +486,101 @@ def _extract_links(page: Page, fitz_page: fitz.Page) -> None:
 # ----------------------------------------------------------------------
 # 表单域提取
 # ----------------------------------------------------------------------
+def widget_signature(widget) -> tuple:
+    """用来在复制出来的页面上找回同一个原表单域：(类型编号, 域名, 外框)。
+    外框用 widget.rect 原值（未旋转坐标，与保存时比对用的是同一套坐标）。"""
+    r = widget.rect
+    return (int(widget.field_type), widget.field_name or "",
+            (round(r.x0, 2), round(r.y0, 2), round(r.x1, 2), round(r.y1, 2)))
+
+
+_WIDGET_KINDS = {
+    getattr(fitz, "PDF_WIDGET_TYPE_BUTTON", 1): "button",
+    getattr(fitz, "PDF_WIDGET_TYPE_CHECKBOX", 2): "checkbox",
+    getattr(fitz, "PDF_WIDGET_TYPE_COMBOBOX", 3): "combobox",
+    getattr(fitz, "PDF_WIDGET_TYPE_LISTBOX", 4): "listbox",
+    getattr(fitz, "PDF_WIDGET_TYPE_RADIOBUTTON", 5): "radio",
+    getattr(fitz, "PDF_WIDGET_TYPE_SIGNATURE", 6): "signature",
+    getattr(fitz, "PDF_WIDGET_TYPE_TEXT", 7): "text",
+}
+_FIELD_READ_ONLY = getattr(fitz, "PDF_FIELD_IS_READ_ONLY", 1)
+_FIELD_REQUIRED = getattr(fitz, "PDF_FIELD_IS_REQUIRED", 2)
+_TX_MULTILINE = getattr(fitz, "PDF_TX_FIELD_IS_MULTILINE", 4096)
+
+
+def _choice_options(widget) -> List[str]:
+    """下拉列表 / 列表框的选项。choice_values 可能是字符串，也可能是 [导出值, 显示文字]。"""
+    out = []
+    for v in (getattr(widget, "choice_values", None) or []):
+        if isinstance(v, (list, tuple)):
+            v = v[-1] if v else ""
+        s = str(v)
+        if s and s not in out:
+            out.append(s)
+    return out
+
+
 def _extract_form_fields(page: Page, fitz_page: fitz.Page) -> None:
-    """提取页面上的表单域（widget），创建 FormFieldItem。"""
+    """把页面上的表单域（widget）读成 FormFieldItem，记下原 widget 的位置以便保存时就地修改。
+
+    与批注一样，坐标换算成按页面旋转后的坐标（页面上其它内容都是这套坐标）。
+    """
+    from ..core import form_data
     try:
-        widgets = fitz_page.widgets()
+        widgets = list(fitz_page.widgets())
     except Exception as e:
         logger.warning("提取表单域失败: %s", e)
         return
+    to_page = fitz_page.rotation_matrix if fitz_page.rotation else None
 
     for widget in widgets:
         try:
-            rect = widget.rect
-            width = rect.x1 - rect.x0
-            height = rect.y1 - rect.y0
-            field_rect = Rect(rect.x0, rect.y0, width, height)
+            frect = fitz.Rect(widget.rect)
+            if to_page is not None:
+                frect = frect * to_page
+            frect.normalize()
+            field_rect = Rect(frect.x0, frect.y0, frect.width, frect.height)
 
-            # 映射 field_type
-            w_type = widget.field_type
-            field_type_str = "text"
-            if w_type == fitz.PDF_WIDGET_TYPE_TEXT:
-                field_type_str = "text"
-            elif w_type == fitz.PDF_WIDGET_TYPE_CHECKBOX:
-                field_type_str = "checkbox"
-            elif w_type == fitz.PDF_WIDGET_TYPE_RADIOBUTTON:
-                field_type_str = "radio"
-            elif w_type == fitz.PDF_WIDGET_TYPE_COMBOBOX:
-                field_type_str = "combobox"
-            elif w_type == fitz.PDF_WIDGET_TYPE_LISTBOX:
-                field_type_str = "listbox"
-            elif w_type == fitz.PDF_WIDGET_TYPE_SIGNATURE:
-                field_type_str = "signature"
+            field_type_str = _WIDGET_KINDS.get(int(widget.field_type), "button")
+            flags = int(getattr(widget, "field_flags", 0) or 0)
+            raw_value = widget.field_value
+            on_state = "Yes"
+            options: List[str] = []
+            if field_type_str in ("checkbox", "radio"):
+                try:
+                    on_state = str(widget.on_state() or "Yes").lstrip("/")
+                except Exception:
+                    on_state = "Yes"
+                if on_state in ("", "Off", "True"):
+                    on_state = "Yes"
+                checked = form_data.read_check_state(raw_value, on_state, field_type_str)
+                value = on_state if checked else form_data.OFF
             else:
-                field_type_str = "text"
-
-            field_name = widget.field_name or ""
-            field_value = widget.field_value or ""
+                if isinstance(raw_value, (list, tuple)):
+                    raw_value = raw_value[0] if raw_value else ""
+                value = "" if raw_value is None else str(raw_value)
+                if field_type_str in ("combobox", "listbox"):
+                    options = _choice_options(widget)
+            try:
+                font_size = float(getattr(widget, "text_fontsize", 0) or 0)
+            except Exception:
+                font_size = 0.0
 
             form_item = FormFieldItem(
                 field_type=field_type_str,
                 rect=field_rect,
-                field_name=field_name,
-                default_value=field_value,
+                field_name=widget.field_name or "",
+                default_value=value,
+                options=options,
+                on_state=on_state,
+                required=bool(flags & _FIELD_REQUIRED),
+                read_only=bool(flags & _FIELD_READ_ONLY),
+                multiline=field_type_str == "text" and bool(flags & _TX_MULTILINE),
+                font_size=font_size,
+                tooltip=str(getattr(widget, "field_label", "") or ""),
+                name=form_data.TYPE_LABELS.get(field_type_str, "表单域"),
             )
+            form_item._src_widget = widget_signature(widget)
             page.add_item(form_item)
         except Exception as e:
             logger.debug("处理表单域时出错: %s", e)
