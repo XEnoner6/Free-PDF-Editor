@@ -665,6 +665,39 @@ def page_for_display(page) -> Optional["fitz.Page"]:
 
 
 # ----------------------------------------------------------------------
+# 裁剪页面
+# ----------------------------------------------------------------------
+def apply_view_crop(fpage: "fitz.Page", page) -> bool:
+    """把编辑器里的裁剪框（页面坐标，含原文件的旋转）写成 PDF 的 CropBox。
+
+    Page.set_cropbox 要的是“未旋转”的坐标，且以 MediaBox 左上角为原点；
+    而页面坐标以当前可见区域（原 CropBox）左上角为原点，并且已按 /Rotate 转过方向。
+    所以先用 derotation_matrix 转回未旋转方向，再加上原 CropBox 的左上角位置。
+    """
+    crop = getattr(page, "view_crop", None)
+    if not crop:
+        return False
+    try:
+        r = fitz.Rect(crop) & fpage.rect
+        if r.is_empty or r.width < 1 or r.height < 1:
+            logger.warning("裁剪框在页面之外，已忽略。")
+            return False
+        if fpage.rotation:
+            r = r * fpage.derotation_matrix
+            r.normalize()
+        tl = fpage.cropbox.tl
+        r = fitz.Rect(r.x0 + tl.x, r.y0 + tl.y, r.x1 + tl.x, r.y1 + tl.y)
+        r = r & fpage.mediabox
+        if r.is_empty:
+            return False
+        fpage.set_cropbox(r)
+        return True
+    except Exception:
+        logger.exception("设置裁剪框失败，保留整页。")
+        return False
+
+
+# ----------------------------------------------------------------------
 # 组装整份文档
 # ----------------------------------------------------------------------
 def _page_size(page) -> Tuple[float, float]:
@@ -791,6 +824,8 @@ def build_output(document) -> "fitz.Document":
         fpage = out[idx]
         apply_erasures(fpage, page)
         write_items(fpage, page)
+        # 裁剪框按写入内容时的页面坐标换算，必须在改旋转角度之前做
+        apply_view_crop(fpage, page)
         desired = int(page.rotation or 0) % 360
         if desired != fpage.rotation:
             fpage.set_rotation(desired)

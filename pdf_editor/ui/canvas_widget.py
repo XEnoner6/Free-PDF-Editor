@@ -36,6 +36,8 @@ from ..core.layer_manager import LayerManager
 from ..rendering.page_renderer import PageRenderer
 from ..rendering.selection import SelectionManager, HandleRole
 from ..utils.geometry import Rect, Point
+from ..core import page_geometry as pgeo
+from .view_layout import ViewLayout, compute_layout, page_at, top_of, group_of, group_pages
 
 logger = logging.getLogger(__name__)
 
@@ -134,6 +136,8 @@ class CanvasWidget(QWidget):
     translate_requested = pyqtSignal(object, object, QRect)
     # 格式刷结束（刷完一次，或按 Esc 取消）
     format_painter_finished = pyqtSignal()
+    # 裁剪页面：在第几页框出了要保留的区域 → (页面索引, 显示方向的上右下左边距（磅）)
+    crop_box_drawn = pyqtSignal(int, object)
 
     def __init__(self, main_window=None, parent=None):
         super().__init__(parent)
@@ -202,6 +206,13 @@ class CanvasWidget(QWidget):
         self.annot_colors: Dict[str, tuple] = dict(DEFAULT_ANNOT_COLORS)
         self.annot_line_width: float = 1.5
 
+        # 阅读方式（WPS 式）：每行几页、是否连续滚动；页面着色（护眼 / 夜间，只影响显示）
+        self._columns: int = 1
+        self._continuous: bool = True
+        self._tint: str = ""
+        self._layout_cache: Optional[Tuple[tuple, ViewLayout]] = None
+        self._flip_acc: int = 0
+
         self.setMouseTracking(True)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setMinimumHeight(200)
@@ -234,12 +245,8 @@ class CanvasWidget(QWidget):
 
     def _item_view_pos(self, item, page_idx: int) -> QPointF:
         """内容项左上角在视口中的位置。"""
-        page = self._document.pages[page_idx]
-        pw = self._page_dims(page)[0]
-        ox, oy = getattr(page, '_render_origin', (0.0, 0.0))
-        x = self._page_x_offset(pw) + (item.rect.x - ox) * self._zoom
-        y = self._page_y_offset(page_idx) * self._zoom - self._scroll_y + (item.rect.y - oy) * self._zoom
-        return QPointF(x, y)
+        vx, vy = self._page_origin_view(page_idx)
+        return QPointF(vx + item.rect.x * self._zoom, vy + item.rect.y * self._zoom)
 
     def _start_inline_edit(self, item: TextItem, is_new: bool = False):
         """在文本项上显示就地编辑框（类似 WPS 双击编辑）。"""
@@ -350,6 +357,7 @@ class CanvasWidget(QWidget):
         self._document = document
         self._page_images_dirty = True
         self._cached_images.clear()
+        self._layout_cache = None
         self._selection.clear_selection()
         self._drag_active = False
         self._drag_item = None
@@ -361,12 +369,10 @@ class CanvasWidget(QWidget):
         self._current_page_index = 0
         self._scroll_x = 0.0
         self._scroll_y = 0.0
-        # WPS 风格：默认"适合宽度"（左右各留30px边距）
-        if document and document.pages:
-            pw, _ = self._page_dims(document.pages[0])
-            if pw > 0 and self._view_w() > 60:
-                self._zoom = (self._view_w() - 60) / pw
-                self.zoom_changed.emit(self._zoom)
+        # WPS 风格：默认"适合宽度"（左右各留30px边距；双页时两页一起适合宽度）
+        if document and document.pages and self._view_w() > 60:
+            self._zoom = self._fit_width_zoom()
+            self.zoom_changed.emit(self._zoom)
         self.update_view()
 
     def set_renderer(self, renderer: PageRenderer):
@@ -388,6 +394,48 @@ class CanvasWidget(QWidget):
         """激活截图模式：框选 PDF 区域捕获为可编辑图片。"""
         self._current_mode = "capture"
         self.setCursor(Qt.CursorShape.CrossCursor)
+
+    def activate_crop_mode(self):
+        """裁剪页面：在页面上拖出要保留的区域，松开后弹出裁剪设置。"""
+        self._current_mode = "crop"
+        self._capturing = False
+        if self._selection.selected_items:
+            self._selection.clear_selection()
+            self.selection_changed.emit()
+        self.setCursor(Qt.CursorShape.CrossCursor)
+        self.update_view()
+
+    def deactivate_crop_mode(self):
+        if self._current_mode == "crop":
+            self._current_mode = "select"
+        self._capturing = False
+        self.setCursor(Qt.CursorShape.ArrowCursor)
+        self.update_view()
+
+    def _finish_crop_box(self):
+        """把拖出的框（页面坐标）换算成相对整页、按显示方向的上右下左边距，交给主窗口确认。"""
+        if not self._document:
+            return
+        r = self._capture_rect()
+        idx = self._capture_page_index
+        if r is None or not (0 <= idx < len(self._document.pages)):
+            return
+        page = self._document.pages[idx]
+        rot = self._renderer.extra_rotation(page) if self._renderer is not None else 0
+        # 页面图像（可能含超出页面的内容、可能已旋转）在基准坐标中的范围
+        ox, oy = getattr(page, '_render_origin', (0.0, 0.0))
+        dw, dh = self._page_dims(page)
+        w, h = pgeo.rotated_size(dw, dh, rot)
+        image_box = (ox, oy, ox + w, oy + h)
+        x1, y1, x2, y2 = r
+        base = pgeo.display_rect_to_base((x1 - ox, y1 - oy, x2 - ox, y2 - oy), rot, image_box)
+        base = pgeo.clamp_box(base, pgeo.display_box(page))
+        if base is None:
+            if self.main_window is not None:
+                self.main_window.statusBar().showMessage("框出的区域太小或不在页面上，请重新框选", 4000)
+            return
+        margins = pgeo.crop_to_margins(pgeo.full_box(page), base, rot)
+        self.crop_box_drawn.emit(idx, margins)
 
     def deactivate_capture_mode(self):
         """退出截图模式。"""
@@ -447,23 +495,36 @@ class CanvasWidget(QWidget):
         new_zoom = max(0.05, min(self._zoom * factor, 20.0))
         self.set_zoom(new_zoom, anchor)
 
+    def _fit_pages(self) -> List[Page]:
+        """“适合页面 / 适合宽度”要放进窗口的页面：单页为当前页，双页为当前这一组。"""
+        pages = self._document.pages
+        idx = max(0, min(self._current_page_index, len(pages) - 1))
+        return [pages[i] for i in group_pages(idx, self._columns, len(pages))] or [pages[idx]]
+
+    def _fit_width_zoom(self) -> float:
+        pages = self._fit_pages()
+        total_w = sum(max(self._page_dims(p)[0], 1) for p in pages)
+        avail = self._view_w() - 60 - PAGE_GAP * (len(pages) - 1)
+        return max(0.05, avail / max(total_w, 1))
+
     def fit_page(self):
-        """适合页面：整页完整显示在窗口内。"""
-        if not self._document:
+        """适合页面：整页（双页时为这两页）完整显示在窗口内。"""
+        if not self._document or not self._document.pages:
             return
         idx = self._current_page_index
-        pw, ph = self._page_dims(self._document.pages[idx])
-        z = min((self._view_w() - 40) / max(pw, 1), (self._view_h() - 30) / max(ph, 1))
+        pages = self._fit_pages()
+        total_w = sum(max(self._page_dims(p)[0], 1) for p in pages)
+        max_h = max(max(self._page_dims(p)[1], 1) for p in pages)
+        avail_w = self._view_w() - 40 - PAGE_GAP * (len(pages) - 1)
+        z = min(avail_w / total_w, (self._view_h() - 30) / max_h)
         self.set_zoom(max(0.05, z))
         self.go_to_page(idx)
 
     def fit_width(self):
-        """适合宽度：页面宽度 = 视口宽度 - 60px，左右各留30px空白。"""
-        if not self._document:
+        """适合宽度：页面宽度 = 视口宽度 - 60px，左右各留30px空白（双页时两页一起算）。"""
+        if not self._document or not self._document.pages:
             return
-        idx = self._current_page_index
-        pw, _ = self._page_dims(self._document.pages[idx])
-        self.set_zoom(max(0.05, (self._view_w() - 60) / max(pw, 1)))
+        self.set_zoom(self._fit_width_zoom())
 
     def set_zoom(self, zoom: float, anchor: Optional[QPointF] = None):
         """设置缩放比例。anchor 为视口中保持不动的点（默认视口中心）。"""
@@ -476,14 +537,16 @@ class CanvasWidget(QWidget):
         # 记住锚点落在哪一页的哪个位置，缩放后让它停在屏幕同一处
         # （页间距按像素固定，不能简单地按文档坐标等比换算）
         idx, ppos = self._to_page_coord(QPointF(ax, ay))
-        doc_x = (self._scroll_x + ax) / old_zoom
         self._zoom = zoom
-        if idx >= 0:
-            oy = getattr(self._document.pages[idx], '_render_origin', (0.0, 0.0))[1]
-            self._scroll_y = (self._page_y_offset(idx) + ppos.y - oy) * zoom - ay
+        layout = self._layout()
+        rect = layout.rect(idx) if idx >= 0 else None
+        if rect is not None:
+            ox, oy = getattr(self._document.pages[idx], '_render_origin', (0.0, 0.0))
+            self._scroll_y = rect[1] + (ppos.y - oy) * zoom - ay
+            self._scroll_x = rect[0] + (ppos.x - ox) * zoom - ax
         else:
             self._scroll_y = 0.0
-        self._scroll_x = doc_x * zoom - ax
+            self._scroll_x = 0.0
         old_keys = [k for k in self._cached_images if abs(k[1] - old_zoom) < 0.01]
         for k in old_keys:
             del self._cached_images[k]
@@ -497,13 +560,10 @@ class CanvasWidget(QWidget):
             return
         old = self._current_page_index
         self._current_page_index = index
-        # 计算该页的滚动位置
-        y = 0
-        for i in range(index):
-            _, ph = self._page_dims(self._document.pages[i])
-            y += ph + PAGE_GAP / self._zoom
+        # 滚动到该页所在的那一行（不连续阅读时只显示这一组，滚到顶部）
         self._scroll_x = 0.0
-        self._scroll_y = y * self._zoom
+        self._scroll_y = top_of(self._layout(), index)
+        self._flip_acc = 0
         if old != index:
             self.page_changed.emit(index)
         self._page_images_dirty = True
@@ -511,59 +571,134 @@ class CanvasWidget(QWidget):
 
     def next_page(self):
         if self._document:
-            self.go_to_page(min(self._current_page_index + 1, len(self._document.pages) - 1))
+            self.go_to_page(min(self._current_page_index + self.page_step(), len(self._document.pages) - 1))
 
     def prev_page(self):
-        self.go_to_page(max(self._current_page_index - 1, 0))
+        self.go_to_page(max(self._current_page_index - self.page_step(), 0))
 
-    # ── 计算文档总高度与各页位置 ──
+    # ── 阅读方式：单页 / 双页 / 连续阅读 ──
+    @property
+    def page_columns(self) -> int:
+        return self._columns
+
+    @property
+    def continuous(self) -> bool:
+        return self._continuous
+
+    def page_step(self) -> int:
+        """上一页 / 下一页一次翻几页（双页时两页）。"""
+        return self._columns
+
+    def set_page_layout(self, columns: Optional[int] = None, continuous: Optional[bool] = None):
+        """切换阅读方式。columns: 1 单页 / 2 双页；continuous: 是否连续滚动。"""
+        if columns is not None:
+            self._columns = 2 if int(columns) >= 2 else 1
+        if continuous is not None:
+            self._continuous = bool(continuous)
+        self._layout_cache = None
+        if self._document and self._document.pages:
+            self.go_to_page(self._current_page_index)
+        else:
+            self.update_view()
+
+    def flip(self, delta: int, to_bottom: bool = False) -> bool:
+        """不连续阅读时翻到上一组 / 下一组页面。to_bottom 为 True 时停在新一组的底部。"""
+        if not self._document or not self._document.pages:
+            return False
+        count = len(self._document.pages)
+        group = group_of(self._current_page_index, self._columns) + delta
+        start = group * self._columns
+        if start < 0 or start >= count:
+            return False
+        self.go_to_page(start)
+        if to_bottom:
+            self._scroll_y = self._layout().content_h
+            self.update_view()
+        return True
+
+    # ── 页面着色（护眼 / 夜间）：只改屏幕显示，不影响保存的文件 ──
+    @property
+    def tint(self) -> str:
+        return self._tint
+
+    def set_tint(self, mode: str):
+        """mode: "" 正常，"eye" 护眼（暖色纸张），"night" 夜间（黑底浅色字）。"""
+        mode = mode if mode in ("eye", "night") else ""
+        if mode == self._tint:
+            return
+        self._tint = mode
+        self._cached_images.clear()
+        self.update()
+
+    def _apply_tint(self, img: Optional[QImage]) -> Optional[QImage]:
+        if not self._tint or img is None or img.isNull():
+            return img
+        out = img.convertToFormat(QImage.Format.Format_ARGB32_Premultiplied)
+        if out is img:
+            out = img.copy()
+        if self._tint == "night":
+            out.invertPixels()
+            # 纯黑白反相对比太强，稍微压暗一点更柔和
+            p = QPainter(out)
+            p.fillRect(out.rect(), QColor(0, 0, 0, 40))
+            p.end()
+        else:
+            p = QPainter(out)
+            p.setCompositionMode(QPainter.CompositionMode.CompositionMode_Multiply)
+            p.fillRect(out.rect(), QColor(250, 238, 210))
+            p.end()
+        return out
+
+    # ── 页面尺寸与排版 ──
     def _page_dims(self, page) -> Tuple[float, float]:
         """返回页面的显示尺寸（pt）。优先使用渲染器计算的扩展尺寸。"""
         rs = getattr(page, '_render_size', None)
         if rs is not None:
             return rs
-        m = page.media_box or (0, 0, 595.28, 841.89)
-        return m[2] - m[0], m[3] - m[1]
+        w, h = pgeo.box_size(pgeo.display_box(page))
+        return pgeo.rotated_size(w, h, pgeo.extra_rotation(page))
 
-    def _doc_height(self) -> float:
-        if not self._document:
-            return 0
-        h = 0.0
-        for p in self._document.pages:
-            _, ph = self._page_dims(p)
-            h += ph + PAGE_GAP / self._zoom
-        return h
+    def _layout(self) -> ViewLayout:
+        """当前缩放和阅读方式下所有页面的位置（内容像素）。结果按输入缓存。"""
+        pages = self._document.pages if self._document else []
+        dims = tuple(self._page_dims(p) for p in pages)
+        group = -1 if self._continuous else group_of(self._current_page_index, self._columns)
+        key = (round(self._zoom, 6), self._columns, self._continuous, group, dims)
+        if self._layout_cache is not None and self._layout_cache[0] == key:
+            return self._layout_cache[1]
+        z = self._zoom
+        layout = compute_layout([(w * z, h * z) for w, h in dims], self._columns,
+                                self._continuous, self._current_page_index, PAGE_GAP)
+        self._layout_cache = (key, layout)
+        return layout
 
-    def _get_page_at_y(self, doc_y: float) -> int:
-        """根据文档 Y 坐标（未缩放）返回所在页面索引。"""
-        if not self._document:
-            return 0
-        y = 0.0
-        for i, p in enumerate(self._document.pages):
-            _, ph = self._page_dims(p)
-            if doc_y < y + ph:
-                return i
-            y += ph + PAGE_GAP / self._zoom
-        return len(self._document.pages) - 1
-
-    def _page_y_offset(self, page_index: int) -> float:
-        """返回指定页面在文档中的 Y 偏移。"""
-        y = 0.0
-        for i in range(page_index):
-            _, ph = self._page_dims(self._document.pages[i])
-            y += ph + PAGE_GAP / self._zoom
-        return y
-
-    def _page_x_offset(self, page_width: float) -> float:
-        """返回页面在视口中的 X 偏移。
-        页面适配视口时直接居中（不依赖 _scroll_x），超宽时使用滚动偏移。
-        """
-        pw_px = max(1, int(page_width * self._zoom))
+    def _content_offset_x(self, layout: Optional[ViewLayout] = None) -> float:
+        """内容区域左边在视口中的位置：比窗口窄时居中，超宽时随水平滚动。"""
+        layout = layout or self._layout()
         view_w = self._view_w()
-        if pw_px <= view_w:
-            return (view_w - pw_px) / 2.0  # 直接居中
-        else:
-            return -self._scroll_x  # 水平滚动
+        if layout.content_w <= view_w:
+            return (view_w - layout.content_w) / 2.0
+        return -self._scroll_x
+
+    def _page_image_pos(self, page_index: int, layout: Optional[ViewLayout] = None) -> Optional[Tuple[float, float]]:
+        """页面图像左上角在视口中的位置；该页当前不显示时返回 None。"""
+        layout = layout or self._layout()
+        r = layout.rect(page_index)
+        if r is None:
+            return None
+        return (self._content_offset_x(layout) + r[0], r[1] - self._scroll_y)
+
+    def _page_origin_view(self, page_index: int) -> Tuple[float, float]:
+        """页面坐标原点 (0, 0) 在视口中的位置（已补偿渲染原点偏移）。
+
+        所有“页面坐标 ↔ 视口坐标”的换算都经过这里：
+        视口 = 原点 + 页面坐标 × 缩放；页面坐标 = (视口 − 原点) / 缩放。
+        """
+        pos = self._page_image_pos(page_index)
+        if pos is None:
+            return (-1e7, -1e7)   # 不显示的页面：画到屏幕外
+        ox, oy = getattr(self._document.pages[page_index], '_render_origin', (0.0, 0.0))
+        return (pos[0] - ox * self._zoom, pos[1] - oy * self._zoom)
 
     # ── 视口尺寸（去掉滚动条） ──
     def _view_w(self) -> int:
@@ -571,11 +706,6 @@ class CanvasWidget(QWidget):
 
     def _view_h(self) -> int:
         return max(1, self.height() - (SCROLLBAR_SIZE if self._hbar.isVisible() else 0))
-
-    def _max_page_width_px(self) -> int:
-        if not self._document or not self._document.pages:
-            return 0
-        return max(int(self._page_dims(p)[0] * self._zoom) for p in self._document.pages)
 
     def _on_vbar(self, value: int):
         if self._syncing_bars:
@@ -592,14 +722,15 @@ class CanvasWidget(QWidget):
     def _sync_scrollbars(self):
         self._syncing_bars = True
         try:
-            content_h = int(self._doc_height() * self._zoom)
+            layout = self._layout()
+            content_h = int(layout.content_h)
             max_y = max(0, content_h - self._view_h())
             self._vbar.setRange(0, max_y)
             self._vbar.setPageStep(self._view_h())
             self._vbar.setSingleStep(40)
             self._vbar.setValue(int(self._scroll_y))
             self._vbar.setVisible(bool(self._document))
-            page_px = self._max_page_width_px()
+            page_px = int(layout.content_w)
             need_h = page_px > self._view_w()
             self._hbar.setVisible(need_h)
             if need_h:
@@ -619,50 +750,47 @@ class CanvasWidget(QWidget):
         self._hbar.setGeometry(0, h - SCROLLBAR_SIZE, w - vb, SCROLLBAR_SIZE)
 
     # ── 坐标转换 ──
-    def _to_doc_coord(self, view_pos: QPointF) -> Point:
-        """视口坐标 → 文档坐标（未缩放，全局 XY，含水平/垂直滚动）。"""
-        px = (view_pos.x() + self._scroll_x) / self._zoom
-        py = (view_pos.y() + self._scroll_y) / self._zoom
-        return Point(px, py)
-
     def _to_page_coord(self, view_pos: QPointF) -> Tuple[int, Point]:
-        """视口坐标 → (page_index, 页面内坐标)，含水平滚动和渲染原点补偿。"""
+        """视口坐标 → (page_index, 页面内坐标)。
+
+        所有工具（选择、文字、截图、批注、格式刷、裁剪……）的命中测试都走这里，
+        单页 / 双页 / 连续等排版的差别只在 _layout / _page_origin_view 里处理。
+        """
         if not self._document or not self._document.pages:
             return -1, Point(0, 0)
         self._clamp_scroll()  # 确保 _scroll_x 反映实际居中状态
-        doc_pos = self._to_doc_coord(view_pos)
-        idx = self._get_page_at_y(doc_pos.y)
-        page_y = self._page_y_offset(idx)
-        pw = self._page_dims(self._document.pages[idx])[0] if self._document else 595
-        page_x = self._page_x_offset(pw)
-        # 补偿渲染原点偏移（与 paintEvent 和选择覆盖层保持一致）
-        ox, oy = getattr(self._document.pages[idx], '_render_origin', (0.0, 0.0))
-        page_x_offset = page_x - ox * self._zoom
-        # 页面内坐标 = 视口坐标减去页面左上角在视口中的位置，再除以zoom
-        px = (view_pos.x() - page_x_offset) / self._zoom
-        py = (view_pos.y() - (page_y * self._zoom - self._scroll_y) + oy * self._zoom) / self._zoom
-        return idx, Point(px, py)
+        layout = self._layout()
+        idx = page_at(layout, view_pos.x() - self._content_offset_x(layout),
+                      view_pos.y() + self._scroll_y)
+        if idx < 0:
+            return -1, Point(0, 0)
+        return idx, self._view_to_page(view_pos, idx)
 
     # ── 滚动 ──
     def _clamp_scroll(self):
         """限制滚动范围（单位：像素）。"""
-        max_y = max(0.0, self._doc_height() * self._zoom - self._view_h())
+        layout = self._layout()
+        max_y = max(0.0, layout.content_h - self._view_h())
         self._scroll_y = max(0.0, min(self._scroll_y, max_y))
-        page_px = self._max_page_width_px()
-        if page_px > self._view_w():
-            self._scroll_x = max(0.0, min(self._scroll_x, page_px - self._view_w()))
+        if layout.content_w > self._view_w():
+            self._scroll_x = max(0.0, min(self._scroll_x, layout.content_w - self._view_w()))
         else:
             self._scroll_x = 0.0
 
     def update_view(self):
         self._clamp_scroll()
         self._sync_scrollbars()
-        # 根据滚动位置更新当前页（视口中线所在的页）
-        visible_center_y = (self._scroll_y + self._view_h() / 2) / self._zoom
-        new_page = self._get_page_at_y(visible_center_y)
-        if new_page != self._current_page_index and self._document:
-            self._current_page_index = new_page
-            self.page_changed.emit(new_page)
+        # 连续阅读时，根据滚动位置更新当前页（视口中线所在的页；同一行里保留原来的当前页）
+        if self._document and self._document.pages and self._continuous:
+            layout = self._layout()
+            new_page = page_at(layout, self._view_w() / 2 - self._content_offset_x(layout),
+                               self._scroll_y + self._view_h() / 2)
+            cur = self._current_page_index
+            same_row = (cur in layout.row_tops and new_page in layout.row_tops
+                        and layout.row_tops[cur] == layout.row_tops[new_page])
+            if new_page >= 0 and new_page != cur and not same_row:
+                self._current_page_index = new_page
+                self.page_changed.emit(new_page)
         # 强制重绘以确保居中
         self.update()
 
@@ -670,8 +798,8 @@ class CanvasWidget(QWidget):
     def paintEvent(self, event: QPaintEvent):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        # WPS风格画布背景：中性灰
-        painter.fillRect(self.rect(), QColor(185, 185, 190))
+        # WPS风格画布背景：中性灰（夜间模式为深灰）
+        painter.fillRect(self.rect(), QColor(40, 40, 44) if self._tint == "night" else QColor(185, 185, 190))
 
         if not self._document or not self._renderer:
             return
@@ -683,23 +811,26 @@ class CanvasWidget(QWidget):
             self._cached_images.clear()
             self._page_images_dirty = False
 
-        # 渲染所有页面（连续排列）
+        # 按当前阅读方式（单页 / 双页 / 连续）排好的页面位置
         # 按屏幕真实像素渲染：Windows 显示缩放 125%/150% 时，
         # 直接以 zoom×缩放倍数 解码原 PDF，不让 Qt 再放大位图（放大会发糊）。
         dpr = max(1.0, float(self.devicePixelRatioF()))
         zoom_key = round(self._zoom, 3)
-        y_offset = 0.0
-        for i, page in enumerate(self._document.pages):
-            pw, ph = self._page_dims(page)
-            # 判断该页是否在可视区域内
-            page_top = y_offset * self._zoom - self._scroll_y
-            page_bottom = (y_offset + ph) * self._zoom - self._scroll_y
-            if page_bottom < -50 or page_top > self._view_h() + 50:
-                y_offset += ph + PAGE_GAP / self._zoom
+        layout = self._layout()
+        offset_x = self._content_offset_x(layout)
+        view_h = self._view_h()
+        single_column = self._columns == 1
+        for i in layout.visible:
+            page = self._document.pages[i]
+            rx, ry, rw, rh = layout.rects[i]
+            page_top = ry - self._scroll_y
+            page_bottom = page_top + rh
+            if page_bottom < -50 or page_top > view_h + 50:
                 continue
+            pw, ph = self._page_dims(page)
 
             # 缓存/渲染页面图像 — key 包含 zoom 确保缩放后重渲染
-            cache_key = (i, zoom_key, round(dpr, 3))
+            cache_key = (i, zoom_key, round(dpr, 3), self._tint)
             if cache_key not in self._cached_images:
                 try:
                     # 单页位图上限约 6000 万像素，超大放大倍数时避免内存暴涨
@@ -710,6 +841,8 @@ class CanvasWidget(QWidget):
                         page, scale,
                         mode=self._renderer.render_mode
                     )
+                    # 护眼 / 夜间只改屏幕上的图像，保存的文件不受影响
+                    rendered = self._apply_tint(rendered)
                     if rendered is not None and not rendered.isNull():
                         rendered.setDevicePixelRatio(scale / self._zoom)
                     self._cached_images[cache_key] = rendered
@@ -718,19 +851,13 @@ class CanvasWidget(QWidget):
                     self._cached_images[cache_key] = None
 
             img = self._cached_images.get(cache_key)
+            x = offset_x + rx
             if img and not img.isNull():
                 painter.save()
                 # 图像按物理像素渲染，排版用逻辑尺寸
                 img_dpr = img.devicePixelRatio() or 1.0
                 pw_px_img = img.width() / img_dpr
                 ph_px_img = img.height() / img_dpr
-                view_w = self._view_w()
-                if pw_px_img <= view_w:
-                    # 页面适配视口：总空白 / 2 = 精确左右边距
-                    x = (view_w - pw_px_img) / 2.0
-                else:
-                    # 页面超宽：使用水平滚动
-                    x = -self._scroll_x
 
                 # ── WPS风格页面阴影（右下偏移） ──
                 shadow_offset = max(2, int(3 * self._zoom))
@@ -742,16 +869,19 @@ class CanvasWidget(QWidget):
                 painter.drawImage(QPointF(x, page_top), img)
                 painter.restore()
 
-            # ── WPS风格页面间距阴影（渐变效果） ──
-            gap_y = y_offset * self._zoom + ph * self._zoom - self._scroll_y
-            for gy in range(int(gap_y), int(gap_y + PAGE_GAP)):
-                alpha = int(60 * (1 - (gy - gap_y) / PAGE_GAP))
-                painter.fillRect(
-                    QRectF(0, gy, self._view_w(), 1),
-                    QColor(160, 160, 165, max(0, alpha))
-                )
+            # ── WPS风格页面间距阴影（渐变效果，单列时） ──
+            if single_column and self._tint != "night":
+                gap_y = page_bottom
+                for gy in range(int(gap_y), int(gap_y + PAGE_GAP)):
+                    alpha = int(60 * (1 - (gy - gap_y) / PAGE_GAP))
+                    painter.fillRect(
+                        QRectF(0, gy, self._view_w(), 1),
+                        QColor(160, 160, 165, max(0, alpha))
+                    )
 
-            y_offset += ph + PAGE_GAP / self._zoom
+        # 渲染后页面尺寸可能变了（第一次渲染、内容超出页面等）：按新尺寸再排一次
+        if self._layout() is not layout:
+            QTimer.singleShot(0, self.update_view)
 
         # 绘制选择覆盖层
         self._draw_selection_overlay(painter)
@@ -776,15 +906,9 @@ class CanvasWidget(QWidget):
             if page_idx is None:
                 continue
 
-            page_y = self._page_y_offset(page_idx)
-            pw = self._page_dims(self._document.pages[page_idx])[0]
-            x_center = self._page_x_offset(pw)
-
             painter.save()
-            painter.translate(x_center, page_y * self._zoom - self._scroll_y)
-            # 补偿渲染原点偏移（当内容超出 media_box 时）
-            ox, oy = getattr(self._document.pages[page_idx], '_render_origin', (0.0, 0.0))
-            painter.translate(-ox * self._zoom, -oy * self._zoom)
+            # 页面坐标原点（已补偿渲染原点偏移，适用于各种排版）
+            painter.translate(*self._page_origin_view(page_idx))
             painter.scale(self._zoom, self._zoom)
 
             # 绘制该项的精确选择框和控制点
@@ -801,14 +925,8 @@ class CanvasWidget(QWidget):
                     if sel_items[0] in page.content_items:
                         page_idx = i
                         break
-                page_y = self._page_y_offset(page_idx)
-                pw = self._page_dims(self._document.pages[page_idx])[0]
-                x_center = self._page_x_offset(pw)
                 painter.save()
-                painter.translate(x_center, page_y * self._zoom - self._scroll_y)
-                # 补偿渲染原点偏移
-                ox, oy = getattr(self._document.pages[page_idx], '_render_origin', (0.0, 0.0))
-                painter.translate(-ox * self._zoom, -oy * self._zoom)
+                painter.translate(*self._page_origin_view(page_idx))
                 painter.scale(self._zoom, self._zoom)
 
                 pen = QPen(QColor(0, 120, 215, 120), 1.5 / self._zoom, Qt.PenStyle.DashLine)
@@ -877,14 +995,8 @@ class CanvasWidget(QWidget):
         if w < 1 and h < 1:
             return
 
-        page_y = self._page_y_offset(self._box_page_index)
         painter.save()
-        pw = self._page_dims(self._document.pages[self._box_page_index])[0]
-        px = self._page_x_offset(pw)
-        painter.translate(px, page_y * self._zoom - self._scroll_y)
-        # 补偿渲染原点偏移
-        ox, oy = getattr(self._document.pages[self._box_page_index], '_render_origin', (0.0, 0.0))
-        painter.translate(-ox * self._zoom, -oy * self._zoom)
+        painter.translate(*self._page_origin_view(self._box_page_index))
         painter.scale(self._zoom, self._zoom)
         pen = QPen(QColor(0, 120, 215, 200), 1.5, Qt.PenStyle.DashLine)
         painter.setPen(pen)
@@ -938,6 +1050,12 @@ class CanvasWidget(QWidget):
         idx, page_pos = self._to_page_coord(pos)
         if self._document and 0 <= idx < len(self._document.pages):
             page = self._document.pages[idx]
+            if self._current_mode == "crop":
+                # 裁剪框按显示方向计算，旋转过的页面也可以裁剪
+                if event.button() == Qt.MouseButton.LeftButton:
+                    self._start_capture(page_pos, idx)
+                    self.update_view()
+                return
             if self._renderer is not None and self._renderer.extra_rotation(page):
                 # 旋转过的页面坐标与对象坐标不一致，暂不允许直接编辑，避免点错位置
                 self._selection.clear_selection()
@@ -976,20 +1094,20 @@ class CanvasWidget(QWidget):
             return
 
         if self._drag_active and self._drag_item:
-            _, page_pos = self._to_page_coord(pos)
+            # 按起始页计算：拖过页面边界（或双页时拖到旁边一页）位置也不会跳
+            page_pos = self._view_to_page(pos, self._drag_page_index)
             self._handle_drag_move(page_pos)
             self.update_view()
             return
 
         if self._box_selecting:
-            _, page_pos = self._to_page_coord(pos)
-            self._box_end = page_pos
+            # 拖到别的页面上时仍按起始页计算（双页并排时尤其重要）
+            self._box_end = self._view_to_page(pos, self._box_page_index)
             self.update_view()
             return
 
         if self._capturing:
-            _, page_pos = self._to_page_coord(pos)
-            self._capture_end = page_pos
+            self._capture_end = self._view_to_page(pos, self._capture_page_index)
             self.update_view()
             return
 
@@ -1008,7 +1126,7 @@ class CanvasWidget(QWidget):
         if self._current_mode == "text":
             self.setCursor(Qt.CursorShape.IBeamCursor)
             return
-        if self._current_mode in ("capture", "link", "measure", "translate"):
+        if self._current_mode in ("capture", "link", "measure", "translate", "crop"):
             self.setCursor(Qt.CursorShape.CrossCursor)
             return
         if self._current_mode == "format_painter":
@@ -1072,6 +1190,8 @@ class CanvasWidget(QWidget):
             self._capturing = False
             if self._current_mode == "translate":
                 self._finish_translate_capture()
+            elif self._current_mode == "crop":
+                self._finish_crop_box()
             elif self._current_mode == "format_painter":
                 self._finish_format_box()
             else:
@@ -1093,6 +1213,7 @@ class CanvasWidget(QWidget):
         else:
             # 触控板会同时给出横向和纵向位移，两个方向都要用上
             pd = event.pixelDelta()
+            old_y = self._scroll_y
             if not pd.isNull():
                 self._scroll_x -= pd.x()
                 self._scroll_y -= pd.y()
@@ -1100,6 +1221,15 @@ class CanvasWidget(QWidget):
                 self._scroll_x -= event.angleDelta().x()
                 self._scroll_y -= delta
             self.update_view()
+            if not self._continuous and delta and abs(self._scroll_y - old_y) < 0.5:
+                # 不连续阅读：已经滚到这一页的顶 / 底，再滚就翻页（累计一格滚轮才翻，触控板不会一下翻好几页）
+                self._flip_acc += delta
+                if abs(self._flip_acc) >= 120:
+                    step = -1 if self._flip_acc > 0 else 1
+                    self._flip_acc = 0
+                    self.flip(step, to_bottom=step < 0)
+            else:
+                self._flip_acc = 0
         event.accept()
 
     def keyPressEvent(self, event: QKeyEvent):
@@ -1149,8 +1279,12 @@ class CanvasWidget(QWidget):
         elif key == Qt.Key.Key_End and self._document:
             self.go_to_page(len(self._document.pages) - 1)
         elif key == Qt.Key.Key_Space:
-            self._scroll_y += self._view_h() * 0.9 * (-1 if mods & Qt.KeyboardModifier.ShiftModifier else 1)
+            back = bool(mods & Qt.KeyboardModifier.ShiftModifier)
+            old_y = self._scroll_y
+            self._scroll_y += self._view_h() * 0.9 * (-1 if back else 1)
             self.update_view()
+            if not self._continuous and abs(self._scroll_y - old_y) < 0.5:
+                self.flip(-1 if back else 1, to_bottom=back)
         else:
             super().keyPressEvent(event)
 
@@ -1679,11 +1813,9 @@ class CanvasWidget(QWidget):
         return x1, y1, x2, y2
 
     def _page_rect_to_global(self, page_idx: int, x1, y1, x2, y2) -> QRect:
-        page = self._document.pages[page_idx]
-        pw = self._page_dims(page)[0]
-        ox, oy = getattr(page, '_render_origin', (0.0, 0.0))
-        vx = self._page_x_offset(pw) + (x1 - ox) * self._zoom
-        vy = self._page_y_offset(page_idx) * self._zoom - self._scroll_y + (y1 - oy) * self._zoom
+        ox, oy = self._page_origin_view(page_idx)
+        vx = ox + x1 * self._zoom
+        vy = oy + y1 * self._zoom
         tl = self.mapToGlobal(QPointF(vx, vy).toPoint())
         return QRect(tl.x(), tl.y(), int((x2 - x1) * self._zoom), int((y2 - y1) * self._zoom))
 
@@ -1846,16 +1978,13 @@ class CanvasWidget(QWidget):
         if w < 1 and h < 1:
             return
 
-        page_y = self._page_y_offset(self._capture_page_index)
         painter.save()
-        pw = self._page_dims(self._document.pages[self._capture_page_index])[0]
-        px = self._page_x_offset(pw)
-        painter.translate(px, page_y * self._zoom - self._scroll_y)
+        painter.translate(*self._page_origin_view(self._capture_page_index))
         painter.scale(self._zoom, self._zoom)
 
-        # 截图：红色虚线框；翻译：蓝色；格式刷：绿色
-        base = {"translate": QColor(31, 95, 191), "format_painter": QColor(40, 150, 80)}.get(
-            self._current_mode, QColor(220, 50, 50))
+        # 截图：红色虚线框；翻译：蓝色；格式刷：绿色；裁剪：橙色
+        base = {"translate": QColor(31, 95, 191), "format_painter": QColor(40, 150, 80),
+                "crop": QColor(230, 120, 20)}.get(self._current_mode, QColor(220, 50, 50))
         pen = QPen(QColor(base.red(), base.green(), base.blue(), 200), 1.5, Qt.PenStyle.DashLine)
         painter.setPen(pen)
         painter.setBrush(QColor(base.red(), base.green(), base.blue(), 25))
@@ -1977,12 +2106,13 @@ class CanvasWidget(QWidget):
         page = self.current_page
         if not page or not self.image_editor:
             return
-        mbox = page.media_box or (0, 0, 595.28, 841.89)
-        pw, ph = mbox[2] - mbox[0], mbox[3] - mbox[1]
+        # 放在页面可见区域（裁剪过的页面为裁剪框）的中间
+        bx0, by0, bx1, by1 = pgeo.display_box(page)
+        pw, ph = bx1 - bx0, by1 - by0
         from ..io_utils.image_io import get_image_size
         iw, ih = get_image_size(image_path)
         scale = min(pw * 0.3 / max(iw, 1), ph * 0.3 / max(ih, 1), 1.0)
-        rect = Rect((pw - iw * scale) / 2, (ph - ih * scale) / 2, iw * scale, ih * scale)
+        rect = Rect(bx0 + (pw - iw * scale) / 2, by0 + (ph - ih * scale) / 2, iw * scale, ih * scale)
         self.image_editor.add_image(page, image_path, rect)
         self._page_images_dirty = True
         self._mark_modified()
@@ -2054,13 +2184,8 @@ class CanvasWidget(QWidget):
 
     def _view_to_page(self, view_pos: QPointF, page_idx: int) -> Point:
         """视口坐标 → 指定页面的页面坐标（拖动越过页面边界时仍按起始页计算）。"""
-        page = self._document.pages[page_idx]
-        pw = self._page_dims(page)[0]
-        ox, oy = getattr(page, '_render_origin', (0.0, 0.0))
-        px = (view_pos.x() - (self._page_x_offset(pw) - ox * self._zoom)) / self._zoom
-        py = (view_pos.y() - (self._page_y_offset(page_idx) * self._zoom - self._scroll_y)
-              + oy * self._zoom) / self._zoom
-        return Point(px, py)
+        vx, vy = self._page_origin_view(page_idx)
+        return Point((view_pos.x() - vx) / self._zoom, (view_pos.y() - vy) / self._zoom)
 
     def _annot_press(self, page_pos: Point, page_idx: int, page):
         mode = self._current_mode
@@ -2326,12 +2451,8 @@ class CanvasWidget(QWidget):
         from PyQt6.QtGui import QPolygonF
         from ..rendering.page_renderer import draw_arrow_head
         idx = d["page"]
-        page = self._document.pages[idx]
-        pw = self._page_dims(page)[0]
-        ox, oy = getattr(page, '_render_origin', (0.0, 0.0))
         painter.save()
-        painter.translate(self._page_x_offset(pw) - ox * self._zoom,
-                          self._page_y_offset(idx) * self._zoom - self._scroll_y - oy * self._zoom)
+        painter.translate(*self._page_origin_view(idx))
         painter.scale(self._zoom, self._zoom)
         color = QColor.fromRgbF(*[max(0.0, min(1.0, float(c))) for c in self.annot_color(d["mode"])])
         kind = d["kind"]

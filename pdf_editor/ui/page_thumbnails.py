@@ -206,9 +206,8 @@ class PageThumbnailsWidget(QWidget):
             return None
         page = self._document.pages[page_index]
         try:
-            media_box = page.media_box or (0, 0, 595.28, 841.89)
-            page_w = media_box[2] - media_box[0]
-            page_h = media_box[3] - media_box[1]
+            from ..core.page_geometry import display_box, box_size
+            page_w, page_h = box_size(display_box(page))
             if self._renderer.extra_rotation(page) in (90, 270):
                 page_w, page_h = page_h, page_w
             zoom = min(THUMB_WIDTH / max(page_w, 1), MAX_THUMB_HEIGHT / max(page_h, 1))

@@ -414,6 +414,12 @@ class MainWindow(QMainWindow):
         self.goto_page_action.setShortcut(QKeySequence("Ctrl+G"))
         self.goto_page_action.triggered.connect(self._page_goto_dialog)
 
+        # 页面工具（裁剪、从文件插入、空白页、替换）与阅读方式（单页 / 双页 / 连续、全屏、护眼 / 夜间）
+        from .page_tools_ui import create_page_tool_actions
+        from .reading_view_ui import create_reading_actions
+        create_page_tool_actions(self)
+        create_reading_actions(self)
+
         self.toggle_ribbon_action = QAction("折叠功能区", self)
         self.toggle_ribbon_action.setShortcut(QKeySequence("Ctrl+F1"))
         self.toggle_ribbon_action.triggered.connect(lambda: self.ribbon.toggle_collapsed())
@@ -525,8 +531,14 @@ class MainWindow(QMainWindow):
         pg = r.add_page("页面")
         g = pg.add_group("插入与删除")
         g.add_large(self.add_page_action, "page_add")
-        g.add_large(self.duplicate_page_action, "page_duplicate")
-        g.add_large(self.delete_page_action, "page_delete")
+        g.add_large(self.insert_from_file_action, "page_insert_file")
+        g.add_large(self.replace_page_action, "page_replace")
+        g.add_small(self.insert_blank_action, "page_blank")
+        g.add_small(self.duplicate_page_action, "page_duplicate")
+        g.add_small(self.delete_page_action, "page_delete")
+        g = pg.add_group("裁剪")
+        g.add_large(self.crop_page_action, "page_crop")
+        g.add_small(self.crop_margins_action, "page_crop")
         g = pg.add_group("旋转")
         g.add_large(self.rotate_left_action, "rotate_left")
         g.add_large(self.rotate_right_action, "rotate_right")
@@ -552,6 +564,14 @@ class MainWindow(QMainWindow):
         g.add_large(self.fit_width_action, "fit_width")
         g.add_small(self.zoom_in_action, "zoom_in")
         g.add_small(self.zoom_out_action, "zoom_out")
+        g = view.add_group("阅读方式")
+        g.add_large(self.view_single_action, "layout_single")
+        g.add_large(self.view_double_action, "layout_double")
+        g.add_large(self.view_continuous_action, "layout_continuous")
+        g.add_large(self.fullscreen_action, "fullscreen")
+        g = view.add_group("背景")
+        g.add_large(self.eye_care_action, "eye_care")
+        g.add_large(self.night_mode_action, "night_mode")
         g = view.add_group("窗口")
         self._view_window_group = g
         g.add_large(self.toggle_thumbnails_action, "panel_left")
@@ -751,6 +771,10 @@ class MainWindow(QMainWindow):
         self.screen_translator = ScreenTranslator(self)
         self.canvas.translate_requested.connect(self._on_canvas_translate)
         self.canvas.format_painter_finished.connect(lambda: self.format_painter_action.setChecked(False))
+        # ── 裁剪页面：框出区域后确认边距和范围 ──
+        self.canvas.crop_box_drawn.connect(self._page_tools.on_crop_box_drawn)
+        # ── 恢复上次的阅读方式（单页 / 双页、连续阅读、护眼 / 夜间） ──
+        self._reading_view.apply_saved_settings()
         self._global_hotkey = GlobalHotkey(SCREEN_HOTKEY, self._screen_translate)
 
     # ------------------------------------------------------------------
@@ -1184,6 +1208,9 @@ class MainWindow(QMainWindow):
         if keep != "capture" and self.capture_mode_action.isChecked():
             self.capture_mode_action.setChecked(False)
             self.canvas.deactivate_capture_mode()
+        if keep != "crop" and (self.crop_page_action.isChecked() or self.canvas._current_mode == "crop"):
+            self.crop_page_action.setChecked(False)
+            self.canvas.deactivate_crop_mode()
         if keep != "translate" and self.box_translate_action.isChecked():
             self.box_translate_action.setChecked(False)
             if self.canvas._current_mode == "translate":
@@ -1604,6 +1631,7 @@ class MainWindow(QMainWindow):
         self.main_toolbar.set_active_mode(mode)
         if mode == "select":
             self.capture_mode_action.setChecked(False)
+            self.crop_page_action.setChecked(False)
             self.measure_action.setChecked(False)
             self.box_translate_action.setChecked(False)
             self.format_painter_action.setChecked(False)
@@ -1714,8 +1742,11 @@ class MainWindow(QMainWindow):
         """翻页：delta = -1 上一页，+1 下一页。"""
         if self.document is None:
             return
-        new_idx = self.canvas._current_page_index + delta
-        if 0 <= new_idx < self.document.page_count:
+        # 双页时一次翻两页
+        step = delta * self.canvas.page_step()
+        cur = self.canvas._current_page_index
+        new_idx = max(0, min(cur + step, self.document.page_count - 1))
+        if new_idx != cur:
             self.canvas.go_to_page(new_idx)
 
     def _page_action(self, action: str, rows: list):
@@ -1834,7 +1865,7 @@ class MainWindow(QMainWindow):
     def _current_page_signature(self):
         if not self.document:
             return ()
-        return tuple((id(p), p.rotation) for p in self.document.pages)
+        return tuple((id(p), p.rotation, getattr(p, "view_crop", None)) for p in self.document.pages)
 
     def _refresh_thumbnails_after_edit(self):
         sig = self._current_page_signature()
@@ -1888,6 +1919,14 @@ class MainWindow(QMainWindow):
         self.metadata_action.setEnabled(has_doc)
         self.security_action.setEnabled(has_doc)
         self.split_action.setEnabled(has_doc)
+        from .page_tools_ui import PAGE_TOOL_ACTION_NAMES
+        for name in PAGE_TOOL_ACTION_NAMES:
+            getattr(self, name).setEnabled(has_doc)
+        if not has_doc and self.crop_page_action.isChecked():
+            self.crop_page_action.setChecked(False)
+            if hasattr(self, "canvas"):
+                self.canvas.deactivate_crop_mode()
+        self.fullscreen_action.setEnabled(has_doc or self._reading_view.is_fullscreen)
         for act in list(self._annot_mode_actions.values()) + [
                 self.annot_color_action, self.annot_width_action, self.annot_delete_action]:
             act.setEnabled(has_doc)

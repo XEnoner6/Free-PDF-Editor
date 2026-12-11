@@ -39,6 +39,7 @@ from ..io_utils.mupdf_utils import suppress_mupdf_errors
 from ..core import edit_tracking as et
 from ..core.fitz_saver import page_for_display
 from ..core import source_fonts
+from ..core.page_geometry import display_box
 
 # 已注册到 Qt 的原嵌入字体：字体标识 → 字体族名（None 表示 Qt 读不了）
 _qt_families: dict = {}
@@ -127,11 +128,15 @@ class PageRenderer:
 
     def _render_unrotated(self, page: Page, zoom: float, actual_mode: str) -> QImage:
 
-        media_box = page.media_box or (0, 0, 595.28, 841.89)
-        mb_x0, mb_y0 = media_box[0], media_box[1]
-        mb_x1, mb_y1 = media_box[2], media_box[3]
+        # 页面区域：原 PDF 页面按 PyMuPDF 的页面范围（已含原 CropBox 和 /Rotate），
+        # 新建页按 media_box；在编辑器里裁剪过的页面只显示裁剪框内的部分。
+        mb_x0, mb_y0, mb_x1, mb_y1 = display_box(page)
+        cropped = bool(getattr(page, "view_crop", None))
 
-        if page.content_items:
+        if cropped:
+            # 裁剪框以外的内容保存后也看不到，显示时一并裁掉
+            min_x, min_y, max_x, max_y = mb_x0, mb_y0, mb_x1, mb_y1
+        elif page.content_items:
             min_x = min(mb_x0, min(it.rect.x for it in page.content_items if it.visible))
             min_y = min(mb_y0, min(it.rect.y for it in page.content_items if it.visible))
             max_x = max(mb_x1, max(it.rect.x + it.rect.width for it in page.content_items if it.visible))
@@ -193,16 +198,11 @@ class PageRenderer:
             return base
 
         try:
+            box = display_box(page)
             with suppress_mupdf_errors():
                 mat = fitz.Matrix(zoom, zoom)
-                # 渲染完整 MediaBox 区域
-                if page.media_box:
-                    clip = fitz.Rect(
-                        page.media_box[0], page.media_box[1],
-                        page.media_box[2], page.media_box[3]
-                    )
-                else:
-                    clip = None
+                # 渲染页面区域（裁剪过的页面只渲染裁剪框）
+                clip = fitz.Rect(*box)
                 pix = fitz_page.get_pixmap(matrix=mat, alpha=False, clip=clip)
 
             # 转换为 QImage
@@ -218,8 +218,7 @@ class PageRenderer:
             # fitz 渲染使用 media_box 原点；扩展画布从 (ox, oy) 开始
             ox, oy = getattr(self, '_page_origin', (0.0, 0.0))
             # 偏移 = media_box原点 - 扩展画布原点；media_box 通常为 (0,0)
-            mb_ox = page.media_box[0] if page.media_box else 0.0
-            mb_oy = page.media_box[1] if page.media_box else 0.0
+            mb_ox, mb_oy = box[0], box[1]
             offset_x = int((mb_ox - ox) * zoom)
             offset_y = int((mb_oy - oy) * zoom)
 

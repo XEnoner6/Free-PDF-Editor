@@ -126,9 +126,11 @@ class DocumentMerger:
         if not docs:
             raise RuntimeError("没有成功加载任何文档")
         merged = DocumentMerger.merge(docs)
-        # 关闭打开的临时文档以释放资源
-        for d in docs:
-            d.close()
+        # 合并后的页面仍引用这些文件里的原页面（显示和保存都要用），
+        # 所以先不关闭，交给合并文档在保存或关闭时一并关闭
+        sources = list(getattr(merged, "_external_sources", None) or [])
+        sources.extend(docs)
+        merged._external_sources = sources
         return merged
 
     # ------------------------------------------------------------------

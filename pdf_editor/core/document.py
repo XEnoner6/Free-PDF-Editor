@@ -313,7 +313,24 @@ class Document:
         if settings is not None and settings.enabled:
             password = settings.owner_password or settings.user_password or None
         self._load(file_path, password)
+        # 页面已全部从新文件重新载入，插入页面时打开的其他文件不再需要
+        self._close_external_sources()
         logger.info("保存成功。")
+
+    def _close_external_sources(self) -> None:
+        """关闭“插入 / 替换页面”时打开的其他 PDF（它们的页面曾被引用）。"""
+        for src in getattr(self, "_external_sources", None) or []:
+            try:
+                src.close()
+            except Exception:
+                logger.debug("关闭来源文件失败", exc_info=True)
+            tmp = getattr(src, "_temp_copy", None)
+            if tmp:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+        self._external_sources = []
 
     def _keep_original_encryption(self, password: Optional[str], auth: int) -> None:
         """打开的是带打开密码的加密文件时，记下原来的加密算法和权限，
@@ -497,6 +514,7 @@ class Document:
 
     def close(self) -> None:
         """关闭文档，释放资源。"""
+        self._close_external_sources()
         if self._fitz_doc:
             try:
                 self._fitz_doc.close()
