@@ -34,6 +34,7 @@ from ..core.formula_editor import FormulaEditor
 from ..core.layer_manager import LayerManager
 
 from ..rendering.page_renderer import PageRenderer
+from ..io_utils.mupdf_utils import page_text_dict, page_text_in
 from ..rendering.selection import SelectionManager, HandleRole
 from ..utils.geometry import Rect, Point
 from ..core import page_geometry as pgeo
@@ -1948,7 +1949,7 @@ class CanvasWidget(QWidget):
         fpage = page_for_display(page)
         if fpage is not None:
             try:
-                text = fpage.get_text("text", clip=clip, sort=True)
+                text = page_text_in(fpage, clip)
             except Exception:
                 logger.debug("读取区域文字失败", exc_info=True)
         # 新加的、改过的文字不在原页面里，单独补上
@@ -2454,7 +2455,7 @@ class CanvasWidget(QWidget):
         fpage = page_for_display(page)
         if fpage is not None:
             try:
-                raw = fpage.get_text("rawdict")
+                raw = page_text_dict(fpage, raw=True)
             except Exception:
                 logger.debug("读取文字层失败", exc_info=True)
                 raw = {}

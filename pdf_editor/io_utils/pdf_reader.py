@@ -22,10 +22,33 @@ from ..core.content_items import (
     AnnotationType,
 )
 from ..utils.geometry import Rect, Point
-from .mupdf_utils import suppress_mupdf_errors
+from .mupdf_utils import suppress_mupdf_errors, page_text_dict
 from ..core import source_fonts
 
 logger = logging.getLogger(__name__)
+
+
+def _line_rotation(direction) -> int:
+    """文字行方向（页面坐标，y 向下）→ 顺时针旋转角度。只认 0/90/180/270，斜排文字按水平处理。"""
+    import math
+    try:
+        dx, dy = float(direction[0]), float(direction[1])
+    except Exception:
+        return 0
+    ang = math.degrees(math.atan2(dy, dx)) % 360
+    for a in (0, 90, 180, 270, 360):
+        if abs(ang - a) < 2.0:
+            return a % 360
+    return 0
+
+
+def _to_page_rect(fitz_page, r) -> "fitz.Rect":
+    """PyMuPDF 未旋转坐标的矩形 → 页面坐标（已按 /Rotate 转好方向）。"""
+    rect = fitz.Rect(r)
+    if fitz_page.rotation:
+        rect = rect * fitz_page.rotation_matrix
+        rect.normalize()
+    return rect
 
 
 # 字体名称映射：将常见 PDF 基本字体映射为可在系统中使用的名称
@@ -125,7 +148,8 @@ def _extract_text_blocks(page: Page, fitz_page: fitz.Page) -> None:
     """从 PyMuPDF 页面提取文本块，每个 span 创建独立的 TextItem。
     使用 fitz 原始 bbox 作为精确边界，不做任何扩展。"""
     try:
-        text_dict = fitz_page.get_text("dict")
+        # 页面坐标（已按 /Rotate 转好方向），不含表单域 / 批注外观里的文字
+        text_dict = page_text_dict(fitz_page)
     except Exception as e:
         logger.warning("提取文本失败: %s", e)
         return
@@ -140,6 +164,8 @@ def _extract_text_blocks(page: Page, fitz_page: fitz.Page) -> None:
             spans = line.get("spans", [])
             if not spans:
                 continue
+            # 文字方向：页面带 /Rotate 或竖排的文字，行方向不是水平向右
+            line_rot = _line_rotation(line.get("dir"))
 
             # 每个 span 独立成为一个 TextItem（保持字体/大小/颜色准确）
             for span in spans:
@@ -157,7 +183,13 @@ def _extract_text_blocks(page: Page, fitz_page: fitz.Page) -> None:
 
                 # 使用 fitz 原始 bbox 作为精确边界 — 不扩展！
                 x0, y0, x1, y1 = bbox[0], bbox[1], bbox[2], bbox[3]
-                text_rect = Rect(x0, y0, x1 - x0, y1 - y0)
+                if line_rot in (90, 270):
+                    # 内容项的 rect 是“转正后”的文字框，绕中心旋转 rotation 度后正好盖住原文
+                    cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+                    w, h = y1 - y0, x1 - x0
+                    text_rect = Rect(cx - w / 2, cy - h / 2, w, h)
+                else:
+                    text_rect = Rect(x0, y0, x1 - x0, y1 - y0)
 
                 font_name = _map_font_name(span.get("font", "Arial"))
                 font_size = span.get("size", 12.0)
@@ -179,6 +211,8 @@ def _extract_text_blocks(page: Page, fitz_page: fitz.Page) -> None:
                     italic=italic,
                     opacity=0.0,  # WPS风格：原文由fitZ背景渲染，覆盖层透明仅作命中
                 )
+                if line_rot:
+                    text_item.rotation = float(line_rot)
                 # 记下原文件里嵌入的字体，改字时用同一套字体显示和保存
                 source_fonts.attach(text_item, fitz_page, font_index, span.get("font") or "")
                 page.add_item(text_item)
@@ -336,8 +370,8 @@ def _extract_images(page: Page, fitz_page: fitz.Page,
             if not rects:
                 continue
 
-            # 取所有显示矩形（图像可能在页面上出现多次）
-            for image_rect in rects:
+            # 取所有显示矩形（图像可能在页面上出现多次）；换成页面坐标（已按 /Rotate 转好方向）
+            for image_rect in (_to_page_rect(fitz_page, r) for r in rects):
                 # 提取图像字节流
                 base_image = fitz_page.parent.extract_image(xref)
                 if base_image is None:
@@ -387,6 +421,8 @@ def _extract_shapes(page: Page, fitz_page: fitz.Page) -> None:
             rect = drawing.get("rect")
             if rect is None:
                 continue
+            # get_drawings 是未旋转坐标，换成页面坐标
+            rect = _to_page_rect(fitz_page, rect)
 
             # 转换 rect (fitz.Rect) 为我们的 Rect
             width = rect.x1 - rect.x0

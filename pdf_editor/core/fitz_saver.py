@@ -95,7 +95,9 @@ def _morph_for(rect: "fitz.Rect", degrees: float):
     if not degrees or abs(degrees % 360) < 0.01:
         return None
     center = fitz.Point((rect.x0 + rect.x1) / 2, (rect.y0 + rect.y1) / 2)
-    return (center, fitz.Matrix(degrees))
+    # 画布上的 rotation 是屏幕上顺时针；PyMuPDF 的 morph 矩阵在 PDF 坐标（y 向上）里起作用，
+    # fitz.Matrix(角度) 在页面上看是逆时针，所以取负值，保存结果才与画面一致
+    return (center, fitz.Matrix(-degrees))
 
 
 def _rgb(color) -> Optional[Tuple[float, float, float]]:
@@ -138,12 +140,14 @@ def pick_font(text: str, font_name: str, bold: bool, italic: bool) -> str:
 
 
 def _text_width(line: str, fontname: str, fontsize: float) -> float:
+    # 先用 Font.text_length：fitz.get_text_length 把不换行空格（PDF 里常见）算成 0 宽，
+    # 量出来偏窄，写入时文本框会把一行折成两行
     try:
-        return fitz.get_text_length(line, fontname=fontname, fontsize=fontsize)
+        return fitz.Font(fontname).text_length(line, fontsize=fontsize)
     except Exception:
         pass
     try:
-        return fitz.Font(fontname).text_length(line, fontsize=fontsize)
+        return fitz.get_text_length(line, fontname=fontname, fontsize=fontsize)
     except Exception:
         pass
     return sum(1.0 if _is_cjk_char(c) else 0.55 for c in line) * fontsize
@@ -234,6 +238,16 @@ def apply_erasures(fpage: "fitz.Page", page, for_display: bool = False) -> int:
             continue
         rect = _frect(*r)
         if isinstance(item, TextItem):
+            # 旋转过的原文（带 /Rotate 的页面、竖排文字）：先按原角度转到页面上实际占的位置，
+            # 再向内收（收的是行高方向）
+            rot = et.original_rotation(item) % 180
+            if 45 < rot < 135:
+                cx, cy = (rect.x0 + rect.x1) / 2, (rect.y0 + rect.y1) / 2
+                w, h = rect.height, rect.width
+                dx = rect.height * 0.2
+                dy = min(0.5, rect.width * 0.05)
+                texts.append(fitz.Rect(cx - w / 2 + dx, cy - h / 2 + dy, cx + w / 2 - dx, cy + h / 2 - dy))
+                continue
             # 文字按“字符框与抹除区相交”删除。稍微向内收，避免误删上下相邻行。
             dy = rect.height * 0.2
             dx = min(0.5, rect.width * 0.05)
@@ -342,8 +356,12 @@ def _write_text(fpage: "fitz.Page", item: TextItem, use_original: bool = True) -
     if need_h > rect.height:
         rect.y1 = rect.y0 + need_h
 
-    morph = _morph_for(rect, item.rotation)
     target = _derotate(fpage, rect)
+    target.normalize()
+    # 与画布一致，绕内容项本身（加宽之前）的中心旋转；morph 作用在写入用的未旋转坐标里
+    pivot = _derotate(fpage, _item_frect(item))
+    pivot.normalize()
+    morph = _morph_for(pivot, item.rotation)
     kwargs = dict(
         fontname=fontname, fontsize=size, color=color, align=align,
         rotate=fpage.rotation, morph=morph,
@@ -359,8 +377,10 @@ def _write_text(fpage: "fitz.Page", item: TextItem, use_original: bool = True) -
         _write_text(fpage, item, use_original=False)
         return
     if rc < 0:
-        # 放不下：加高后再试一次
-        target = fitz.Rect(target.x0, target.y0, target.x1, target.y1 + (-rc) + size * 2)
+        # 放不下：加高后再试一次（在画面坐标里往下加高，再换算；带 /Rotate 的页面上方向才对）
+        taller = fitz.Rect(rect.x0, rect.y0, rect.x1, rect.y1 + (-rc) + size * 2)
+        target = _derotate(fpage, taller)
+        target.normalize()
         rc = fpage.insert_textbox(target, text, **kwargs)
     if rc < 0:
         # 仍放不下：按基线逐行写入，保证内容不丢

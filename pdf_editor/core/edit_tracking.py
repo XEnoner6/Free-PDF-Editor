@@ -124,6 +124,12 @@ def original_rect(item: ContentItem) -> Optional[Tuple[float, float, float, floa
     return getattr(item, _ORIG_RECT_ATTR, None)
 
 
+def original_rotation(item: ContentItem) -> float:
+    """原始内容项读入时的旋转角度（带 /Rotate 的页面或竖排文字不为 0）。"""
+    orig = getattr(item, _ORIG_ATTR, None) or {}
+    return float(orig.get("rotation", 0.0) or 0.0)
+
+
 def is_dirty(item: ContentItem) -> bool:
     """原始内容项是否被改过。新加的内容项不算（它们总是需要写入）。"""
     orig = getattr(item, _ORIG_ATTR, None)

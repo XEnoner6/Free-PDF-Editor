@@ -69,6 +69,20 @@ def _qt_family_for(item) -> Tuple[Optional[str], bool]:
 logger = logging.getLogger(__name__)
 
 
+def _item_extent(item) -> Tuple[float, float, float, float]:
+    """内容项在页面上实际占的范围（按 rotation 绕中心旋转后的外接矩形）。"""
+    import math
+    r = item.rect
+    rot = float(getattr(item, "rotation", 0) or 0) % 360
+    if rot < 0.01:
+        return (r.x, r.y, r.x + r.width, r.y + r.height)
+    cx, cy = r.x + r.width / 2, r.y + r.height / 2
+    a = math.radians(rot)
+    hw = (abs(r.width * math.cos(a)) + abs(r.height * math.sin(a))) / 2
+    hh = (abs(r.width * math.sin(a)) + abs(r.height * math.cos(a))) / 2
+    return (cx - hw, cy - hh, cx + hw, cy + hh)
+
+
 class PageRenderer:
     """
     将单个 PDF 页面（原始内容 + 编辑层）渲染为 QImage。
@@ -135,16 +149,17 @@ class PageRenderer:
         mb_x0, mb_y0, mb_x1, mb_y1 = display_box(page)
         cropped = bool(getattr(page, "view_crop", None))
 
-        if cropped:
-            # 裁剪框以外的内容保存后也看不到，显示时一并裁掉
-            min_x, min_y, max_x, max_y = mb_x0, mb_y0, mb_x1, mb_y1
-        elif page.content_items:
-            min_x = min(mb_x0, min(it.rect.x for it in page.content_items if it.visible))
-            min_y = min(mb_y0, min(it.rect.y for it in page.content_items if it.visible))
-            max_x = max(mb_x1, max(it.rect.x + it.rect.width for it in page.content_items if it.visible))
-            max_y = max(mb_y1, max(it.rect.y + it.rect.height for it in page.content_items if it.visible))
-        else:
-            min_x, min_y, max_x, max_y = mb_x0, mb_y0, mb_x1, mb_y1
+        min_x, min_y, max_x, max_y = mb_x0, mb_y0, mb_x1, mb_y1
+        if not cropped:
+            # 新加的 / 改过的内容拖到页面外时扩大画布，方便拖回来；
+            # 未改动的原始内容超出页面的部分在阅读器里本来就看不到，不扩大画布。
+            # （裁剪过的页面：裁剪框以外的内容保存后也看不到，显示时一并裁掉）
+            for it in page.content_items:
+                if not et.needs_overlay(it):
+                    continue
+                x0, y0, x1, y1 = _item_extent(it)
+                min_x, min_y = min(min_x, x0), min(min_y, y0)
+                max_x, max_y = max(max_x, x1), max(max_y, y1)
 
         self._page_origin = (min_x, min_y)
         width_pt = max_x - min_x
