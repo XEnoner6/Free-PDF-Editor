@@ -23,6 +23,7 @@ from ..core.content_items import (
 )
 from ..utils.geometry import Rect, Point
 from .mupdf_utils import suppress_mupdf_errors
+from ..core import source_fonts
 
 logger = logging.getLogger(__name__)
 
@@ -83,6 +84,9 @@ def parse_page_content(
     except Exception as e:
         logger.exception("解析页面内容时出错: %s", e)
 
+    # 记录原始内容：保存时只重写被改过/删除的部分，其余保持原样
+    from ..core.edit_tracking import mark_page_originals
+    mark_page_originals(page)
     return page
 
 
@@ -124,6 +128,8 @@ def _extract_text_blocks(page: Page, fitz_page: fitz.Page) -> None:
     except Exception as e:
         logger.warning("提取文本失败: %s", e)
         return
+
+    font_index = source_fonts.page_font_index(fitz_page)
 
     for block in text_dict.get("blocks", []):
         if block.get("type") != 0:
@@ -172,6 +178,8 @@ def _extract_text_blocks(page: Page, fitz_page: fitz.Page) -> None:
                     italic=italic,
                     opacity=0.0,  # WPS风格：原文由fitZ背景渲染，覆盖层透明仅作命中
                 )
+                # 记下原文件里嵌入的字体，改字时用同一套字体显示和保存
+                source_fonts.attach(text_item, fitz_page, font_index, span.get("font") or "")
                 page.add_item(text_item)
 
     logger.debug("提取文本块完成，共添加 %d 个 TextItem。",

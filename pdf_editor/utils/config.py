@@ -6,6 +6,7 @@
 import json
 import logging
 import os
+import sys
 from pathlib import Path
 from threading import Lock
 from typing import Any, Dict, Optional

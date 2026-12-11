@@ -131,6 +131,13 @@ def launch_gui(filepath: Optional[str] = None, theme: str = "default"):
     else:
         app.setWindowIcon(get_icon("file_new"))
 
+    # 统一控件风格和中文字体，各台 Windows 上看起来一致
+    from PyQt6.QtGui import QFont
+    app.setStyle("Fusion")
+    ui_font = QFont("Microsoft YaHei UI", 9)
+    ui_font.setStyleHint(QFont.StyleHint.SansSerif)
+    app.setFont(ui_font)
+
     # 加载样式表
     qss = load_stylesheet(theme)
     if qss:
@@ -143,7 +150,6 @@ def launch_gui(filepath: Optional[str] = None, theme: str = "default"):
 
     config = AppConfig()
     window = MainWindow(config)
-    window.setWindowTitle("PDF Editor")
     window.resize(1280, 860)
     window.show()
 

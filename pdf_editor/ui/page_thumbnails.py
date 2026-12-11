@@ -1,16 +1,20 @@
 """
-页面缩略图面板：以缩略图形式展示文档所有页面，支持点击跳转，
-当前页面高亮，并响应文档变化。
+页面缩略图面板（类似 WPS / Office 左侧“页面”栏）：
+- 单击跳转，当前页高亮
+- Ctrl / Shift 多选
+- 拖动调整页面顺序
+- 右键菜单：插入空白页、复制、删除、旋转、提取为新 PDF
+- 缩略图有焦点时按 Delete 删除所选页面
 """
 
 import logging
-from typing import Optional, Dict
+from typing import Optional, Dict, List
 
 from PyQt6.QtCore import pyqtSignal, Qt, QSize
-from PyQt6.QtGui import QPixmap, QIcon, QColor, QPainter
+from PyQt6.QtGui import QPixmap, QIcon
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QListWidget, QListWidgetItem,
-    QAbstractItemView, QApplication,
+    QAbstractItemView, QMenu,
 )
 
 from ..core.document import Document
@@ -18,19 +22,48 @@ from ..rendering.page_renderer import PageRenderer
 
 logger = logging.getLogger(__name__)
 
+
+def _menu_action(menu, text, slot):
+    """在菜单里加一项并连接槽函数（兼容各版本 PyQt6）。"""
+    act = menu.addAction(text)
+    act.triggered.connect(lambda _checked=False: slot())
+    return act
+
 # 缩略图宽度（像素）
 THUMB_WIDTH = 140
 # 缩略图高度根据页面比例自动计算，最大不超过 200
 MAX_THUMB_HEIGHT = 200
 
 
+class _ThumbList(QListWidget):
+    """支持拖动排序的列表；放下时通知外部，由外部用可撤销命令真正移动页面。"""
+
+    page_dropped = pyqtSignal(int, int)  # from_index, to_index
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setDragDropMode(QAbstractItemView.DragDropMode.InternalMove)
+        self.setDefaultDropAction(Qt.DropAction.MoveAction)
+
+    def dropEvent(self, event):
+        src = self.currentRow()
+        target_item = self.itemAt(event.position().toPoint())
+        dst = self.row(target_item) if target_item is not None else self.count() - 1
+        # 不让 Qt 自己挪动列表项，交给文档模型处理后再整体刷新
+        event.setDropAction(Qt.DropAction.IgnoreAction)
+        event.accept()
+        if src >= 0 and dst >= 0 and src != dst:
+            self.page_dropped.emit(src, dst)
+
+
 class PageThumbnailsWidget(QWidget):
-    """
-    页面缩略图列表，显示在可停靠侧边栏中。
-    """
+    """页面缩略图列表，显示在可停靠侧边栏中。"""
 
     # 用户点击某一页时发射，参数为页面索引（从0开始）
     page_selected = pyqtSignal(int)
+    # 右键菜单 / 拖动发出的页面操作请求，由主窗口执行（便于撤销和刷新画布）
+    # 操作名: insert_before / insert_after / duplicate / delete / rotate_left / rotate_right / extract / move
+    page_action_requested = pyqtSignal(str, list)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -46,19 +79,30 @@ class PageThumbnailsWidget(QWidget):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
 
-        self._list = QListWidget()
-        self._list.setViewMode(QListWidget.ViewMode.ListMode)
-        self._list.setMovement(QListWidget.Movement.Static)
-        self._list.setResizeMode(QListWidget.ResizeMode.Fixed)
+        self._list = _ThumbList()
+        self._list.setViewMode(QListWidget.ViewMode.IconMode)
+        self._list.setFlow(QListWidget.Flow.TopToBottom)
+        self._list.setWrapping(False)
+        self._list.setResizeMode(QListWidget.ResizeMode.Adjust)
         self._list.setUniformItemSizes(False)
-        self._list.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self._list.setSpacing(6)
+        self._list.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self._list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self._list.setIconSize(QSize(THUMB_WIDTH, 100))  # 初始图标大小，实际会调整
+        self._list.setIconSize(QSize(THUMB_WIDTH, MAX_THUMB_HEIGHT))
+        self._list.setStyleSheet(
+            "QListWidget{background:#f3f3f3;border:none;}"
+            "QListWidget::item{color:#555;padding:4px;border:2px solid transparent;border-radius:3px;}"
+            "QListWidget::item:selected{background:#dbe8f8;border-color:#2b79d8;color:#1d4f91;}"
+        )
         self._list.itemClicked.connect(self._on_item_clicked)
+        self._list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self._list.customContextMenuRequested.connect(self._show_menu)
+        self._list.page_dropped.connect(lambda a, b: self.page_action_requested.emit("move", [a, b]))
 
         layout.addWidget(self._list)
 
-    def set_document(self, document: Document, renderer: PageRenderer):
+    # ------------------------------------------------------------------
+    def set_document(self, document: Optional[Document], renderer: Optional[PageRenderer]):
         """设置要显示的文档和渲染器。"""
         self._document = document
         self._renderer = renderer
@@ -70,9 +114,16 @@ class PageThumbnailsWidget(QWidget):
         """刷新缩略图列表（当页面增删或内容改变时调用）。"""
         self._thumb_cache.clear()
         self._rebuild_list()
-        # 重新高亮当前页
         if 0 <= self._current_index < self._list.count():
             self._list.setCurrentRow(self._current_index)
+
+    def refresh_page(self, index: int):
+        """只刷新一页的缩略图（编辑内容后调用）。"""
+        self._thumb_cache.pop(index, None)
+        if 0 <= index < self._list.count():
+            pix = self._get_thumbnail(index)
+            if pix:
+                self._list.item(index).setIcon(QIcon(pix))
 
     def set_current_page(self, index: int):
         """高亮指定页（由主窗口同步）。"""
@@ -81,6 +132,53 @@ class PageThumbnailsWidget(QWidget):
         self._current_index = index
         if 0 <= index < self._list.count():
             self._list.setCurrentRow(index)
+            self._list.scrollToItem(self._list.item(index))
+
+    def has_focus(self) -> bool:
+        return self._list.hasFocus()
+
+    def delete_selected_pages(self):
+        """主窗口的“删除”(Del) 在缩略图有焦点时调用。"""
+        self._request("delete")
+
+    def selected_indices(self) -> List[int]:
+        rows = sorted({self._list.row(it) for it in self._list.selectedItems()})
+        if not rows and self._current_index >= 0:
+            rows = [self._current_index]
+        return rows
+
+    # ------------------------------------------------------------------
+    # 右键菜单
+    # ------------------------------------------------------------------
+    def _request(self, action: str):
+        rows = self.selected_indices()
+        if rows:
+            self.page_action_requested.emit(action, rows)
+
+    def _show_menu(self, pos):
+        if not self._document:
+            return
+        item = self._list.itemAt(pos)
+        if item is not None and not item.isSelected():
+            self._list.clearSelection()
+            item.setSelected(True)
+            self._list.setCurrentItem(item)
+        rows = self.selected_indices()
+        many = len(rows) > 1
+        menu = QMenu(self)
+        _menu_action(menu, "在前面插入空白页", lambda: self._request("insert_before"))
+        _menu_action(menu, "在后面插入空白页", lambda: self._request("insert_after"))
+        _menu_action(menu, "复制页面", lambda: self._request("duplicate"))
+        menu.addSeparator()
+        _menu_action(menu, "向左旋转 90°", lambda: self._request("rotate_left"))
+        _menu_action(menu, "向右旋转 90°", lambda: self._request("rotate_right"))
+        menu.addSeparator()
+        _menu_action(menu, "提取为新 PDF...", lambda: self._request("extract"))
+        menu.addSeparator()
+        del_act = _menu_action(menu, f"删除所选 {len(rows)} 页" if many else "删除页面",
+                               lambda: self._request("delete"))
+        del_act.setEnabled(len(rows) < len(self._document.pages))
+        menu.exec(self._list.viewport().mapToGlobal(pos))
 
     # ------------------------------------------------------------------
     # 内部列表构建
@@ -90,54 +188,42 @@ class PageThumbnailsWidget(QWidget):
         self._list.clear()
         if not self._document or not self._renderer:
             return
-
         for i, page in enumerate(self._document.pages):
             item = QListWidgetItem()
             item.setData(Qt.ItemDataRole.UserRole, i)
-            # 占位文本
-            item.setText(f"第 {i+1} 页")
-            # 异步生成缩略图（这里采用同步+processEvents 简单处理）
+            item.setText(str(i + 1))
+            item.setTextAlignment(Qt.AlignmentFlag.AlignHCenter)
             thumb = self._get_thumbnail(i)
             if thumb:
                 item.setIcon(QIcon(thumb))
             self._list.addItem(item)
 
-        # 更新图标大小以适应实际缩略图尺寸（取第一页大小）
-        if self._list.count() > 0:
-            first_pix = self._get_thumbnail(0)
-            if first_pix:
-                self._list.setIconSize(first_pix.size())
-
     def _get_thumbnail(self, page_index: int) -> Optional[QPixmap]:
         """获取指定页的缩略图，利用缓存。"""
         if page_index in self._thumb_cache:
             return self._thumb_cache[page_index]
-
         if not self._document or not self._renderer:
             return None
-
         page = self._document.pages[page_index]
         try:
-            # 缩略图缩放因子: 宽度固定为 THUMB_WIDTH
             media_box = page.media_box or (0, 0, 595.28, 841.89)
-            page_width = media_box[2] - media_box[0]
-            zoom = THUMB_WIDTH / page_width if page_width > 0 else 0.15
-            # 使用 PageRenderer 渲染页面
-            # 注意：render_page 需要一个 fitz.Page，这里假设 PageRenderer 能够处理
-            # 由于 PageRenderer 依赖 fitz_page，如果文档是从 PDF 加载的，页面上会存储 _fitz_page
-            # 若没有，则创建空白占位图
-            from PyQt6.QtGui import QImage
-            fitz_page = getattr(page, '_fitz_page', None)
-            if fitz_page is None:
-                # 生成一个纯色占位图
-                img = QImage(int(page_width * zoom), int((media_box[3]-media_box[1])*zoom),
-                             QImage.Format.Format_ARGB32)
-                img.fill(Qt.GlobalColor.white)
-                pix = QPixmap.fromImage(img)
-            else:
-                img = self._renderer.render_page(page, zoom, mode="preview")
-                pix = QPixmap.fromImage(img)
-
+            page_w = media_box[2] - media_box[0]
+            page_h = media_box[3] - media_box[1]
+            if self._renderer.extra_rotation(page) in (90, 270):
+                page_w, page_h = page_h, page_w
+            zoom = min(THUMB_WIDTH / max(page_w, 1), MAX_THUMB_HEIGHT / max(page_h, 1))
+            # 缩略图和画布使用同一渲染器：空白页、编辑后的内容、旋转都能正确显示。
+            # 渲染会改写 page._render_size，画完后恢复，避免影响画布排版。
+            saved_size = getattr(page, "_render_size", None)
+            saved_origin = getattr(page, "_render_origin", None)
+            dpr = max(1.0, float(self._list.devicePixelRatioF()))
+            img = self._renderer.render_page(page, zoom * dpr, mode="preview")
+            if saved_size is not None:
+                page._render_size = saved_size
+            if saved_origin is not None:
+                page._render_origin = saved_origin
+            pix = QPixmap.fromImage(img)
+            pix.setDevicePixelRatio(dpr)
             self._thumb_cache[page_index] = pix
             return pix
         except Exception as e:
@@ -145,6 +231,9 @@ class PageThumbnailsWidget(QWidget):
             return None
 
     def _on_item_clicked(self, item: QListWidgetItem):
-        index = item.data(Qt.ItemDataRole.UserRole)
-        if index is not None:
+        if len(self._list.selectedItems()) > 1:
+            return  # 多选时不跳转，方便批量操作
+        index = self._list.row(item)
+        if index >= 0:
+            self._current_index = index
             self.page_selected.emit(index)

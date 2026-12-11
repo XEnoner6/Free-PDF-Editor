@@ -8,7 +8,7 @@ import pickle
 from typing import List, Optional, Union
 
 from PyQt6.QtCore import QByteArray, QMimeData
-from PyQt6.QtGui import QClipboard
+from PyQt6.QtGui import QClipboard, QPixmap
 from PyQt6.QtWidgets import QApplication
 
 # 避免循环导入，仅在类型标注时使用

@@ -54,14 +54,21 @@ def _run_gui():
     app.setOrganizationName("PDFEditor")
     app.setOrganizationDomain("pdfeditor.example.com")
 
-    # 加载全局样式表（如果存在）
+    # 加载全局样式表：按设置里的主题选择（以前按目录顺序取第一个，
+    # 在 Windows 上会误加载 dark.qss，导致界面一半深色一半浅色）
+    from PyQt6.QtGui import QFont
+    app.setStyle("Fusion")
+    ui_font = QFont("Microsoft YaHei UI", 9)
+    ui_font.setStyleHint(QFont.StyleHint.SansSerif)
+    app.setFont(ui_font)
     style_dir = os.path.join(os.path.dirname(__file__), "ui", "resources", "styles")
-    if os.path.isdir(style_dir):
-        for style_file in os.listdir(style_dir):
-            if style_file.endswith(".qss"):
-                with open(os.path.join(style_dir, style_file), "r", encoding="utf-8") as f:
-                    app.setStyleSheet(f.read())
-                break  # 只加载第一个
+    theme = str(config.get("theme", "default") or "default")
+    for name in (f"{theme}.qss", "default.qss"):
+        style_path = os.path.join(style_dir, name)
+        if os.path.isfile(style_path):
+            with open(style_path, "r", encoding="utf-8") as f:
+                app.setStyleSheet(f.read())
+            break
 
     # 实例化主窗口
     try:

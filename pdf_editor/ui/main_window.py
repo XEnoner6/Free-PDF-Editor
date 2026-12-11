@@ -13,10 +13,11 @@ from PyQt6.QtGui import QAction, QIcon, QKeySequence
 from PyQt6.QtWidgets import (
     QMainWindow, QMenuBar, QMenu, QToolBar, QStatusBar, QLabel,
     QDockWidget, QMessageBox, QFileDialog, QApplication,
-    QPushButton, QSlider,
+    QPushButton, QSlider, QDialog, QInputDialog, QLineEdit, QComboBox,
+    QWidget, QHBoxLayout,
 )
 
-from ..core.document import Document
+from ..core.document import Document, PasswordRequiredError
 from ..core.operators import CommandHistory
 from ..core.text_editor import TextEditor
 from ..core.image_editor import ImageEditor
@@ -62,8 +63,16 @@ from .watermark_dialog import WatermarkDialog
 from .header_footer_dialog import HeaderFooterDialog
 from .help_browser import HelpBrowser
 from .recent_files import RecentFilesManager
+from .ribbon import Ribbon, load_icon
 
 logger = logging.getLogger(__name__)
+
+
+def _menu_action(menu, text, slot):
+    """在菜单里加一项并连接槽函数（兼容各版本 PyQt6）。"""
+    act = menu.addAction(text)
+    act.triggered.connect(lambda _checked=False: slot())
+    return act
 
 
 class MainWindow(QMainWindow):
@@ -108,6 +117,12 @@ class MainWindow(QMainWindow):
         # 渲染与选择
         self.page_renderer = PageRenderer(self.render_cache)
         self.selection_manager = SelectionManager()
+        # 保存时个别对象写不进 PDF（例如特殊字体），用画面渲染的图片兜底
+        try:
+            from ..core import fitz_saver
+            fitz_saver.set_item_rasterizer(self.page_renderer.render_item_png)
+        except ImportError:
+            pass
 
         # ----- UI 构建 -----
         self._create_actions()
@@ -116,6 +131,17 @@ class MainWindow(QMainWindow):
         self._create_statusbar()
         self._create_dock_widgets()
         self._create_central_widget()
+
+        # 所有动作都挂到主窗口上，切换功能区标签时快捷键照样可用
+        self.addActions([a for a in vars(self).values() if isinstance(a, QAction)])
+        self.setAcceptDrops(True)
+
+        # 编辑后延迟刷新缩略图，避免每次按键都重画
+        self._thumb_timer = QTimer(self)
+        self._thumb_timer.setSingleShot(True)
+        self._thumb_timer.setInterval(400)
+        self._thumb_timer.timeout.connect(self._refresh_thumbnails_after_edit)
+        self._page_signature = ()
 
         self._update_title()
         self._update_actions_state()
@@ -310,8 +336,33 @@ class MainWindow(QMainWindow):
         self.split_action = QAction("拆分文档...", self)
         self.split_action.triggered.connect(self._tools_split)
 
+        # 页面（额外）
+        self.duplicate_page_action = QAction("复制页面", self)
+        self.duplicate_page_action.triggered.connect(lambda: self._page_action("duplicate", [self.canvas._current_page_index]))
+        self.rotate_left_action = QAction("向左旋转", self)
+        self.rotate_left_action.triggered.connect(lambda: self._page_action("rotate_left", [self.canvas._current_page_index]))
+        self.rotate_right_action = QAction("向右旋转", self)
+        self.rotate_right_action.triggered.connect(lambda: self._page_action("rotate_right", [self.canvas._current_page_index]))
+        self.extract_page_action = QAction("提取页面...", self)
+        self.extract_page_action.triggered.connect(self._page_extract_dialog)
+        self.first_page_action = QAction("首页", self)
+        self.first_page_action.setShortcut(QKeySequence("Ctrl+Home"))
+        self.first_page_action.triggered.connect(lambda: self.canvas.go_to_page(0))
+        self.last_page_action = QAction("末页", self)
+        self.last_page_action.setShortcut(QKeySequence("Ctrl+End"))
+        self.last_page_action.triggered.connect(
+            lambda: self.document and self.canvas.go_to_page(self.document.page_count - 1))
+        self.goto_page_action = QAction("跳转到页...", self)
+        self.goto_page_action.setShortcut(QKeySequence("Ctrl+G"))
+        self.goto_page_action.triggered.connect(self._page_goto_dialog)
+
+        self.toggle_ribbon_action = QAction("折叠功能区", self)
+        self.toggle_ribbon_action.setShortcut(QKeySequence("Ctrl+F1"))
+        self.toggle_ribbon_action.triggered.connect(lambda: self.ribbon.toggle_collapsed())
+
         # 帮助
         self.help_action = QAction("帮助(&H)", self)
+        self.help_action.setShortcut(QKeySequence.StandardKey.HelpContents)
         self.help_action.triggered.connect(self._help_contents)
 
         self.about_action = QAction("关于(&A)", self)
@@ -321,145 +372,166 @@ class MainWindow(QMainWindow):
     # 菜单栏
     # ------------------------------------------------------------------
     def _create_menus(self):
-        """构建菜单栏结构。"""
-        menubar = self.menuBar()
+        """构建 WPS / Office 式功能区：左上“文件”菜单 + 开始 / 插入 / 页面 / 视图 / 工具 标签。"""
+        self.ribbon = Ribbon(self)
+        self.setMenuWidget(self.ribbon)
 
-        file_menu = menubar.addMenu("文件(&F)")
-        file_menu.addAction(self.new_action)
-        file_menu.addAction(self.open_action)
-        file_menu.addSeparator()
-        file_menu.addAction(self.save_action)
-        file_menu.addAction(self.save_as_action)
-        file_menu.addAction(self.close_action)
-        file_menu.addSeparator()
-        file_menu.addAction(self.print_action)
-        file_menu.addSeparator()
-        file_menu.addAction(self.exit_action)
+        # ── 文件菜单 ──
+        fm = self.ribbon.file_menu
+        for act, icon in [(self.new_action, "file_new"), (self.open_action, "file_open")]:
+            act.setIcon(load_icon(icon))
+            fm.addAction(act)
+        self.recent_menu = fm.addMenu("最近打开")
+        self.recent_menu.aboutToShow.connect(self._populate_recent_menu)
+        fm.addSeparator()
+        self.save_action.setIcon(load_icon("file_save"))
+        self.save_as_action.setIcon(load_icon("save_as"))
+        fm.addAction(self.save_action)
+        fm.addAction(self.save_as_action)
+        fm.addSeparator()
+        self.print_action.setIcon(load_icon("file_print"))
+        fm.addAction(self.print_action)
+        fm.addSeparator()
+        fm.addAction(self.metadata_action)
+        fm.addAction(self.security_action)
+        fm.addSeparator()
+        fm.addAction(self.close_action)
+        fm.addAction(self.exit_action)
+        self.save_action.setToolTip("保存")
 
-        edit_menu = menubar.addMenu("编辑(&E)")
-        edit_menu.addAction(self.undo_action)
-        edit_menu.addAction(self.redo_action)
-        edit_menu.addSeparator()
-        edit_menu.addAction(self.cut_action)
-        edit_menu.addAction(self.copy_action)
-        edit_menu.addAction(self.paste_action)
-        edit_menu.addAction(self.delete_action)
-        edit_menu.addSeparator()
-        edit_menu.addAction(self.select_all_action)
-        edit_menu.addSeparator()
-        edit_menu.addAction(self.find_action)
+    def _build_ribbon(self):
+        """在模式工具栏创建好之后填充功能区（需要用到它的模式按钮）。"""
+        r = self.ribbon
+        tb = self.main_toolbar
 
-        view_menu = menubar.addMenu("视图(&V)")
-        view_menu.addAction(self.zoom_in_action)
-        view_menu.addAction(self.zoom_out_action)
-        view_menu.addAction(self.fit_page_action)
-        view_menu.addAction(self.fit_width_action)
-        view_menu.addAction(self.actual_size_action)
-        view_menu.addSeparator()
-        view_menu.addAction(self.toggle_edit_mode_action)
-        view_menu.addAction(self.toggle_bg_action)
-        view_menu.addAction(self.capture_mode_action)
-        view_menu.addSeparator()
-        view_menu.addAction(self.toggle_toolbar_action)
-        view_menu.addAction(self.toggle_properties_action)
-        view_menu.addAction(self.toggle_thumbnails_action)
+        home = r.add_page("开始")
+        g = home.add_group("剪贴板")
+        g.add_large(self.paste_action, "paste")
+        g.add_small(self.cut_action, "cut")
+        g.add_small(self.copy_action, "copy")
+        g.add_small(self.delete_action, "delete")
+        g = home.add_group("撤销")
+        g.add_small(self.undo_action, "edit_undo")
+        g.add_small(self.redo_action, "edit_redo")
+        g = home.add_group("编辑")
+        g.add_large(tb.select_action, "tool_select")
+        g.add_large(tb.text_action, "tool_text")
+        g.add_large(self.capture_mode_action, "capture")
+        g = home.add_group("查找")
+        g.add_large(self.find_action, "search")
+        g.add_small(self.select_all_action, "select")
+        g = home.add_group("缩放")
+        g.add_small(self.zoom_in_action, "zoom_in")
+        g.add_small(self.zoom_out_action, "zoom_out")
+        g.add_small(self.fit_width_action, "fit_width")
+        g = home.add_group("文件")
+        g.add_large(self.save_action, "file_save")
+        g.add_large(self.print_action, "file_print")
 
-        insert_menu = menubar.addMenu("插入(&I)")
-        insert_menu.addAction(self.insert_text_action)
-        insert_menu.addAction(self.insert_image_action)
-        insert_menu.addAction(self.insert_formula_action)
-        insert_menu.addSeparator()
-        insert_menu.addAction(self.insert_table_action)
-        insert_menu.addAction(self.insert_watermark_action)
-        insert_menu.addAction(self.insert_header_footer_action)
-        insert_menu.addSeparator()
-        insert_menu.addAction(self.insert_link_action)
+        ins = r.add_page("插入")
+        g = ins.add_group("内容")
+        g.add_large(self.insert_text_action, "tool_text")
+        g.add_large(self.insert_image_action, "tool_image")
+        g.add_large(self.insert_table_action, "table")
+        g.add_large(self.insert_formula_action, "tool_formula")
+        g = ins.add_group("链接")
+        g.add_large(self.insert_link_action, "link")
+        g = ins.add_group("页面元素")
+        g.add_large(self.insert_watermark_action, "watermark")
+        g.add_large(self.insert_header_footer_action, "header_footer")
 
-        # 页面菜单
-        page_menu = menubar.addMenu("页面(&P)")
-        page_menu.addAction(self.add_page_action)
-        page_menu.addAction(self.delete_page_action)
-        page_menu.addSeparator()
-        page_menu.addAction(self.prev_page_action)
-        page_menu.addAction(self.next_page_action)
+        pg = r.add_page("页面")
+        g = pg.add_group("插入与删除")
+        g.add_large(self.add_page_action, "page_add")
+        g.add_large(self.duplicate_page_action, "page_duplicate")
+        g.add_large(self.delete_page_action, "page_delete")
+        g = pg.add_group("旋转")
+        g.add_large(self.rotate_left_action, "rotate_left")
+        g.add_large(self.rotate_right_action, "rotate_right")
+        g = pg.add_group("整理")
+        g.add_large(self.extract_page_action, "split")
+        g.add_large(self.merge_action, "merge")
+        g.add_large(self.split_action, "decompose")
+        g = pg.add_group("跳转")
+        g.add_small(self.first_page_action, "page_prev")
+        g.add_small(self.prev_page_action, "page_prev")
+        g.add_small(self.next_page_action, "page_next")
+        g.add_small(self.last_page_action, "page_next")
+        g.add_small(self.goto_page_action, "search")
 
-        tools_menu = menubar.addMenu("工具(&T)")
-        tools_menu.addAction(self.measure_action)
-        tools_menu.addAction(self.spellcheck_action)
-        tools_menu.addSeparator()
-        tools_menu.addAction(self.security_action)
-        tools_menu.addAction(self.metadata_action)
-        tools_menu.addSeparator()
-        tools_menu.addAction(self.merge_action)
-        tools_menu.addAction(self.split_action)
-        tools_menu.addSeparator()
-        tools_menu.addAction(self.decompose_action)
+        view = r.add_page("视图")
+        g = view.add_group("缩放")
+        g.add_large(self.actual_size_action, "actual_size")
+        g.add_large(self.fit_page_action, "fit_page")
+        g.add_large(self.fit_width_action, "fit_width")
+        g.add_small(self.zoom_in_action, "zoom_in")
+        g.add_small(self.zoom_out_action, "zoom_out")
+        g = view.add_group("窗口")
+        g.add_large(self.toggle_thumbnails_action, "panel_left")
+        g.add_large(self.toggle_properties_action, "panel_right")
+        g.add_large(self.toggle_ribbon_action, "properties")
 
-        help_menu = menubar.addMenu("帮助(&H)")
-        help_menu.addAction(self.help_action)
-        help_menu.addAction(self.about_action)
+        tools = r.add_page("工具")
+        g = tools.add_group("文档")
+        g.add_large(self.metadata_action, "info")
+        g.add_large(self.security_action, "lock")
+        g = tools.add_group("检查")
+        g.add_large(self.measure_action, "tool_measure")
+        g.add_large(self.spellcheck_action, "spell")
+        g = tools.add_group("高级")
+        g.add_large(self.decompose_action, "decompose")
+        g = tools.add_group("帮助")
+        g.add_large(self.help_action, "help")
+        g.add_large(self.about_action, "info")
+
+        r.finish()
+
+    def _populate_recent_menu(self):
+        self.recent_menu.clear()
+        files = [f for f in RecentFilesManager.instance().files() if os.path.exists(f)]
+        if not files:
+            act = self.recent_menu.addAction("（无）")
+            act.setEnabled(False)
+            return
+        for i, f in enumerate(files[:10], 1):
+            act = self.recent_menu.addAction(f"&{i % 10}  {os.path.basename(f)}")
+            act.setToolTip(f)
+            act.setStatusTip(f)
+            act.triggered.connect(lambda _c=False, path=f: self._open_recent(path))
+        self.recent_menu.addSeparator()
+        _menu_action(self.recent_menu, "清除列表", lambda: RecentFilesManager.instance().clear())
+
+    def _open_recent(self, path: str):
+        if self._maybe_save():
+            self.open_document(path)
 
     # ------------------------------------------------------------------
     # 工具栏
     # ------------------------------------------------------------------
     def _create_toolbars(self):
-        """创建主工具栏——WPS 风格，带图标+文字，分组清晰。"""
+        """模式按钮（选择 / 文字 / 图片 ...）放进功能区，不再单独显示一排旧工具栏。"""
         self.main_toolbar = ToolBar("编辑", self)
         self.main_toolbar.setObjectName("MainToolBar")
-        self.main_toolbar.setMovable(False)
-        self.main_toolbar.setStyleSheet("""
-            QToolBar { background: #fff; border-bottom: 1px solid #e0e0e0; padding: 2px 8px; spacing: 2px; }
-            QToolBar QToolButton { border: 1px solid transparent; border-radius: 4px; padding: 6px 10px; font-size: 12px; }
-            QToolBar QToolButton:hover { background: #e3f2fd; border-color: #bbdefb; }
-            QToolBar QToolButton:checked { background: #bbdefb; border-color: #90caf9; color: #1565c0; font-weight: bold; }
-            QToolBar QToolButton::menu-indicator { image: none; }
-        """)
-        self.addToolBar(Qt.ToolBarArea.TopToolBarArea, self.main_toolbar)
-
-        # ── 文件操作组 ──
-        self.main_toolbar.addAction(self.new_action)
-        self.main_toolbar.addAction(self.open_action)
-        self.main_toolbar.addAction(self.save_action)
-        self.main_toolbar.addSeparator()
-
-        # ── 编辑操作组 ──
-        self.main_toolbar.addAction(self.undo_action)
-        self.main_toolbar.addAction(self.redo_action)
-        self.main_toolbar.addSeparator()
-
-        # ── 选择/编辑模式组 ──
-        for act in [self.main_toolbar.select_action, self.main_toolbar.text_action,
-                     self.main_toolbar.image_action, self.main_toolbar.formula_action]:
-            self.main_toolbar.addAction(act)
-        self.main_toolbar.addSeparator()
-
-        # ── 缩放组 ──
-        self.main_toolbar.addAction(self.zoom_in_action)
-        self.main_toolbar.addAction(self.zoom_out_action)
-        self.main_toolbar.addAction(self.fit_page_action)
-        self.main_toolbar.addAction(self.fit_width_action)
-        self.main_toolbar.addSeparator()
-
-        # ── 页面导航组 ──
-        self.main_toolbar.addAction(self.prev_page_action)
-        self.main_toolbar.addAction(self.next_page_action)
-        self.main_toolbar.addAction(self.add_page_action)
-        self.main_toolbar.addAction(self.delete_page_action)
-
-        # ── 连接工具栏模式 → 画布 ──
+        self.main_toolbar.hide()
+        self.main_toolbar.select_action.setToolTip("选择对象（Esc）")
+        self.main_toolbar.select_action.setShortcut(QKeySequence("V"))
+        self.main_toolbar.text_action.setText("添加文字")
+        self.main_toolbar.text_action.setToolTip("在页面上单击添加文字（T）")
+        self.main_toolbar.text_action.setShortcut(QKeySequence("T"))
+        for act in (self.main_toolbar.select_action, self.main_toolbar.text_action):
+            act.setShortcutContext(Qt.ShortcutContext.WidgetShortcut)
+            self.canvas_shortcut_actions = getattr(self, "canvas_shortcut_actions", []) + [act]
         self.main_toolbar.tool_mode_changed.connect(self._on_tool_mode_changed)
 
-        # 注释工具栏（作为单独工具栏，可在需要时显示）
+        # 以下工具栏暂未接入画布，保留对象但不显示
         self.annotation_toolbar = AnnotationToolBar(self)
         self.annotation_toolbar.setObjectName("AnnotationToolBar")
-        self.addToolBar(Qt.ToolBarArea.LeftToolBarArea, self.annotation_toolbar)
-        self.annotation_toolbar.setVisible(False)
-
-        # 表单设计工具栏
+        self.annotation_toolbar.hide()
         self.form_toolbar = FormDesignerToolbar(self)
         self.form_toolbar.setObjectName("FormToolBar")
-        self.addToolBar(Qt.ToolBarArea.TopToolBarArea, self.form_toolbar)
-        self.form_toolbar.setVisible(False)
+        self.form_toolbar.hide()
+
+        self._build_ribbon()
 
     # ------------------------------------------------------------------
     # 状态栏
@@ -467,39 +539,73 @@ class MainWindow(QMainWindow):
     def _create_statusbar(self):
         self.status = QStatusBar()
         self.setStatusBar(self.status)
+        btn_style = ("QPushButton{border:1px solid transparent;border-radius:3px;background:transparent;"
+                     "color:#333;font-weight:bold} QPushButton:hover{background:#e3e9f3;border-color:#c5d6ee}")
 
-        # 左侧：当前页码
-        self.page_label = QLabel("页 1/1")
-        self.page_label.setStyleSheet("padding: 0 8px; color: #444;")
-        self.status.addWidget(self.page_label)
+        # 左侧：页码导航（可输入页码回车跳转）
+        nav = QWidget()
+        nav_l = QHBoxLayout(nav)
+        nav_l.setContentsMargins(4, 0, 4, 0)
+        nav_l.setSpacing(2)
+        prev_btn = QPushButton("‹")
+        prev_btn.setFixedSize(24, 22)
+        prev_btn.setStyleSheet(btn_style)
+        prev_btn.setToolTip("上一页（PgUp）")
+        prev_btn.clicked.connect(lambda: self._page_go(-1))
+        self.page_input = QLineEdit("0")
+        self.page_input.setFixedWidth(44)
+        self.page_input.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.page_input.setToolTip("输入页码后回车跳转（Ctrl+G）")
+        self.page_input.returnPressed.connect(self._on_page_input)
+        self.page_total_label = QLabel("/ 0")
+        self.page_total_label.setStyleSheet("color:#444;")
+        next_btn = QPushButton("›")
+        next_btn.setFixedSize(24, 22)
+        next_btn.setStyleSheet(btn_style)
+        next_btn.setToolTip("下一页（PgDn）")
+        next_btn.clicked.connect(lambda: self._page_go(1))
+        for w in (prev_btn, self.page_input, self.page_total_label, next_btn):
+            nav_l.addWidget(w)
+        self.status.addWidget(nav)
+        # 兼容旧代码里对 page_label 的引用
+        self.page_label = self.page_total_label
 
-        # 右侧：缩放控制（WPS 风格）
+        # 右侧：缩放控制
         zoom_out_btn = QPushButton("−")
-        zoom_out_btn.setFixedSize(28, 24)
-        zoom_out_btn.setStyleSheet("QPushButton{border:1px solid #ccc;border-radius:3px;background:#fff;font-weight:bold;color:#333} QPushButton:hover{background:#e3f2fd}")
+        zoom_out_btn.setFixedSize(24, 22)
+        zoom_out_btn.setStyleSheet(btn_style)
+        zoom_out_btn.setToolTip("缩小（Ctrl+-）")
         zoom_out_btn.clicked.connect(self._view_zoom_out)
 
         self.zoom_slider = QSlider(Qt.Orientation.Horizontal)
         self.zoom_slider.setRange(10, 400)  # 10% → 400%
         self.zoom_slider.setValue(100)
         self.zoom_slider.setFixedWidth(120)
-        self.zoom_slider.setStyleSheet("QSlider::groove:horizontal{height:4px;background:#ddd;border-radius:2px} QSlider::handle:horizontal{background:#1976d2;width:14px;margin:-5px 0;border-radius:7px}")
+        self.zoom_slider.setStyleSheet("QSlider::groove:horizontal{height:4px;background:#ccc;border-radius:2px} QSlider::handle:horizontal{background:#1f5fbf;width:12px;margin:-5px 0;border-radius:6px}")
         self.zoom_slider.valueChanged.connect(self._on_zoom_slider)
 
         zoom_in_btn = QPushButton("+")
-        zoom_in_btn.setFixedSize(28, 24)
-        zoom_in_btn.setStyleSheet("QPushButton{border:1px solid #ccc;border-radius:3px;background:#fff;font-weight:bold;color:#333} QPushButton:hover{background:#e3f2fd}")
+        zoom_in_btn.setFixedSize(24, 22)
+        zoom_in_btn.setStyleSheet(btn_style)
+        zoom_in_btn.setToolTip("放大（Ctrl++）")
         zoom_in_btn.clicked.connect(self._view_zoom_in)
 
-        self.zoom_label = QLabel("100%")
-        self.zoom_label.setFixedWidth(45)
-        self.zoom_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.zoom_label.setStyleSheet("color:#444;font-weight:500;")
+        # 缩放比例：可下拉选择，也可直接输入数字
+        self.zoom_combo = QComboBox()
+        self.zoom_combo.setEditable(True)
+        self.zoom_combo.setFixedWidth(84)
+        self.zoom_combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        for label in ["50%", "75%", "100%", "125%", "150%", "200%", "300%", "400%", "适合页面", "适合宽度"]:
+            self.zoom_combo.addItem(label)
+        self.zoom_combo.setCurrentText("100%")
+        self.zoom_combo.activated.connect(lambda _i: self._on_zoom_combo())
+        self.zoom_combo.lineEdit().returnPressed.connect(self._on_zoom_combo)
+        self.zoom_label = self.zoom_combo  # 兼容旧引用
 
         self.status.addPermanentWidget(zoom_out_btn)
         self.status.addPermanentWidget(self.zoom_slider)
         self.status.addPermanentWidget(zoom_in_btn)
-        self.status.addPermanentWidget(self.zoom_label)
+        self.status.addPermanentWidget(self.zoom_combo)
 
         self.status.showMessage("就绪")
 
@@ -539,6 +645,12 @@ class MainWindow(QMainWindow):
         self.canvas.selection_changed.connect(self._on_canvas_selection_changed)
         # ── 连接属性面板修改请求 → 应用修改 ──
         self.property_panel.property_change_request.connect(self._apply_property_change)
+        # ── 缩放变化（滚轮、适合页面等）→ 状态栏同步 ──
+        self.canvas.zoom_changed.connect(lambda _z: self._update_zoom_display())
+        # ── 缩略图右键菜单 / 拖动排序 → 页面操作 ──
+        self.thumbnails_widget.page_action_requested.connect(self._page_action)
+        for act in getattr(self, "canvas_shortcut_actions", []):
+            self.canvas.addAction(act)
 
     # ------------------------------------------------------------------
     # 文档生命周期
@@ -619,6 +731,7 @@ class MainWindow(QMainWindow):
         if self._maybe_save():
             self._reset_document()
             self.document = Document.new()
+            self.history.clear()
             self._ensure_editors()
             self._start_autosave()
             self.canvas.set_document(self.document)
@@ -639,58 +752,110 @@ class MainWindow(QMainWindow):
             self.open_document(file_path)
 
     def open_document(self, file_path: str):
-        """从外部调用，打开文档（由 app.py 命令行参数触发）。"""
-        self._reset_document()
-        try:
-            self.document = Document.open(file_path)
-        except Exception as e:
-            QMessageBox.critical(self, "打开失败", f"无法打开文件:\n{file_path}\n错误: {e}")
+        """打开文档（菜单、最近文件、拖放、命令行都走这里）。加密文件会弹窗要密码。"""
+        file_path = os.path.abspath(file_path)
+        if not os.path.isfile(file_path):
+            QMessageBox.warning(self, "打开失败", f"找不到文件：\n{file_path}")
+            RecentFilesManager.instance().remove_file(file_path)
             return
+        password = None
+        doc = None
+        while doc is None:
+            try:
+                QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+                try:
+                    doc = Document.open(file_path, password=password)
+                finally:
+                    QApplication.restoreOverrideCursor()
+            except PasswordRequiredError:
+                prompt = ("此文档已加密，请输入打开密码：" if password is None
+                          else "密码不正确，请重新输入：")
+                password, ok = QInputDialog.getText(
+                    self, "需要密码", f"{os.path.basename(file_path)}\n\n{prompt}",
+                    QLineEdit.EchoMode.Password)
+                if not ok:
+                    return
+            except Exception as e:
+                logger.exception("打开文件失败")
+                QMessageBox.critical(self, "打开失败", f"无法打开文件：\n{file_path}\n\n原因：{e}")
+                return
+        self._reset_document()
+        self.document = doc
+        self.history.clear()
         self._ensure_editors()
         self._start_autosave()
         self.canvas.set_document(self.document)
         self.thumbnails_widget.set_document(self.document, self.page_renderer)
+        self._page_signature = self._current_page_signature()
         RecentFilesManager.instance().add_file(file_path)
+        self.document.modified = False
+        self._update_title()
+        self._update_actions_state()
+        self._update_page_label()
+        self._update_zoom_display()
+        self.status.showMessage(f"已打开 {os.path.basename(file_path)}", 3000)
+
+    def _file_save(self) -> bool:
+        """保存。返回是否保存成功。"""
+        if self.document is None:
+            return False
+        if not self.document.file_path:
+            return self._file_save_as()
+        self.canvas._finish_inline_edit()
+        try:
+            QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+            try:
+                self.document.save()
+            finally:
+                QApplication.restoreOverrideCursor()
+        except Exception as e:
+            logger.exception("保存失败")
+            QMessageBox.critical(self, "保存失败", f"文件没有保存。\n\n原因：{e}")
+            return False
+        self._post_save_refresh()
+        self.status.showMessage("已保存", 3000)
+        return True
+
+    def _post_save_refresh(self):
+        """保存后文档已从新文件重新载入：刷新画布、缩略图，清空撤销记录。"""
+        self.canvas.set_document(self.document, keep_view=True)
+        self.thumbnails_widget.set_document(self.document, self.page_renderer)
+        self._page_signature = self._current_page_signature()
+        self.property_panel.clear_items()
+        self.history.clear()
+        self.document.modified = False
         self._update_title()
         self._update_actions_state()
         self._update_page_label()
 
-    def _file_save(self):
+    def _file_save_as(self) -> bool:
         if self.document is None:
-            return
+            return False
+        self.canvas._finish_inline_edit()
+        if self.document.file_path:
+            start = str(self.document.file_path)
+        else:
+            start = os.path.join(RecentFilesManager.instance().most_recent_dir() or os.path.expanduser("~"),
+                                 "未命名.pdf")
+        file_path, _ = QFileDialog.getSaveFileName(self, "另存为", start, "PDF 文件 (*.pdf)")
+        if not file_path:
+            return False
+        if not file_path.lower().endswith(".pdf"):
+            file_path += ".pdf"
         try:
-            if self.document.file_path:
-                self.document.save()
-                # 保存后刷新：fitz背景已更新，重置覆盖层透明度
-                self._post_save_refresh()
-            else:
-                self._file_save_as()
-        except Exception as e:
-            QMessageBox.critical(self, "保存失败", str(e))
-
-    def _post_save_refresh(self):
-        """保存后刷新：fitz背景已更新，所有覆盖层恢复透明，
-        编辑修改的内容由fitz背景渲染显示。"""
-        for page in self.document.pages:
-            for item in page.content_items:
-                item.opacity = 0.0
-        self.canvas._page_images_dirty = True
-        self.canvas.update_view()
-
-    def _file_save_as(self):
-        if self.document is None:
-            return
-        file_path, _ = QFileDialog.getSaveFileName(
-            self, "另存为", os.path.expanduser("~"), "PDF 文件 (*.pdf)"
-        )
-        if file_path:
+            QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
             try:
                 self.document.save_as(file_path)
-                RecentFilesManager.instance().add_file(file_path)
-                self._update_title()
-                self._post_save_refresh()
-            except Exception as e:
-                QMessageBox.critical(self, "保存失败", str(e))
+            finally:
+                QApplication.restoreOverrideCursor()
+        except Exception as e:
+            logger.exception("另存为失败")
+            QMessageBox.critical(self, "保存失败", f"文件没有保存。\n\n原因：{e}")
+            return False
+        RecentFilesManager.instance().add_file(file_path)
+        self._post_save_refresh()
+        self.status.showMessage(f"已另存为 {os.path.basename(file_path)}", 3000)
+        return True
 
     def _file_close(self):
         if self._maybe_save():
@@ -704,25 +869,54 @@ class MainWindow(QMainWindow):
             pass  # 打印逻辑由 PrintDialog 处理
 
     def _maybe_save(self) -> bool:
-        """若文档修改则询问是否保存，返回 True 表示可继续。"""
-        if self.document and self.document.modified:
-            ret = QMessageBox.question(
-                self, "未保存的更改",
-                "文档已被修改，是否保存？",
-                QMessageBox.StandardButton.Save | QMessageBox.StandardButton.Discard | QMessageBox.StandardButton.Cancel
-            )
-            if ret == QMessageBox.StandardButton.Save:
-                self._file_save()
-                return not self.document.modified  # 保存成功则继续
-            elif ret == QMessageBox.StandardButton.Cancel:
-                return False
-        return True
+        """文档有改动时询问是否保存（与 WPS / Office 相同的三个选项）。返回 True 表示可以继续。"""
+        if not (self.document and self.document.modified):
+            return True
+        self.canvas._finish_inline_edit()
+        name = self.document.file_path.name if self.document.file_path else "未命名"
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setWindowTitle("PDF 编辑器")
+        box.setText(f"是否保存对“{name}”的更改？")
+        box.setInformativeText("如果不保存，你的更改将会丢失。")
+        save_btn = box.addButton("保存", QMessageBox.ButtonRole.AcceptRole)
+        discard_btn = box.addButton("不保存", QMessageBox.ButtonRole.DestructiveRole)
+        box.addButton("取消", QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(save_btn)
+        box.exec()
+        clicked = box.clickedButton()
+        if clicked is save_btn:
+            return self._file_save()
+        if clicked is discard_btn:
+            return True
+        return False
+
+    # 拖入 PDF 文件即可打开（与 WPS 相同）
+    def dragEnterEvent(self, event):
+        if event.mimeData().hasUrls() and any(
+                u.toLocalFile().lower().endswith(".pdf") for u in event.mimeData().urls()):
+            event.acceptProposedAction()
+
+    def dropEvent(self, event):
+        for u in event.mimeData().urls():
+            path = u.toLocalFile()
+            if path.lower().endswith(".pdf"):
+                if self._maybe_save():
+                    self.open_document(path)
+                break
 
     def closeEvent(self, event):
         if self._maybe_save():
             if self.autosaver:
                 self.autosaver.stop()
                 self.autosaver.cleanup()
+            if self.document:
+                self.document.close()
+            for f in getattr(self, "_recovered_files", []):
+                try:
+                    f.unlink()
+                except OSError:
+                    pass
             event.accept()
         else:
             event.ignore()
@@ -731,12 +925,25 @@ class MainWindow(QMainWindow):
     # 编辑菜单实现
     # ------------------------------------------------------------------
     def _edit_undo(self):
-        self.history.undo()
-        self.canvas.update_view()
+        self.canvas._finish_inline_edit()
+        if self.history.undo():
+            self._after_history_step()
 
     def _edit_redo(self):
-        self.history.redo()
+        self.canvas._finish_inline_edit()
+        if self.history.redo():
+            self._after_history_step()
+
+    def _after_history_step(self):
+        self.canvas._selection.clear_selection()
+        self.property_panel.clear_items()
+        self.canvas._page_images_dirty = True
+        if self.document:
+            self.canvas._current_page_index = min(self.canvas._current_page_index,
+                                                  max(0, self.document.page_count - 1))
         self.canvas.update_view()
+        self._refresh_thumbnails_after_edit()
+        self._update_page_label()
 
     def _edit_cut(self):
         # 暂由画布处理
@@ -749,7 +956,10 @@ class MainWindow(QMainWindow):
         self.canvas.paste_from_clipboard()
 
     def _edit_delete(self):
-        self.canvas.delete_selected()
+        if self.thumbnails_widget.has_focus():
+            self.thumbnails_widget.delete_selected_pages()
+        else:
+            self.canvas.delete_selected()
 
     def _edit_select_all(self):
         self.canvas.select_all()
@@ -768,22 +978,34 @@ class MainWindow(QMainWindow):
 
     def _view_zoom_out(self):
         self.canvas.zoom_out()
-        self._update_zoom_display()
-
-    def _view_zoom_in(self):
-        self.canvas.zoom_in()
-        self._update_zoom_display()
 
     def _on_zoom_slider(self, value: int):
         """状态栏缩放滑块。"""
-        self.canvas.set_zoom(value / 100.0)
+        self.canvas.set_zoom_percent(value)
+
+    def _on_zoom_combo(self):
+        text = self.zoom_combo.currentText().strip()
+        if text == "适合页面":
+            self.canvas.fit_page()
+        elif text == "适合宽度":
+            self.canvas.fit_width()
+        else:
+            try:
+                pct = float(text.rstrip("%").strip())
+            except ValueError:
+                self._update_zoom_display()
+                return
+            self.canvas.set_zoom_percent(max(5.0, min(pct, 1500.0)))
         self._update_zoom_display()
+        self.canvas.setFocus()
 
     def _update_zoom_display(self):
-        pct = int(self.canvas._zoom * 100)
-        self.zoom_label.setText(f"{pct}%")
+        pct = int(round(self.canvas.zoom_percent))
+        self.zoom_combo.blockSignals(True)
+        self.zoom_combo.setCurrentText(f"{pct}%")
+        self.zoom_combo.blockSignals(False)
         self.zoom_slider.blockSignals(True)
-        self.zoom_slider.setValue(pct)
+        self.zoom_slider.setValue(max(self.zoom_slider.minimum(), min(pct, self.zoom_slider.maximum())))
         self.zoom_slider.blockSignals(False)
 
     def _view_fit_page(self):
@@ -793,7 +1015,7 @@ class MainWindow(QMainWindow):
         self.canvas.fit_width()
 
     def _view_actual_size(self):
-        self.canvas.set_zoom(1.0)
+        self.canvas.set_zoom_percent(100.0)
 
     def _toggle_edit_mode(self, checked: bool):
         """切换编辑模式 ↔ 预览模式。编辑模式下显示可编辑内容项，预览模式显示原始 PDF。"""
@@ -822,7 +1044,7 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage("已退出截图模式")
 
     def _toggle_main_toolbar(self, checked):
-        self.main_toolbar.setVisible(checked)
+        self.ribbon.setVisible(checked)
 
     def _toggle_property_panel(self, checked):
         self.property_dock.setVisible(checked)
@@ -868,7 +1090,7 @@ class MainWindow(QMainWindow):
                     color=data["color"],
                 )
                 self.document.modified = True
-                self.canvas._page_image_dirty = True
+                self.canvas._page_images_dirty = True
                 self.canvas.update_view()
 
     def _insert_table(self):
@@ -979,7 +1201,6 @@ class MainWindow(QMainWindow):
         if self.document is None:
             return
         # 简化：拆分为每 5 页一个文件
-        from PyQt6.QtWidgets import QInputDialog
         num, ok = QInputDialog.getInt(self, "拆分", "每部分页数:", 5, 1, 100)
         if ok:
             try:
@@ -1004,12 +1225,22 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------
     # 辅助函数
     # ------------------------------------------------------------------
+    def set_tool_mode(self, mode: str):
+        """画布按 Esc 等情况下，同步功能区按钮的选中状态。"""
+        self.main_toolbar.set_active_mode(mode)
+        if mode == "select":
+            self.capture_mode_action.setChecked(False)
+            self.measure_action.setChecked(False)
+
     def _on_tool_mode_changed(self, mode: str):
         """工具栏模式切换 → 同步画布模式。"""
+        self.canvas._finish_inline_edit()
         if mode == "select":
             self.canvas._current_mode = "select"
+            self.status.showMessage("选择：单击选中对象，拖动移动，双击文字编辑", 4000)
         elif mode == "text":
             self.canvas.activate_text_mode()
+            self.status.showMessage("添加文字：在页面上单击要放文字的位置", 4000)
         elif mode == "image":
             self._insert_image()
         elif mode == "formula":
@@ -1036,37 +1267,25 @@ class MainWindow(QMainWindow):
             self.property_panel.clear_items()
 
     def _apply_property_change(self, item, prop_name: str, new_value):
-        """应用属性面板的修改请求到内容项并刷新画布。"""
-        if item is None:
+        """应用属性面板的修改（记入撤销历史）。"""
+        if item is None or not hasattr(item, prop_name):
             return
-        if prop_name == "rect":
-            item.rect = new_value
-        elif prop_name == "rotation":
-            item.rotation = new_value
-        elif prop_name == "opacity":
-            item.opacity = new_value
-        elif prop_name == "font_name":
-            item.font_name = new_value
-        elif prop_name == "font_size":
-            item.font_size = new_value
-        elif prop_name == "font_color":
-            item.font_color = new_value
-        elif prop_name == "bold":
-            item.bold = new_value
-        elif prop_name == "italic":
-            item.italic = new_value
-        elif prop_name == "alignment":
-            item.alignment = new_value
-        elif prop_name == "line_spacing":
-            item.line_spacing = new_value
-        elif prop_name == "keep_aspect_ratio":
-            item.keep_aspect_ratio = new_value
-        elif prop_name == "fill_color":
-            item.fill_color = new_value
-        elif prop_name == "stroke_color":
-            item.stroke_color = new_value
+        old_value = getattr(item, prop_name)
+        if old_value == new_value:
+            return
+        if prop_name in ("rect", "rotation"):
+            from ..core.operators import SetGeometryCommand
+            from ..utils.geometry import Rect
+            r = item.rect
+            old_rect = Rect(r.x, r.y, r.width, r.height)
+            new_rect = new_value if prop_name == "rect" else old_rect
+            new_rot = new_value if prop_name == "rotation" else item.rotation
+            self.history.execute(SetGeometryCommand(
+                [(item, old_rect, new_rect, item.rotation, new_rot)], "属性"))
+            self.canvas._refresh_selection_handles()
+        else:
+            self.canvas._set_props(item, "属性", **{prop_name: new_value})
         self.canvas._page_images_dirty = True
-        self.document.modified = True
         self.canvas.update_view()
 
     def _update_page_label(self):
@@ -1074,37 +1293,43 @@ class MainWindow(QMainWindow):
         if self.document and self.document.page_count > 0:
             idx = self.canvas._current_page_index + 1
             total = self.document.page_count
-            self.page_label.setText(f"页 {idx}/{total}")
+            if not self.page_input.hasFocus():
+                self.page_input.setText(str(idx))
+            self.page_total_label.setText(f"/ {total}")
+            self.page_input.setEnabled(True)
         else:
-            self.page_label.setText("无页面")
+            self.page_input.setText("")
+            self.page_total_label.setText("/ 0")
+            self.page_input.setEnabled(False)
+
+    def _on_page_input(self):
+        if not self.document:
+            return
+        try:
+            n = int(self.page_input.text().strip())
+        except ValueError:
+            self._update_page_label()
+            return
+        n = max(1, min(n, self.document.page_count))
+        self.canvas.go_to_page(n - 1)
+        self.canvas.setFocus()
+        self._update_page_label()
+
+    def _page_goto_dialog(self):
+        if not self.document:
+            return
+        self.page_input.setFocus()
+        self.page_input.selectAll()
 
     def _page_add(self):
-        """在当前位置之后添加一页空白页。"""
-        if self.document is None:
-            return
-        from ..core.page import Page as CorePage
-        new_page = CorePage()
-        new_page.media_box = (0, 0, 595.28, 841.89)
-        insert_at = self.canvas._current_page_index + 1
-        self.document.add_page(new_page, insert_at)
-        self.document.modified = True
-        self.canvas._page_image_dirty = True
-        self.thumbnails_widget.refresh()
-        self.canvas.go_to_page(insert_at)
-        self._update_actions_state()
+        """在当前页后面插入空白页（可撤销）。"""
+        if self.document is not None:
+            self._page_action("insert_after", [self.canvas._current_page_index])
 
     def _page_delete(self):
-        """删除当前页面。"""
-        if self.document is None or self.document.page_count <= 1:
-            return
-        idx = self.canvas._current_page_index
-        self.document.delete_page(idx)
-        self.document.modified = True
-        new_idx = min(idx, self.document.page_count - 1)
-        self.canvas._page_image_dirty = True
-        self.thumbnails_widget.refresh()
-        self.canvas.go_to_page(new_idx)
-        self._update_actions_state()
+        """删除当前页（可撤销）。"""
+        if self.document is not None:
+            self._page_action("delete", [self.canvas._current_page_index])
 
     def _page_go(self, delta: int):
         """翻页：delta = -1 上一页，+1 下一页。"""
@@ -1114,10 +1339,137 @@ class MainWindow(QMainWindow):
         if 0 <= new_idx < self.document.page_count:
             self.canvas.go_to_page(new_idx)
 
+    def _page_action(self, action: str, rows: list):
+        """执行页面操作（缩略图右键菜单、功能区“页面”标签共用），全部可撤销。"""
+        if self.document is None or self.page_manager is None or not rows:
+            return
+        self.canvas._finish_inline_edit()
+        total = self.document.page_count
+        rows = sorted(r for r in rows if 0 <= r < total) if action != "move" else rows
+        if not rows:
+            return
+        pm = self.page_manager
+        target = rows[0]
+        if action in ("insert_before", "insert_after"):
+            ref = self.document.pages[rows[0] if action == "insert_before" else rows[-1]]
+            mb = ref.media_box or (0, 0, 595.28, 841.89)
+            at = rows[0] if action == "insert_before" else rows[-1] + 1
+            pm.add_blank_page((mb[2] - mb[0], mb[3] - mb[1]), at)
+            target = at
+        elif action == "duplicate":
+            for r in reversed(rows):
+                pm.duplicate_page(r)
+            target = rows[-1] + 1
+        elif action == "delete":
+            if len(rows) >= total:
+                QMessageBox.information(self, "删除页面", "不能删除全部页面，至少要保留一页。")
+                return
+            if len(rows) > 1:
+                ret = QMessageBox.question(self, "删除页面", f"确定删除所选的 {len(rows)} 页吗？（可以撤销）")
+                if ret != QMessageBox.StandardButton.Yes:
+                    return
+                pm.delete_pages(rows)
+            else:
+                pm.delete_page(rows[0])
+            target = min(rows[0], self.document.page_count - 1)
+        elif action in ("rotate_left", "rotate_right"):
+            angle = 270 if action == "rotate_left" else 90
+            if len(rows) == 1:
+                pm.rotate_page(rows[0], angle)
+            else:
+                from ..core.operators import CompositeCommand
+                from ..core.page_manager import RotatePageCommand
+                self.history.execute(CompositeCommand(
+                    [RotatePageCommand(self.document.pages[r], angle) for r in rows], "旋转页面"))
+        elif action == "move":
+            src, dst = rows
+            pm.move_page(src, dst)
+            target = dst
+        elif action == "extract":
+            self._extract_pages(rows)
+            return
+        else:
+            return
+        self.document.modified = True
+        self.canvas._selection.clear_selection()
+        self.canvas._page_images_dirty = True
+        self.canvas.update_view()
+        self._refresh_thumbnails_after_edit()
+        self.canvas.go_to_page(max(0, min(target, self.document.page_count - 1)))
+        self._update_actions_state()
+        self._update_page_label()
+
+    def _page_extract_dialog(self):
+        if not self.document:
+            return
+        cur = self.canvas._current_page_index + 1
+        text, ok = QInputDialog.getText(
+            self, "提取页面", f"要提取的页码（例如 1-3,5），共 {self.document.page_count} 页：",
+            QLineEdit.EchoMode.Normal, str(cur))
+        if not ok or not text.strip():
+            return
+        rows = set()
+        try:
+            for part in text.replace("，", ",").split(","):
+                part = part.strip()
+                if not part:
+                    continue
+                if "-" in part:
+                    a, b = part.split("-", 1)
+                    a, b = int(a), int(b)
+                    rows.update(range(min(a, b) - 1, max(a, b)))
+                else:
+                    rows.add(int(part) - 1)
+        except ValueError:
+            QMessageBox.warning(self, "提取页面", "页码格式不正确，请写成 1-3,5 这样的形式。")
+            return
+        rows = sorted(r for r in rows if 0 <= r < self.document.page_count)
+        if rows:
+            self._extract_pages(rows)
+
+    def _extract_pages(self, rows: list):
+        """把所选页面（含未保存的编辑）另存为一个新 PDF，原文档不变。"""
+        base = self.document.file_path.stem if self.document.file_path else "未命名"
+        start_dir = str(self.document.file_path.parent) if self.document.file_path else os.path.expanduser("~")
+        label = f"{rows[0] + 1}" if len(rows) == 1 else f"{rows[0] + 1}-{rows[-1] + 1}"
+        path, _ = QFileDialog.getSaveFileName(
+            self, "提取页面另存为", os.path.join(start_dir, f"{base}_第{label}页.pdf"), "PDF 文件 (*.pdf)")
+        if not path:
+            return
+        if not path.lower().endswith(".pdf"):
+            path += ".pdf"
+        try:
+            from ..core.fitz_saver import render_document_bytes
+            part = Document()
+            part.pages = [self.document.pages[r].copy() for r in rows]
+            data = render_document_bytes(part)
+            with open(path, "wb") as f:
+                f.write(data)
+        except Exception as e:
+            logger.exception("提取页面失败")
+            QMessageBox.critical(self, "提取失败", f"没有生成文件。\n\n原因：{e}")
+            return
+        self.status.showMessage(f"已提取 {len(rows)} 页到 {os.path.basename(path)}", 5000)
+
+    # 缩略图跟随编辑刷新
+    def _current_page_signature(self):
+        if not self.document:
+            return ()
+        return tuple((id(p), p.rotation) for p in self.document.pages)
+
+    def _refresh_thumbnails_after_edit(self):
+        sig = self._current_page_signature()
+        if sig != self._page_signature:
+            self._page_signature = sig
+            self.thumbnails_widget.refresh()
+            self.thumbnails_widget.set_current_page(self.canvas._current_page_index)
+        else:
+            self.thumbnails_widget.refresh_page(self.canvas._current_page_index)
+
     def _update_title(self):
         if self.document and self.document.file_path:
             modified = "*" if self.document.modified else ""
-            self.setWindowTitle(f"{modified}{self.document.file_path.name} - PDF 编辑器")
+            self.setWindowTitle(f"{self.document.file_path.name}{modified} - PDF 编辑器")
         elif self.document:
             self.setWindowTitle("未命名* - PDF 编辑器")
         else:
@@ -1142,6 +1494,13 @@ class MainWindow(QMainWindow):
         # 页面操作
         self.add_page_action.setEnabled(has_doc)
         self.delete_page_action.setEnabled(has_multi)
+        for act in (self.duplicate_page_action, self.rotate_left_action, self.rotate_right_action,
+                    self.extract_page_action, self.first_page_action, self.last_page_action,
+                    self.goto_page_action, self.cut_action, self.copy_action, self.paste_action,
+                    self.delete_action, self.select_all_action, self.capture_mode_action,
+                    self.zoom_in_action, self.zoom_out_action, self.fit_page_action,
+                    self.fit_width_action, self.actual_size_action, self.decompose_action):
+            act.setEnabled(has_doc)
         self.prev_page_action.setEnabled(has_multi)
         self.next_page_action.setEnabled(has_multi)
         self.find_action.setEnabled(has_doc)
@@ -1157,16 +1516,18 @@ class MainWindow(QMainWindow):
     def _on_history_changed(self):
         """命令历史变化时更新 UI。"""
         self._update_actions_state()
-        if self.document:
+        if self.document and (self.history.can_undo or self.history.can_redo):
             self.document.modified = True
-            self._update_title()
+        self._update_title()
+        if self.document:
+            self._thumb_timer.start()
 
     def _start_autosave(self):
         """根据配置启动自动保存。"""
         if self.autosaver:
             self.autosaver.stop()
         interval = self.config.get("autosave_interval", 300)
-        self.autosaver = AutoSaver(self.document, interval)
+        self.autosaver = AutoSaver(self.document, interval, temp_dir=str(self._recovery_dir()))
         self.autosaver.start()
         self.autosave_timer.stop()
 
@@ -1181,21 +1542,51 @@ class MainWindow(QMainWindow):
         else:
             self.autosave_timer.stop()
 
+    def _recovery_dir(self) -> Path:
+        """自动保存的恢复文件放在单独的文件夹里，不和用户自己的文件混在一起。"""
+        base = Path(self.config.get("temp_dir", os.path.expanduser("~")))
+        d = base / ".pdf_editor_recovery"
+        try:
+            d.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            import tempfile
+            d = Path(tempfile.gettempdir()) / "pdf_editor_recovery"
+            d.mkdir(parents=True, exist_ok=True)
+        return d
+
     def _check_recovery(self):
-        """检查是否存在崩溃恢复文件并询问用户。"""
-        temp_dir = Path(self.config.get("temp_dir", os.path.expanduser("~")))
+        """启动时发现上次异常退出留下的恢复文件，询问是否恢复。"""
+        temp_dir = self._recovery_dir()
         files = AutoSaver.list_recovery_files(temp_dir)
-        if files:
-            ret = QMessageBox.question(
-                self, "恢复文档",
-                "检测到未保存的恢复文件，是否恢复？",
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
-            )
-            if ret == QMessageBox.StandardButton.Yes:
-                doc = AutoSaver.recover_last_session(temp_dir)
-                if doc:
-                    self._reset_document()
-                    self.document = doc
-                    self._ensure_editors()
-                    self.canvas.set_document(self.document)
-                    self._update_title()
+        if not files:
+            return
+        ret = QMessageBox.question(
+            self, "恢复文档",
+            "上次没有正常关闭，发现自动保存的内容。是否恢复？\n\n选“否”将删除这些自动保存文件。",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
+        )
+        if ret != QMessageBox.StandardButton.Yes:
+            for f in files:
+                try:
+                    f.unlink()
+                except OSError:
+                    pass
+            return
+        doc = AutoSaver.recover_last_session(temp_dir)
+        if not doc:
+            QMessageBox.warning(self, "恢复文档", "恢复失败，自动保存的文件可能已损坏。")
+            return
+        self._reset_document()
+        self.document = doc
+        self.history.clear()
+        self.document.modified = True
+        self._ensure_editors()
+        self._start_autosave()
+        self.canvas.set_document(self.document)
+        self.thumbnails_widget.set_document(self.document, self.page_renderer)
+        self._page_signature = self._current_page_signature()
+        self._recovered_files = files
+        self._update_title()
+        self._update_actions_state()
+        self._update_page_label()
+        self.status.showMessage("已恢复上次未保存的内容，请用“另存为”保存", 8000)

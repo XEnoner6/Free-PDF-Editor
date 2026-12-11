@@ -11,7 +11,7 @@ from PyQt6.QtCore import Qt, pyqtSignal, QSettings
 from PyQt6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QFormLayout, QGroupBox,
     QSpinBox, QCheckBox, QLineEdit, QComboBox, QPushButton,
-    QFileDialog, QDialogButtonBox, QMessageBox, QTabWidget, QWidget,
+    QFileDialog, QDialogButtonBox, QMessageBox, QTabWidget, QWidget, QLabel,
 )
 
 from ..utils.config import AppConfig

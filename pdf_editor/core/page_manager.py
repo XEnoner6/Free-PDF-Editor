@@ -65,17 +65,25 @@ class MovePageCommand(Command):
         self.to_index = to_index
 
     def execute(self) -> None:
+        self._page = self.document.pages[self.from_index]
         self.document.move_page(self.from_index, self.to_index)
 
     def undo(self) -> None:
-        # 移动回原始位置
-        # 注意：撤销时需要计算反向索引
-        # 简单方法：再调用 move_page，参数为 to_index 到 from_index
-        # 因为列表已改变，需要计算当前位置
-        # 由于移动后页面索引改变，我们记录移动后的新索引吗？这里我们重新查询
-        # 但移动操作可能使索引不对应。为简化，我们在 execute 前记录实际页面对象
-        # 在 undo 时根据页面对象查找当前位置，然后移动到原始位置
-        pass  # 占位，实际上更稳健的做法是保留页面对象引用，见 MovePageCommandV2
+        # 按页面对象找到当前位置，再移回原位置
+        pages = self.document.pages
+        page = getattr(self, "_page", None)
+        if page is None or page not in pages:
+            return
+        pages.insert(self.from_index, pages.pop(pages.index(page)))
+        self.document.modified = True
+
+    def redo(self) -> None:
+        pages = self.document.pages
+        page = getattr(self, "_page", None)
+        if page is None or page not in pages:
+            return
+        pages.insert(self.to_index, pages.pop(pages.index(page)))
+        self.document.modified = True
 
 
 class RotatePageCommand(Command):
