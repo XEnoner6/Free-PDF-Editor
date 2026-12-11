@@ -245,13 +245,12 @@ def apply_erasures(fpage: "fitz.Page", page, for_display: bool = False) -> int:
                 cx, cy = (rect.x0 + rect.x1) / 2, (rect.y0 + rect.y1) / 2
                 w, h = rect.height, rect.width
                 dx = rect.height * 0.2
-                dy = min(0.5, rect.width * 0.05)
-                texts.append(fitz.Rect(cx - w / 2 + dx, cy - h / 2 + dy, cx + w / 2 - dx, cy + h / 2 - dy))
+                texts.append(fitz.Rect(cx - w / 2 + dx, cy - h / 2, cx + w / 2 - dx, cy + h / 2))
                 continue
-            # 文字按“字符框与抹除区相交”删除。稍微向内收，避免误删上下相邻行。
+            # 只在行高方向向内收，避免误删上下相邻行。沿行方向不能收：MuPDF 判断每个字
+            # 是否删除时用的字框可能贴着行首（如中文子集字体的第一个字），收 0.5pt 就会漏掉它。
             dy = rect.height * 0.2
-            dx = min(0.5, rect.width * 0.05)
-            texts.append(fitz.Rect(rect.x0 + dx, rect.y0 + dy, rect.x1 - dx, rect.y1 - dy))
+            texts.append(fitz.Rect(rect.x0, rect.y0 + dy, rect.x1, rect.y1 - dy))
         elif isinstance(item, ImageItem):
             images.append(rect)
         elif isinstance(item, ShapeItem):
@@ -642,8 +641,70 @@ def _set_widget_value(widget, item: FormFieldItem) -> None:
         widget.field_value = "" if item.default_value is None else str(item.default_value)
 
 
-def _mark_need_appearances(fpage: "fitz.Page") -> None:
-    """有表单值改动时让阅读器按值重新生成外观（中文等内置字体没有的字也能正常显示）。"""
+def _pdf_str(text: str) -> Optional[str]:
+    """PDF 字面字符串（内置 Helv 只能写 Latin-1 字符；写不了返回 None）。"""
+    try:
+        text.encode("latin-1")
+    except UnicodeEncodeError:
+        return None
+    return "(" + text.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)") + ")"
+
+
+def _fix_listbox_appearance(widget, item: FormFieldItem) -> None:
+    """MuPDF 给列表框重新生成外观时只写一个空文本块（选项全不见了），这里按选项重画：
+    逐行写选项，选中的那行加浅蓝底。写不了的字（如中文）留给阅读器按 NeedAppearances 重画。"""
+    try:
+        doc = widget.parent.parent
+        kind, val = doc.xref_get_key(widget.xref, "AP/N")
+        if kind != "xref":
+            return
+        ap = int(val.split()[0])
+        bbox = [float(v) for v in doc.xref_get_key(ap, "BBox")[1].strip("[] ").split()]
+        w, h = bbox[2] - bbox[0], bbox[3] - bbox[1]
+        font = (widget.text_font or "Helv").lstrip("/")
+        if doc.xref_get_key(ap, f"Resources/Font/{font}")[0] == "null":
+            return
+        size = float(widget.text_fontsize or 0) or min(12.0, max(6.0, h * 0.8))
+        lh = size * 1.116
+        r, g, b = (list(widget.text_color or (0, 0, 0)) + [0, 0, 0])[:3]
+        value = "" if item.default_value is None else str(item.default_value)
+        ops = ["/Tx BMC", "q", f"1 1 {w - 2:g} {h - 2:g} re W n"]
+        y = h - 1
+        for opt in (item.options or _plain_choices(widget)):
+            if y - lh < 0:
+                break
+            if opt == value:
+                ops.append(f"0.6 0.75 0.95 rg 1 {y - lh:.3f} {w - 2:g} {lh:.3f} re f")
+            s = _pdf_str(opt)
+            if s is not None:
+                base = y - lh + (lh - size) / 2 + size * 0.22
+                ops.append(f"BT {r:g} {g:g} {b:g} rg /{font} {size:g} Tf 2 {base:.3f} Td {s} Tj ET")
+            y -= lh
+        ops += ["Q", "EMC"]
+        bc = widget.border_color
+        bw = float(widget.border_width or 0)
+        if bc and bw > 0:
+            br, bg, bb = (list(bc) + [0, 0, 0])[:3]
+            ops.insert(0, f"q {br:g} {bg:g} {bb:g} RG {bw:g} w {bw / 2:g} {bw / 2:g} "
+                          f"{w - bw:g} {h - bw:g} re S Q")
+        doc.update_stream(ap, "\n".join(ops).encode("latin-1"))
+    except Exception:
+        logger.debug("重画列表框外观失败", exc_info=True)
+
+
+def _needs_reader_appearance(item: FormFieldItem) -> bool:
+    """值或选项里有内置 Helv 字体写不出的字（如中文）时，才需要让阅读器重新生成外观。"""
+    texts = [str(item.default_value or "")] + [str(o) for o in (item.options or [])]
+    return any(_has_non_latin(t) for t in texts)
+
+
+def _mark_need_appearances(fpage: "fitz.Page", item: Optional[FormFieldItem] = None) -> None:
+    """表单值里有内置字体没有的字（中文等）时，让阅读器按值重新生成外观。
+
+    只在需要时设置：设了 NeedAppearances 后 MuPDF（包括本编辑器的画面）打开文件时会
+    重画所有表单域，而它画列表框只会得到空白。"""
+    if item is not None and not _needs_reader_appearance(item):
+        return
     try:
         fpage.parent._pdfedit_form_changed = True
     except Exception:
@@ -714,7 +775,9 @@ def sync_form_fields(fpage: "fitz.Page", page, items: List[FormFieldItem],
             w.field_flags = _field_flags(item, getattr(w, "field_flags", 0))
             _set_widget_value(w, item)
             w.update()
-            _mark_need_appearances(fpage)
+            if item.field_type == "listbox":
+                _fix_listbox_appearance(w, item)
+            _mark_need_appearances(fpage, item)
             count += 1
         except Exception:
             logger.exception("修改原表单域 %s 失败", item.field_name)
@@ -757,7 +820,10 @@ def _write_form_field(fpage: "fitz.Page", item: FormFieldItem) -> None:
         widget.choice_values = list(item.options or [])
     _set_widget_value(widget, item)
     fpage.add_widget(widget)
-    _mark_need_appearances(fpage)
+    if item.field_type == "listbox":
+        # add_widget 返回的是 Annot（没有字体属性）；Widget 本身已绑定到新建的 xref
+        _fix_listbox_appearance(widget, item)
+    _mark_need_appearances(fpage, item)
 
 
 def _write_raster(fpage: "fitz.Page", item: ContentItem) -> None:
