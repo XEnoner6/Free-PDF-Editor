@@ -331,7 +331,7 @@ def export_word(pdf_path: str, docx_path: str, pages: Optional[Sequence[int]] = 
     try:
         from pdf2docx import Converter  # type: ignore
     except ImportError as e:
-        raise ConvertError("PDF 转 Word 需要安装 pdf2docx 组件：\npip install pdf2docx") from e
+        raise ConvertError("PDF 转 DOCX 需要安装 pdf2docx 组件：\npip install pdf2docx") from e
     except Exception as e:  # pdf2docx 依赖的 opencv 等装坏了
         raise ConvertError(f"pdf2docx 组件加载失败：{e}\n可以试试重新安装：pip install -U pdf2docx") from e
 
@@ -375,7 +375,7 @@ def export_word(pdf_path: str, docx_path: str, pages: Optional[Sequence[int]] = 
     except Exception as e:
         _remove_quiet(tmp)
         logger.exception("PDF 转 Word 失败")
-        raise ConvertError(f"PDF 转 Word 失败：{e}") from e
+        raise ConvertError(f"PDF 转 DOCX 失败：{e}") from e
     finally:
         root.removeHandler(watcher)
         root.setLevel(old_level)
@@ -391,7 +391,7 @@ def export_word(pdf_path: str, docx_path: str, pages: Optional[Sequence[int]] = 
         os.replace(tmp, out)
     except OSError as e:
         _remove_quiet(tmp)
-        raise ConvertError(f"无法写入文件：{out}\n文件可能正被 Word 等程序打开。\n{e}") from e
+        raise ConvertError(f"无法写入文件：{out}\n文件可能正被其他程序打开。\n{e}") from e
     _report(callback, 2 * max(1, n), 2 * max(1, n))
     return out
 

@@ -53,7 +53,7 @@ def add_convert_ribbon_page(main_window, ribbon) -> List[QAction]:
         act.triggered.connect(lambda _checked=False: slot())
         return act
 
-    a_word = make("PDF转Word", "把 PDF 转成可编辑的 Word 文档（.docx）", ctl.to_word, True, "convert_word")
+    a_word = make("PDF转DOCX", "把 PDF 转成可编辑的 DOCX 文档（.docx）", ctl.to_word, True, "convert_word")
     a_img = make("PDF转图片", "把每一页导出成一张图片（PNG / JPG）", ctl.to_images, True, "convert_image")
     a_txt = make("PDF转文本", "提取文档里的文字，保存为纯文本（.txt）", ctl.to_text, True, "convert_text")
     a_i2p = make("图片转PDF", "把多张图片合成一个 PDF，每张一页", ctl.images_to_pdf, False, "image_to_pdf")
@@ -438,7 +438,7 @@ class _OptionsDialog(QDialog):
 
 
 def _first_ext(file_filter: str) -> str:
-    """从“Word 文档 (*.docx)”这样的过滤器里取出 .docx。"""
+    """从“DOCX 文档 (*.docx)”这样的过滤器里取出 .docx。"""
     i = file_filter.find("*.")
     if i < 0:
         return ""
@@ -689,16 +689,16 @@ class ConvertController:
         mw = self.mw
         if not _has_module("pdf2docx"):
             QMessageBox.information(
-                mw, "PDF转Word",
-                "PDF 转 Word 需要先安装 pdf2docx 组件。\n\n"
+                mw, "PDF转DOCX",
+                "PDF 转 DOCX 需要先安装 pdf2docx 组件。\n\n"
                 "安装方法：在命令行运行\npip install pdf2docx\n\n装好后重新打开本软件即可。")
             return
         src = self._source()
         if src is None:
             return
         dlg = _OptionsDialog(
-            mw, "PDF转Word", "把 PDF 转成可以编辑的 Word 文档。排版复杂的页面可能会有些出入。",
-            output=os.path.join(src.folder, src.stem + ".docx"), file_filter="Word 文档 (*.docx)",
+            mw, "PDF转DOCX", "把 PDF 转成可以编辑的 DOCX 文档。排版复杂的页面可能会有些出入。",
+            output=os.path.join(src.folder, src.stem + ".docx"), file_filter="DOCX 文档 (*.docx)",
             page_count=src.page_count, current_page=src.current_page, note=src.note,
             open_file=self._open_file())
         if dlg.exec() != QDialog.DialogCode.Accepted:
@@ -720,11 +720,11 @@ class ConvertController:
                     except OSError:
                         pass
 
-        status, value = run_job(mw, "PDF转Word", "正在转换为 Word…", work)
-        if _report_failure(mw, "PDF转Word", status, value):
+        status, value = run_job(mw, "PDF转DOCX", "正在转换为 DOCX 文档…", work)
+        if _report_failure(mw, "PDF转DOCX", status, value):
             return
         _status(mw, f"已转换为 {os.path.basename(out)}")
-        _show_result(mw, "PDF转Word", "已转换完成。", out)
+        _show_result(mw, "PDF转DOCX", "已转换完成。", out)
 
     # PDF 转图片 --------------------------------------------------------
     def to_images(self):
