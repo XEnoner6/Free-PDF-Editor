@@ -43,6 +43,10 @@ PAGE_GAP = 20  # 页面之间的间距（像素）
 # WPS 风格预设缩放级别
 WPS_ZOOM_LEVELS = [0.10, 0.25, 0.50, 0.75, 1.00, 1.25, 1.50, 2.00, 3.00, 4.00]
 
+# PDF 以 72 点/英寸计，屏幕逻辑像素以 96 像素/英寸计。
+# 与 WPS/Office 一致：显示比例 100% = 纸张实际大小 = 内部缩放 96/72。
+ACTUAL_SIZE_ZOOM = 96.0 / 72.0
+
 
 SCROLLBAR_SIZE = 14
 
@@ -366,9 +370,18 @@ class CanvasWidget(QWidget):
         return None
 
     # ── 缩放 ──
+    @property
+    def zoom_percent(self) -> float:
+        """界面上显示的缩放百分比（100% = 实际大小）。"""
+        return self._zoom / ACTUAL_SIZE_ZOOM * 100.0
+
+    def set_zoom_percent(self, percent: float, anchor: Optional[QPointF] = None):
+        self.set_zoom(percent / 100.0 * ACTUAL_SIZE_ZOOM, anchor)
+
     def zoom_in(self):
         """WPS风格：跳到下一个预设缩放级别"""
         for lvl in WPS_ZOOM_LEVELS:
+            lvl *= ACTUAL_SIZE_ZOOM
             if lvl > self._zoom + 0.001:
                 self.set_zoom(lvl)
                 return
@@ -377,6 +390,7 @@ class CanvasWidget(QWidget):
     def zoom_out(self):
         """WPS风格：跳到上一个预设缩放级别"""
         for lvl in reversed(WPS_ZOOM_LEVELS):
+            lvl *= ACTUAL_SIZE_ZOOM
             if lvl < self._zoom - 0.001:
                 self.set_zoom(lvl)
                 return
@@ -624,6 +638,9 @@ class CanvasWidget(QWidget):
             self._page_images_dirty = False
 
         # 渲染所有页面（连续排列）
+        # 按屏幕真实像素渲染：Windows 显示缩放 125%/150% 时，
+        # 直接以 zoom×缩放倍数 解码原 PDF，不让 Qt 再放大位图（放大会发糊）。
+        dpr = max(1.0, float(self.devicePixelRatioF()))
         zoom_key = round(self._zoom, 3)
         y_offset = 0.0
         for i, page in enumerate(self._document.pages):
@@ -636,13 +653,20 @@ class CanvasWidget(QWidget):
                 continue
 
             # 缓存/渲染页面图像 — key 包含 zoom 确保缩放后重渲染
-            cache_key = (i, zoom_key)
+            cache_key = (i, zoom_key, round(dpr, 3))
             if cache_key not in self._cached_images:
                 try:
-                    self._cached_images[cache_key] = self._renderer.render_page(
-                        page, self._zoom,
+                    # 单页位图上限约 6000 万像素，超大放大倍数时避免内存暴涨
+                    scale = self._zoom * dpr
+                    max_scale = (60e6 / max(1.0, pw * ph)) ** 0.5
+                    scale = min(scale, max(max_scale, self._zoom))
+                    rendered = self._renderer.render_page(
+                        page, scale,
                         mode=self._renderer.render_mode
                     )
+                    if rendered is not None and not rendered.isNull():
+                        rendered.setDevicePixelRatio(scale / self._zoom)
+                    self._cached_images[cache_key] = rendered
                 except Exception as e:
                     logger.error("渲染页面 %d 失败: %s", i, e)
                     self._cached_images[cache_key] = None
@@ -650,8 +674,10 @@ class CanvasWidget(QWidget):
             img = self._cached_images.get(cache_key)
             if img and not img.isNull():
                 painter.save()
-                pw_px_img = img.width()
-                ph_px_img = img.height()
+                # 图像按物理像素渲染，排版用逻辑尺寸
+                img_dpr = img.devicePixelRatio() or 1.0
+                pw_px_img = img.width() / img_dpr
+                ph_px_img = img.height() / img_dpr
                 view_w = self._view_w()
                 if pw_px_img <= view_w:
                     # 页面适配视口：总空白 / 2 = 精确左右边距
@@ -1490,8 +1516,8 @@ class CanvasWidget(QWidget):
         if fitz_page is None:
             return
 
-        # 渲染高分辨率截图区域
-        capture_zoom = max(2.0, self._zoom)  # 至少2x以保证清晰度
+        # 渲染高分辨率截图区域（至少 300 DPI）
+        capture_zoom = max(300.0 / 72.0, self._zoom * max(1.0, float(self.devicePixelRatioF())))
         try:
             mat = fitz.Matrix(capture_zoom, capture_zoom)
             pix = fitz_page.get_pixmap(

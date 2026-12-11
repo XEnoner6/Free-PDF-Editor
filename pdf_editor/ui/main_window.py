@@ -981,7 +981,7 @@ class MainWindow(QMainWindow):
 
     def _on_zoom_slider(self, value: int):
         """状态栏缩放滑块。"""
-        self.canvas.set_zoom(value / 100.0)
+        self.canvas.set_zoom_percent(value)
 
     def _on_zoom_combo(self):
         text = self.zoom_combo.currentText().strip()
@@ -995,12 +995,12 @@ class MainWindow(QMainWindow):
             except ValueError:
                 self._update_zoom_display()
                 return
-            self.canvas.set_zoom(max(5.0, min(pct, 2000.0)) / 100.0)
+            self.canvas.set_zoom_percent(max(5.0, min(pct, 1500.0)))
         self._update_zoom_display()
         self.canvas.setFocus()
 
     def _update_zoom_display(self):
-        pct = int(round(self.canvas._zoom * 100))
+        pct = int(round(self.canvas.zoom_percent))
         self.zoom_combo.blockSignals(True)
         self.zoom_combo.setCurrentText(f"{pct}%")
         self.zoom_combo.blockSignals(False)
@@ -1015,7 +1015,7 @@ class MainWindow(QMainWindow):
         self.canvas.fit_width()
 
     def _view_actual_size(self):
-        self.canvas.set_zoom(1.0)
+        self.canvas.set_zoom_percent(100.0)
 
     def _toggle_edit_mode(self, checked: bool):
         """切换编辑模式 ↔ 预览模式。编辑模式下显示可编辑内容项，预览模式显示原始 PDF。"""

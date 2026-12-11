@@ -12,6 +12,7 @@ from PyQt6.QtGui import (
     QPainter,
     QColor,
     QFont,
+    QFontDatabase,
     QPen,
     QBrush,
     QPixmap,
@@ -37,6 +38,31 @@ from ..utils.geometry import Rect, Point
 from ..io_utils.mupdf_utils import suppress_mupdf_errors
 from ..core import edit_tracking as et
 from ..core.fitz_saver import page_for_display
+from ..core import source_fonts
+
+# 已注册到 Qt 的原嵌入字体：字体数据 crc → 字体族名（None 表示 Qt 读不了）
+_qt_families: dict = {}
+
+
+def _qt_family_for(item) -> Optional[str]:
+    """改过的原文优先用原文件嵌入的字体显示，与保存结果一致。"""
+    orig = source_fonts.usable_font(item)
+    if orig is None:
+        return None
+    import zlib
+    _xref, buf, _font = orig
+    key = zlib.crc32(buf)
+    if key not in _qt_families:
+        family = None
+        try:
+            fid = QFontDatabase.addApplicationFontFromData(buf)
+            if fid >= 0:
+                fams = QFontDatabase.applicationFontFamilies(fid)
+                family = fams[0] if fams else None
+        except Exception:
+            family = None
+        _qt_families[key] = family
+    return _qt_families[key]
 
 logger = logging.getLogger(__name__)
 
@@ -307,10 +333,13 @@ class PageRenderer:
         if not item.text:
             return
         scale = 10.0
-        font = QFont(item.font_name)
+        family = _qt_family_for(item)
+        font = QFont(family or item.font_name)
         font.setPixelSize(max(1, int(round(item.font_size * scale))))
-        font.setBold(item.bold)
-        font.setItalic(item.italic)
+        if family is None:
+            # 原嵌入字体自带粗细/斜体，不能再叠加
+            font.setBold(item.bold)
+            font.setItalic(item.italic)
         font.setStyleStrategy(QFont.StyleStrategy.PreferAntialias)
 
         r, g, b = item.font_color

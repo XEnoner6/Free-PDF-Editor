@@ -14,12 +14,14 @@
 import io
 import logging
 import math
+import zlib
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
 import fitz  # PyMuPDF
 
 from . import edit_tracking as et
+from . import source_fonts
 from .content_items import (
     ContentItem, TextItem, ImageItem, ShapeItem, FormulaItem,
     AnnotationItem, LinkItem, TableItem, FormFieldItem,
@@ -270,18 +272,34 @@ def apply_erasures(fpage: "fitz.Page", page) -> int:
 # ----------------------------------------------------------------------
 # 写入内容项
 # ----------------------------------------------------------------------
-def _write_text(fpage: "fitz.Page", item: TextItem) -> None:
+def _write_text(fpage: "fitz.Page", item: TextItem, use_original: bool = True) -> None:
     text = item.text or ""
     if not text.strip():
         return
     size = float(item.font_size or 11)
-    fontname = pick_font(text, item.font_name, item.bold, item.italic)
     color = _rgb(item.font_color) or (0, 0, 0)
     op = et.effective_opacity(item)
     align = _ALIGN.get(item.alignment, 0)
 
+    # 优先沿用原文件里嵌入的字体；原字体缺字时才用内置字体
+    fontname = None
+    measure = None
+    orig = source_fonts.usable_font(item, text) if use_original else None
+    if orig is not None:
+        xref, buf, ffont = orig
+        candidate = f"OrigF{xref}x{zlib.crc32(buf) & 0xFFFFFF:06x}"
+        try:
+            fpage.insert_font(fontname=candidate, fontbuffer=buf)
+            fontname = candidate
+            measure = lambda ln: ffont.text_length(ln, fontsize=size)
+        except Exception:
+            logger.debug("嵌入原字体失败，改用内置字体", exc_info=True)
+    if fontname is None:
+        fontname = pick_font(text, item.font_name, item.bold, item.italic)
+        measure = lambda ln: _text_width(ln, fontname, size)
+
     lines = text.split("\n")
-    need_w = max(_text_width(ln, fontname, size) for ln in lines) + 2
+    need_w = max(measure(ln) for ln in lines) + 2
     need_h = len(lines) * size * max(1.0, float(item.line_spacing or 1.2)) + size * 0.4
 
     rect = _item_frect(item)
@@ -305,7 +323,14 @@ def _write_text(fpage: "fitz.Page", item: TextItem) -> None:
         lineheight=float(item.line_spacing) if item.line_spacing else None,
         fill_opacity=op, stroke_opacity=op,
     )
-    rc = fpage.insert_textbox(target, text, **kwargs)
+    try:
+        rc = fpage.insert_textbox(target, text, **kwargs)
+    except Exception:
+        if orig is None:
+            raise
+        logger.debug("用原字体写入失败，改用内置字体", exc_info=True)
+        _write_text(fpage, item, use_original=False)
+        return
     if rc < 0:
         # 放不下：加高后再试一次
         target = fitz.Rect(target.x0, target.y0, target.x1, target.y1 + (-rc) + size * 2)

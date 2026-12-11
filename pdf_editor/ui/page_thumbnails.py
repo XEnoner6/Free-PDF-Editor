@@ -216,12 +216,14 @@ class PageThumbnailsWidget(QWidget):
             # 渲染会改写 page._render_size，画完后恢复，避免影响画布排版。
             saved_size = getattr(page, "_render_size", None)
             saved_origin = getattr(page, "_render_origin", None)
-            img = self._renderer.render_page(page, zoom, mode="preview")
+            dpr = max(1.0, float(self._list.devicePixelRatioF()))
+            img = self._renderer.render_page(page, zoom * dpr, mode="preview")
             if saved_size is not None:
                 page._render_size = saved_size
             if saved_origin is not None:
                 page._render_origin = saved_origin
             pix = QPixmap.fromImage(img)
+            pix.setDevicePixelRatio(dpr)
             self._thumb_cache[page_index] = pix
             return pix
         except Exception as e:

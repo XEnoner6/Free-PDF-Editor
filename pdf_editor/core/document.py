@@ -96,17 +96,23 @@ class Document:
 
         # 用 PyMuPDF 打开同一文件，用于内容提取和 UI 渲染
         self._fitz_doc = None
+        auth = 0
         try:
             import fitz
             self._fitz_doc = fitz.open(str(file_path))
-            if self._fitz_doc.needs_pass and not self._fitz_doc.authenticate(password or ""):
-                raise PasswordRequiredError(str(file_path))
+            if self._fitz_doc.needs_pass:
+                auth = self._fitz_doc.authenticate(password or "")
+                if not auth:
+                    raise PasswordRequiredError(str(file_path))
         except ImportError:
             logger.warning("PyMuPDF (fitz) 未安装，将仅解析页面属性，跳过内容提取。")
         except PasswordRequiredError:
             raise
         except Exception as e:
             logger.warning(f"PyMuPDF 打开失败: {e}，将仅解析页面属性。")
+
+        if getattr(self, "security_settings", None) is None:
+            self._keep_original_encryption(password, auth)
 
         from ..io_utils.pdf_reader import annotate_text_with_fonts
         self.pages = []
@@ -308,6 +314,40 @@ class Document:
             password = settings.owner_password or settings.user_password or None
         self._load(file_path, password)
         logger.info("保存成功。")
+
+    def _keep_original_encryption(self, password: Optional[str], auth: int) -> None:
+        """打开的是带打开密码的加密文件时，记下原来的加密算法和权限，
+        保存时按原样重新加密（与 WPS 一致），不会悄悄变成不加密的文件。"""
+        try:
+            if not password or not self.pdf.is_encrypted:
+                return
+            from .security import SecuritySettings
+            enc = self.pdf.encryption
+            method = str(getattr(enc, "stream_method", "")).lower()
+            bits = int(getattr(enc, "bits", 0) or 0)
+            if "aes" in method:
+                level = "256-bit AES" if bits >= 256 else "128-bit AES"
+            else:
+                level = "40-bit RC4" if 0 < bits <= 40 else "128-bit RC4"
+            allow = self.pdf.allow
+            settings = SecuritySettings(
+                enabled=True,
+                # 输入的是打开密码：保存后仍用它打开；
+                # 输入的是权限密码：不知道原打开密码，就用这个密码同时作打开和权限密码
+                user_password=password,
+                owner_password=password if (auth & 4) else "",
+                encryption_level=level,
+                allow_print=bool(getattr(allow, "print_highres", True) or getattr(allow, "print_lowres", True)),
+                allow_modify=bool(getattr(allow, "modify_other", True)),
+                allow_copy=bool(getattr(allow, "extract", True)),
+                allow_annotate=bool(getattr(allow, "modify_annotation", True)),
+                allow_fill_forms=bool(getattr(allow, "modify_form", True)),
+                allow_accessibility=bool(getattr(allow, "accessibility", True)),
+            )
+            self.security_settings = settings
+            logger.info("已记录原文件的加密方式（%s），保存时会保持加密。", level)
+        except Exception:
+            logger.debug("读取原加密设置失败", exc_info=True)
 
     def write_copy(self, file_path: Union[str, Path]) -> None:
         """把当前内容（含未保存的编辑）写成一份副本，不改变文档本身（自动保存、导出用）。"""
