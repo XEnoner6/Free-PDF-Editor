@@ -9,6 +9,8 @@
 from __future__ import annotations
 
 import logging
+import re
+import zlib
 from typing import Dict, Iterable, List, Optional, Tuple
 
 logger = logging.getLogger(__name__)
@@ -25,6 +27,61 @@ def strip_subset_prefix(name: str) -> str:
     return name
 
 
+class FontChoice:
+    """一次选字体的结果：原文件嵌入字体，或系统里同名的完整字体。"""
+
+    def __init__(self, key: str, font, buffer: Optional[bytes] = None,
+                 file: Optional[str] = None, qt_family: Optional[str] = None):
+        self.key = key              # 唯一标识，用来给写入 PDF 的字体起名
+        self.font = font            # fitz.Font，用来量字宽
+        self.buffer = buffer        # 嵌入字体的数据
+        self.file = file            # 系统字体文件路径
+        self.qt_family = qt_family  # 系统字体在 Qt 里的名字（嵌入字体为 None）
+
+
+_STYLE_SUFFIX = re.compile(r"(PSMT|MT|PS)$", re.I)
+_sys_index: Optional[Dict[str, List[Tuple[str, str, bool, bool]]]] = None
+
+
+def _norm(name: str) -> str:
+    return re.sub(r"[\s\-_,]", "", name or "").lower()
+
+
+def _system_fonts() -> Dict[str, List[Tuple[str, str, bool, bool]]]:
+    """系统已安装字体：规范化的名字 → [(文件, Qt 字体名, 粗体, 斜体)]。"""
+    global _sys_index
+    if _sys_index is None:
+        _sys_index = {}
+        try:
+            from matplotlib import font_manager
+            for f in font_manager.fontManager.ttflist:
+                weight = f.weight if isinstance(f.weight, int) else (700 if "bold" in str(f.weight) else 400)
+                _sys_index.setdefault(_norm(f.name), []).append(
+                    (f.fname, f.name, weight >= 600, f.style in ("italic", "oblique")))
+        except Exception:
+            logger.debug("读取系统字体列表失败", exc_info=True)
+    return _sys_index
+
+
+def _system_candidates(pdf_name: str) -> List[Tuple[str, str]]:
+    """按 PDF 里的字体名（如 TimesNewRomanPS-BoldMT、MicrosoftYaHei）找系统里的同一字体。"""
+    name = strip_subset_prefix(pdf_name)
+    m = re.match(r"^(.*?)[-,](.*)$", name)
+    base, style = (m.group(1), m.group(2)) if m else (name, "")
+    style_l = (style or "").lower()
+    want_bold = "bold" in style_l or "black" in style_l or "heavy" in style_l
+    want_italic = "italic" in style_l or "oblique" in style_l
+    index = _system_fonts()
+    keys = [_norm(name), _norm(base), _norm(_STYLE_SUFFIX.sub("", base))]
+    for key in keys:
+        entries = index.get(key)
+        if not entries:
+            continue
+        entries = sorted(entries, key=lambda e: (e[2] != want_bold) + (e[3] != want_italic))
+        return [(e[0], e[1]) for e in entries]
+    return []
+
+
 class SourceFont:
     """原 PDF 中一种嵌入字体的引用。
 
@@ -36,7 +93,7 @@ class SourceFont:
         self._doc = doc
         self.xrefs: Tuple[int, ...] = tuple(xrefs)
         self.name = name
-        self._loaded: Dict[int, Optional[Tuple[bytes, object]]] = {}
+        self._loaded: Dict[object, Optional[FontChoice]] = {}
 
     def __deepcopy__(self, memo):
         return self
@@ -44,7 +101,7 @@ class SourceFont:
     def __copy__(self):
         return self
 
-    def _load(self, xref: int):
+    def _load_embedded(self, xref: int) -> Optional[FontChoice]:
         if xref in self._loaded:
             return self._loaded[xref]
         result = None
@@ -52,25 +109,49 @@ class SourceFont:
             import fitz
             _name, ext, _type, buf = self._doc.extract_font(xref)
             if buf and (ext or "").lower() in _USABLE_EXT:
-                result = (bytes(buf), fitz.Font(fontbuffer=buf))
+                buf = bytes(buf)
+                result = FontChoice(f"E{zlib.crc32(buf) & 0xFFFFFF:06x}", fitz.Font(fontbuffer=buf),
+                                    buffer=buf)
         except Exception:
             logger.debug("读取原嵌入字体失败 xref=%s", xref, exc_info=True)
         self._loaded[xref] = result
         return result
 
-    def pick(self, text: str) -> Optional[Tuple[int, bytes, object]]:
-        """返回能写出 text 中每个字符的 (xref, 字体数据, fitz.Font)，没有则 None。"""
+    def _load_system(self, path: str, family: str) -> Optional[FontChoice]:
+        key = ("sys", path)
+        if key in self._loaded:
+            return self._loaded[key]
+        result = None
+        try:
+            import fitz
+            result = FontChoice(f"S{zlib.crc32(path.encode('utf-8')) & 0xFFFFFF:06x}",
+                                fitz.Font(fontfile=path), file=path, qt_family=family)
+        except Exception:
+            logger.debug("读取系统字体失败 %s", path, exc_info=True)
+        self._loaded[key] = result
+        return result
+
+    @staticmethod
+    def _covers(choice: Optional[FontChoice], chars) -> bool:
+        if choice is None:
+            return False
+        try:
+            return all(choice.font.has_glyph(ord(c)) for c in chars)
+        except Exception:
+            return False
+
+    def pick(self, text: str) -> Optional[FontChoice]:
+        """选一种能写出 text 每个字的字体：先用原文件嵌入的那份；
+        嵌入的是子集、缺了要用的字时，再找系统里装着的同一字体（完整版）。"""
         chars = {c for c in text if c not in "\r\n"}
         for xref in self.xrefs:
-            loaded = self._load(xref)
-            if loaded is None:
-                continue
-            buf, font = loaded
-            try:
-                if all(font.has_glyph(ord(c)) for c in chars):
-                    return xref, buf, font
-            except Exception:
-                continue
+            choice = self._load_embedded(xref)
+            if self._covers(choice, chars):
+                return choice
+        for path, family in _system_candidates(self.name)[:3]:
+            choice = self._load_system(path, family)
+            if self._covers(choice, chars):
+                return choice
         return None
 
 
@@ -98,8 +179,8 @@ def attach(item, fitz_page, index: Dict[str, List[int]], span_font: str) -> None
     item.source_style = (item.font_name, bool(item.bold), bool(item.italic))
 
 
-def usable_font(item, text: Optional[str] = None):
-    """该文字项此刻能否沿用原嵌入字体；能则返回 (xref, 字体数据, fitz.Font)。"""
+def usable_font(item, text: Optional[str] = None) -> Optional[FontChoice]:
+    """该文字项此刻能否沿用原字体；能则返回选中的字体。"""
     sf = getattr(item, "source_font", None)
     if sf is None:
         return None

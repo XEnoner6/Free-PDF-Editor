@@ -8,7 +8,7 @@ import logging
 from pathlib import Path
 from typing import Optional
 
-from PyQt6.QtCore import Qt, QSize, QTimer
+from PyQt6.QtCore import Qt, QSize, QTimer, QEvent, QObject
 from PyQt6.QtGui import QAction, QIcon, QKeySequence
 from PyQt6.QtWidgets import (
     QMainWindow, QMenuBar, QMenu, QToolBar, QStatusBar, QLabel,
@@ -49,6 +49,7 @@ from ..utils.config import AppConfig
 from ..utils.logger import setup_logging
 
 from .canvas_widget import CanvasWidget
+from .translate_ui import ScreenTranslator, GlobalHotkey, SCREEN_HOTKEY, import_model, download_model
 from .toolbar import ToolBar
 from .property_panel import PropertyPanel
 from .formula_dialog import FormulaDialog
@@ -317,6 +318,29 @@ class MainWindow(QMainWindow):
         self.insert_link_action = QAction("超链接(&L)...", self)
         self.insert_link_action.triggered.connect(self._insert_link)
 
+        # 格式刷（单击刷一次，双击按钮可连续刷）
+        self.format_painter_action = QAction("格式刷", self, checkable=True)
+        self.format_painter_action.setToolTip(
+            "格式刷：先选中一段文字，再点格式刷，然后点要改的文字（或拖框刷一片）。\n"
+            "会连同 PDF 原有字体一起刷过去。双击按钮可连续刷，按 Esc 结束")
+        self.format_painter_action.triggered.connect(self._toggle_format_painter)
+
+        # 翻译（离线）
+        self.screen_translate_action = QAction("截图翻译", self)
+        self.screen_translate_action.setShortcut(QKeySequence(SCREEN_HOTKEY))
+        self.screen_translate_action.setToolTip(
+            f"截图翻译（{SCREEN_HOTKEY}）：框选屏幕上任意位置，离线识字并翻译；编辑器在后台时也能用")
+        self.screen_translate_action.triggered.connect(self._screen_translate)
+        self.box_translate_action = QAction("框选翻译", self, checkable=True)
+        self.box_translate_action.setToolTip("在 PDF 页面上框选一块区域，直接读取原文并翻译")
+        self.box_translate_action.triggered.connect(self._toggle_box_translate)
+        self.translate_selection_action = QAction("翻译所选", self)
+        self.translate_selection_action.setToolTip("翻译当前选中的文字")
+        self.translate_selection_action.triggered.connect(self._translate_selection)
+        self.translate_models_action = QAction("离线模型", self)
+        self.translate_models_action.setToolTip("下载或导入离线翻译模型")
+        self.translate_models_action.triggered.connect(self._manage_translate_models)
+
         # 工具
         self.measure_action = QAction("测量(&M)", self, checkable=True)
         self.measure_action.triggered.connect(self._tools_measure)
@@ -410,6 +434,9 @@ class MainWindow(QMainWindow):
         g.add_small(self.cut_action, "cut")
         g.add_small(self.copy_action, "copy")
         g.add_small(self.delete_action, "delete")
+        painter_btn = g.add_small(self.format_painter_action, "format_painter")
+        self._painter_dbl = _DoubleClickFilter(self._start_sticky_format_painter, painter_btn)
+        painter_btn.installEventFilter(self._painter_dbl)
         g = home.add_group("撤销")
         g.add_small(self.undo_action, "edit_undo")
         g.add_small(self.redo_action, "edit_redo")
@@ -470,6 +497,14 @@ class MainWindow(QMainWindow):
         g.add_large(self.toggle_thumbnails_action, "panel_left")
         g.add_large(self.toggle_properties_action, "panel_right")
         g.add_large(self.toggle_ribbon_action, "properties")
+
+        tr = r.add_page("翻译")
+        g = tr.add_group("翻译")
+        g.add_large(self.screen_translate_action, "translate_screen")
+        g.add_large(self.box_translate_action, "translate_box")
+        g.add_large(self.translate_selection_action, "translate")
+        g = tr.add_group("离线")
+        g.add_large(self.translate_models_action, "model_download")
 
         tools = r.add_page("工具")
         g = tools.add_group("文档")
@@ -651,6 +686,11 @@ class MainWindow(QMainWindow):
         self.thumbnails_widget.page_action_requested.connect(self._page_action)
         for act in getattr(self, "canvas_shortcut_actions", []):
             self.canvas.addAction(act)
+        # ── 翻译、格式刷 ──
+        self.screen_translator = ScreenTranslator(self)
+        self.canvas.translate_requested.connect(self._on_canvas_translate)
+        self.canvas.format_painter_finished.connect(lambda: self.format_painter_action.setChecked(False))
+        self._global_hotkey = GlobalHotkey(SCREEN_HOTKEY, self._screen_translate)
 
     # ------------------------------------------------------------------
     # 文档生命周期
@@ -907,6 +947,12 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event):
         if self._maybe_save():
+            hk = getattr(self, "_global_hotkey", None)
+            if hk is not None:
+                hk.unregister()
+            st = getattr(self, "screen_translator", None)
+            if st is not None:
+                st.popup.shutdown()
             if self.autosaver:
                 self.autosaver.stop()
                 self.autosaver.cleanup()
@@ -1037,11 +1083,117 @@ class MainWindow(QMainWindow):
     def _toggle_capture_mode(self, checked: bool):
         """切换截图捕获模式。"""
         if checked:
+            self._leave_other_modes(keep="capture")
             self.canvas.activate_capture_mode()
             self.statusBar().showMessage("截图模式：拖拽框选PDF区域，捕获为可编辑图片")
         else:
             self.canvas.deactivate_capture_mode()
             self.statusBar().showMessage("已退出截图模式")
+
+    # ------------------------------------------------------------------
+    # 格式刷
+    # ------------------------------------------------------------------
+    def _toggle_format_painter(self, checked: bool):
+        if not checked:
+            self.canvas.stop_format_painter()
+            return
+        self._leave_other_modes(keep="format_painter")
+        if not self.canvas.start_format_painter(sticky=False):
+            self.format_painter_action.setChecked(False)
+            self.status.showMessage("先选中一段文字（要吸取它的字体和样式），再点格式刷", 5000)
+            return
+        self.status.showMessage("格式刷：点要改的文字，或拖框刷一片；Esc 取消", 5000)
+
+    def _start_sticky_format_painter(self):
+        self._leave_other_modes(keep="format_painter")
+        if self.canvas.start_format_painter(sticky=True):
+            self.format_painter_action.setChecked(True)
+            self.status.showMessage("连续格式刷：可以刷多处，按 Esc 或再点一次格式刷结束", 6000)
+        else:
+            self.format_painter_action.setChecked(False)
+            self.status.showMessage("先选中一段文字（要吸取它的字体和样式），再双击格式刷", 5000)
+
+    def _leave_other_modes(self, keep: str = ""):
+        """退出其它互斥模式。setChecked 不会触发 triggered，所以画布也要一并复位。"""
+        if keep != "capture" and self.capture_mode_action.isChecked():
+            self.capture_mode_action.setChecked(False)
+            self.canvas.deactivate_capture_mode()
+        if keep != "translate" and self.box_translate_action.isChecked():
+            self.box_translate_action.setChecked(False)
+            if self.canvas._current_mode == "translate":
+                self.canvas._current_mode = "select"
+                self.canvas.setCursor(Qt.CursorShape.ArrowCursor)
+        if keep != "measure" and self.measure_action.isChecked():
+            self.measure_action.setChecked(False)
+            self.canvas.set_measure_mode(False)
+        if keep != "format_painter" and (self.format_painter_action.isChecked()
+                                         or self.canvas._format_source is not None):
+            self.format_painter_action.setChecked(False)
+            self.canvas.stop_format_painter()
+
+    # ------------------------------------------------------------------
+    # 翻译
+    # ------------------------------------------------------------------
+    def _screen_translate(self):
+        self.screen_translator.start()
+
+    def _toggle_box_translate(self, checked: bool):
+        if checked:
+            if not self.document:
+                self.box_translate_action.setChecked(False)
+                return
+            self._leave_other_modes(keep="translate")
+            self.canvas.activate_translate_mode()
+            self.status.showMessage("框选翻译：在页面上拖出要翻译的区域，Esc 退出")
+        else:
+            self.canvas._current_mode = "select"
+            self.canvas.setCursor(Qt.CursorShape.ArrowCursor)
+            self.status.showMessage("已退出框选翻译", 3000)
+
+    def _on_canvas_translate(self, text, png, rect):
+        if text:
+            self.screen_translator.translate_text(text, near=rect)
+        elif png:
+            self.screen_translator.translate_png(png, near=rect)
+
+    def _translate_selection(self):
+        from ..core.content_items import TextItem
+        items = [it for it in self.canvas._selection.selected_items if isinstance(it, TextItem) and it.text]
+        if not items:
+            self.status.showMessage("先选中要翻译的文字，或用“框选翻译”框一块区域", 5000)
+            return
+        items.sort(key=lambda it: (round(it.rect.y, 1), it.rect.x))
+        lines, last_y = [], None
+        for it in items:
+            if last_y is not None and abs(it.rect.y - last_y) < it.font_size * 0.5 and lines:
+                lines[-1] += " " + it.text
+            else:
+                lines.append(it.text)
+            last_y = it.rect.y
+        idx = self.canvas._page_index_of(items[0])
+        r = items[0].rect
+        near = self.canvas._page_rect_to_global(idx, r.x, r.y, r.x + r.width, r.y + r.height)
+        self.screen_translator.translate_text("\n".join(lines), near=near)
+
+    def _manage_translate_models(self):
+        from ..core import offline_translate as ot
+        state = lambda pair: "已就绪" if ot.is_installed(pair) else "未安装"
+        box = QMessageBox(self)
+        box.setWindowTitle("离线翻译模型")
+        box.setText(f"英文→中文：{state(('en', 'zh'))}\n中文→英文：{state(('zh', 'en'))}")
+        box.setInformativeText(f"模型保存在：{ot.models_dir()}")
+        b1 = box.addButton("下载英→中", QMessageBox.ButtonRole.ActionRole)
+        b2 = box.addButton("下载中→英", QMessageBox.ButtonRole.ActionRole)
+        b3 = box.addButton("从文件导入…", QMessageBox.ButtonRole.ActionRole)
+        box.addButton("关闭", QMessageBox.ButtonRole.RejectRole)
+        box.exec()
+        clicked = box.clickedButton()
+        if clicked is b1:
+            download_model(self, ("en", "zh"))
+        elif clicked is b2:
+            download_model(self, ("zh", "en"))
+        elif clicked is b3:
+            import_model(self)
 
     def _toggle_main_toolbar(self, checked):
         self.ribbon.setVisible(checked)
@@ -1161,6 +1313,8 @@ class MainWindow(QMainWindow):
     # 工具菜单实现
     # ------------------------------------------------------------------
     def _tools_measure(self, checked):
+        if checked:
+            self._leave_other_modes(keep="measure")
         self.canvas.set_measure_mode(checked)
 
     def _tools_spellcheck(self):
@@ -1231,10 +1385,13 @@ class MainWindow(QMainWindow):
         if mode == "select":
             self.capture_mode_action.setChecked(False)
             self.measure_action.setChecked(False)
+            self.box_translate_action.setChecked(False)
+            self.format_painter_action.setChecked(False)
 
     def _on_tool_mode_changed(self, mode: str):
         """工具栏模式切换 → 同步画布模式。"""
         self.canvas._finish_inline_edit()
+        self._leave_other_modes(keep=mode)
         if mode == "select":
             self.canvas._current_mode = "select"
             self.status.showMessage("选择：单击选中对象，拖动移动，双击文字编辑", 4000)
@@ -1590,3 +1747,17 @@ class MainWindow(QMainWindow):
         self._update_actions_state()
         self._update_page_label()
         self.status.showMessage("已恢复上次未保存的内容，请用“另存为”保存", 8000)
+
+
+class _DoubleClickFilter(QObject):
+    """双击功能区按钮时调用回调（用于“双击格式刷连续刷”），并吞掉这次双击。"""
+
+    def __init__(self, callback, parent=None):
+        super().__init__(parent)
+        self._callback = callback
+
+    def eventFilter(self, obj, event):
+        if event.type() == QEvent.Type.MouseButtonDblClick:
+            self._callback()
+            return True
+        return super().eventFilter(obj, event)

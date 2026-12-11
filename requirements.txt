@@ -7,3 +7,9 @@ pikepdf>=9.0
 PyMuPDF>=1.23
 pillow>=9.0
 matplotlib>=3.5
+
+# 离线截图翻译 / 框选翻译（不装也能正常编辑 PDF，只是翻译功能用不了）
+rapidocr_onnxruntime>=1.3
+ctranslate2>=4.0
+sentencepiece>=0.1.99
+numpy

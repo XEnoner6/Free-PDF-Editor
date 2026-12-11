@@ -7,7 +7,7 @@ import logging
 from typing import Optional, Tuple, Dict, Any, List
 
 import fitz  # PyMuPDF (用于截图捕获模式)
-from PyQt6.QtCore import Qt, QPointF, QRectF, QTimer, pyqtSignal
+from PyQt6.QtCore import Qt, QPointF, QRect, QRectF, QTimer, pyqtSignal
 from PyQt6.QtGui import (
     QKeySequence,
     QPainter, QPixmap, QImage, QPen, QBrush, QColor, QFont,
@@ -99,6 +99,10 @@ class CanvasWidget(QWidget):
     page_changed = pyqtSignal(int)
     selection_changed = pyqtSignal()
     zoom_changed = pyqtSignal(float)
+    # 框选翻译：(PDF 里读出的原文或 None, 扫描件区域的 PNG 或 None, 屏幕上的区域)
+    translate_requested = pyqtSignal(object, object, QRect)
+    # 格式刷结束（刷完一次，或按 Esc 取消）
+    format_painter_finished = pyqtSignal()
 
     def __init__(self, main_window=None, parent=None):
         super().__init__(parent)
@@ -159,6 +163,9 @@ class CanvasWidget(QWidget):
         self._capture_start: Point = Point(0, 0)
         self._capture_end: Point = Point(0, 0)
         self._capture_page_index: int = 0
+        # 格式刷
+        self._format_source: Optional[dict] = None
+        self._format_sticky: bool = False
 
         self.setMouseTracking(True)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
@@ -207,10 +214,14 @@ class CanvasWidget(QWidget):
         self._editing_is_new = is_new
         page_idx = self._page_index_of(item)
         editor = InlineTextEditor(self)
-        font = QFont(item.font_name)
+        # 编辑框里也用原 PDF 的字体，打字时看到的就是保存后的样子
+        from ..rendering.page_renderer import _qt_family_for
+        family, embedded = _qt_family_for(item)
+        font = QFont(family or item.font_name)
         font.setPixelSize(max(8, int(round(item.font_size * self._zoom))))
-        font.setBold(item.bold)
-        font.setItalic(item.italic)
+        if not embedded:
+            font.setBold(item.bold)
+            font.setItalic(item.italic)
         editor.setFont(font)
         editor.setStyleSheet(
             "QPlainTextEdit{border:1px solid #2b79d8;background:rgba(255,255,255,0.97);padding:1px;}"
@@ -888,8 +899,10 @@ class CanvasWidget(QWidget):
                 self.update_view()
                 return
             if event.button() == Qt.MouseButton.LeftButton:
-                if self._current_mode == "capture":
+                if self._current_mode in ("capture", "translate"):
                     self._start_capture(page_pos, idx)
+                elif self._current_mode == "format_painter":
+                    self._format_painter_press(page_pos, idx, page)
                 elif self._current_mode == "select":
                     self._handle_select_press(pos, page_pos, idx, page)
                 elif self._current_mode == "text":
@@ -940,8 +953,11 @@ class CanvasWidget(QWidget):
         if self._current_mode == "text":
             self.setCursor(Qt.CursorShape.IBeamCursor)
             return
-        if self._current_mode in ("capture", "link", "measure"):
+        if self._current_mode in ("capture", "link", "measure", "translate"):
             self.setCursor(Qt.CursorShape.CrossCursor)
+            return
+        if self._current_mode == "format_painter":
+            self.setCursor(self._painter_cursor())
             return
         if self._current_mode != "select":
             self.setCursor(Qt.CursorShape.ArrowCursor)
@@ -985,7 +1001,12 @@ class CanvasWidget(QWidget):
 
         if self._capturing:
             self._capturing = False
-            self._finish_capture()
+            if self._current_mode == "translate":
+                self._finish_translate_capture()
+            elif self._current_mode == "format_painter":
+                self._finish_format_box()
+            else:
+                self._finish_capture()
             self.update_view()
             return
 
@@ -1028,6 +1049,9 @@ class CanvasWidget(QWidget):
         if key == Qt.Key.Key_Delete or key == Qt.Key.Key_Backspace:
             self.delete_selected()
         elif key == Qt.Key.Key_Escape:
+            if self._current_mode == "format_painter":
+                self.stop_format_painter()
+                return
             self._selection.clear_selection()
             self.selection_changed.emit()
             self._current_mode = "select"
@@ -1557,6 +1581,176 @@ class CanvasWidget(QWidget):
         except Exception as e:
             logger.error(f"截图捕获失败: {e}")
 
+    # ── 框选翻译 ──
+    def activate_translate_mode(self):
+        self._current_mode = "translate"
+        self.setCursor(Qt.CursorShape.CrossCursor)
+
+    def _capture_rect(self) -> Optional[Tuple[float, float, float, float]]:
+        x1 = min(self._capture_start.x, self._capture_end.x)
+        y1 = min(self._capture_start.y, self._capture_end.y)
+        x2 = max(self._capture_start.x, self._capture_end.x)
+        y2 = max(self._capture_start.y, self._capture_end.y)
+        if x2 - x1 < 3 or y2 - y1 < 3:
+            return None
+        return x1, y1, x2, y2
+
+    def _page_rect_to_global(self, page_idx: int, x1, y1, x2, y2) -> QRect:
+        page = self._document.pages[page_idx]
+        pw = self._page_dims(page)[0]
+        ox, oy = getattr(page, '_render_origin', (0.0, 0.0))
+        vx = self._page_x_offset(pw) + (x1 - ox) * self._zoom
+        vy = self._page_y_offset(page_idx) * self._zoom - self._scroll_y + (y1 - oy) * self._zoom
+        tl = self.mapToGlobal(QPointF(vx, vy).toPoint())
+        return QRect(tl.x(), tl.y(), int((x2 - x1) * self._zoom), int((y2 - y1) * self._zoom))
+
+    def _finish_translate_capture(self):
+        """框选翻译：直接读出 PDF 里这块区域的文字；扫描件没有文字时交给识字。"""
+        if not self._document:
+            return
+        r = self._capture_rect()
+        if r is None:
+            return
+        x1, y1, x2, y2 = r
+        page = self._document.pages[self._capture_page_index]
+        from ..core.fitz_saver import page_for_display
+        from ..core import edit_tracking as et
+        clip = fitz.Rect(x1, y1, x2, y2)
+        text = ""
+        fpage = page_for_display(page)
+        if fpage is not None:
+            try:
+                text = fpage.get_text("text", clip=clip, sort=True)
+            except Exception:
+                logger.debug("读取区域文字失败", exc_info=True)
+        # 新加的、改过的文字不在原页面里，单独补上
+        extra = []
+        for it in page.content_items:
+            if isinstance(it, TextItem) and it.visible and it.text and \
+                    (not et.is_original(it) or et.is_dirty(it)):
+                ir = it.rect
+                if ir.x < x2 and ir.x + ir.width > x1 and ir.y < y2 and ir.y + ir.height > y1:
+                    extra.append((ir.y, ir.x, it.text))
+        if extra:
+            extra.sort()
+            text = (text.rstrip("\n") + "\n" + "\n".join(t for _, _, t in extra)).strip("\n")
+        png = None
+        if not text.strip() and fpage is not None:
+            try:
+                pix = fpage.get_pixmap(matrix=fitz.Matrix(300 / 72, 300 / 72), clip=clip, alpha=False)
+                png = pix.tobytes("png")
+            except Exception:
+                logger.debug("渲染区域失败", exc_info=True)
+        if not text.strip() and png is None:
+            return
+        self.translate_requested.emit(text if text.strip() else None, png,
+                                      self._page_rect_to_global(self._capture_page_index, x1, y1, x2, y2))
+
+    # ── 格式刷 ──
+    _PAINTER_CURSOR = None
+
+    def _painter_cursor(self):
+        if CanvasWidget._PAINTER_CURSOR is None:
+            from .ribbon import load_icon
+            icon = load_icon("format_painter")
+            pm = icon.pixmap(24, 24) if not icon.isNull() else None
+            CanvasWidget._PAINTER_CURSOR = QCursor(pm, 4, 20) if pm is not None and not pm.isNull() \
+                else QCursor(Qt.CursorShape.PointingHandCursor)
+        return CanvasWidget._PAINTER_CURSOR
+
+    def start_format_painter(self, sticky: bool = False) -> bool:
+        """吸取选中文字的格式。sticky=True 时可以连续刷多处，按 Esc 结束。"""
+        self._finish_inline_edit()
+        src = next((it for it in self._selection.selected_items if isinstance(it, TextItem)), None)
+        if src is None:
+            return False
+        style = (src.font_name, bool(src.bold), bool(src.italic))
+        keep_original = src.source_font is not None and src.source_style == style
+        self._format_source = dict(
+            font_name=src.font_name,
+            font_size=float(src.font_size),
+            font_color=tuple(src.font_color),
+            bold=bool(src.bold),
+            italic=bool(src.italic),
+            # 关键：连同原 PDF 嵌入字体一起刷过去，显示和保存都用同一套字形
+            source_font=src.source_font if keep_original else None,
+            source_style=style if keep_original else None,
+        )
+        self._format_source_item = src
+        self._format_sticky = sticky
+        self._current_mode = "format_painter"
+        self.setCursor(self._painter_cursor())
+        return True
+
+    def stop_format_painter(self):
+        self._format_source = None
+        self._format_source_item = None
+        if self._current_mode == "format_painter":
+            self._current_mode = "select"
+            self.setCursor(Qt.CursorShape.ArrowCursor)
+        self.format_painter_finished.emit()
+        self.update_view()
+
+    def _apply_format(self, items) -> Tuple[int, int]:
+        """把吸取的格式刷到文字上。返回 (刷了几处, 其中原字体缺字、只能用相近字体的几处)。"""
+        from ..core import source_fonts
+        if not self._format_source:
+            return 0, 0
+        done = missing = 0
+        for it in items:
+            if not isinstance(it, TextItem) or it.locked or it is getattr(self, "_format_source_item", None):
+                continue
+            self._set_props(it, "格式刷", **self._format_source)
+            done += 1
+            if self._format_source.get("source_font") is not None and source_fonts.usable_font(it) is None:
+                missing += 1
+        if done:
+            self._page_images_dirty = True
+            self.update_view()
+        return done, missing
+
+    def _report_format(self, done: int, missing: int):
+        if self.main_window is None:
+            return
+        if not done:
+            msg = "这里没有文字可以刷"
+        elif missing:
+            msg = (f"已刷 {done} 处；其中 {missing} 处里有原字体没有的字，"
+                   f"电脑上也没装这种字体，这几处暂用相近字体")
+        else:
+            msg = f"已刷 {done} 处" + ("，字体与原文一致" if self._format_source.get("source_font") else "")
+        self.main_window.statusBar().showMessage(msg, 6000)
+
+    def _format_painter_press(self, page_pos: Point, page_idx: int, page):
+        hit = None
+        for item in reversed(page.content_items):
+            if isinstance(item, TextItem) and item.visible and item.contains_point(page_pos):
+                hit = item
+                break
+        if hit is None:
+            # 空白处按下：拖出一个框，框里的文字都刷上
+            self._start_capture(page_pos, page_idx)
+            return
+        done, missing = self._apply_format([hit])
+        self._report_format(done, missing)
+        if not self._format_sticky:
+            self.stop_format_painter()
+
+    def _finish_format_box(self):
+        r = self._capture_rect()
+        if r is None or not self._document:
+            return
+        x1, y1, x2, y2 = r
+        page = self._document.pages[self._capture_page_index]
+        targets = [it for it in page.content_items
+                   if isinstance(it, TextItem) and it.visible
+                   and it.rect.x < x2 and it.rect.x + it.rect.width > x1
+                   and it.rect.y < y2 and it.rect.y + it.rect.height > y1]
+        done, missing = self._apply_format(targets)
+        self._report_format(done, missing)
+        if not self._format_sticky:
+            self.stop_format_painter()
+
     def _draw_capture_overlay(self, painter: QPainter):
         """绘制截图区域选择框。"""
         if not self._capturing:
@@ -1576,13 +1770,15 @@ class CanvasWidget(QWidget):
         painter.translate(px, page_y * self._zoom - self._scroll_y)
         painter.scale(self._zoom, self._zoom)
 
-        # 红色虚线框（区别于蓝色框选）
-        pen = QPen(QColor(220, 50, 50, 200), 1.5, Qt.PenStyle.DashLine)
+        # 截图：红色虚线框；翻译：蓝色；格式刷：绿色
+        base = {"translate": QColor(31, 95, 191), "format_painter": QColor(40, 150, 80)}.get(
+            self._current_mode, QColor(220, 50, 50))
+        pen = QPen(QColor(base.red(), base.green(), base.blue(), 200), 1.5, Qt.PenStyle.DashLine)
         painter.setPen(pen)
-        painter.setBrush(QColor(220, 50, 50, 25))
+        painter.setBrush(QColor(base.red(), base.green(), base.blue(), 25))
         painter.drawRect(QRectF(x1, y1, w, h))
         # 显示尺寸提示
-        painter.setPen(QPen(QColor(220, 50, 50)))
+        painter.setPen(QPen(base))
         painter.setFont(QFont("Arial", 9))
         painter.drawText(QRectF(x1, y1 - 15, 200, 15),
                          Qt.AlignmentFlag.AlignLeft,

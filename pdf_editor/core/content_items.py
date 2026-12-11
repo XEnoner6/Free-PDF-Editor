@@ -201,6 +201,10 @@ class TextItem(ContentItem):
         self.font_subtype: Optional[str] = kwargs.get("font_subtype", None)
         # 字体编码: "Identity-H" / "WinAnsiEncoding" / "GBK-EUC-H"
         self.font_encoding: Optional[str] = kwargs.get("font_encoding", None)
+        # 原 PDF 嵌入字体（打开文件时记录；格式刷可以把它刷到别的文字上）
+        self.source_font = kwargs.get("source_font", None)
+        # 记录原字体时的 (字体名, 粗体, 斜体)；用户改了这些就不再沿用原字体
+        self.source_style = kwargs.get("source_style", None)
 
     def to_operators(self) -> List[str]:
         """

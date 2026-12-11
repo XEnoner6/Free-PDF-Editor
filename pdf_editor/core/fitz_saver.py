@@ -14,7 +14,6 @@
 import io
 import logging
 import math
-import zlib
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
@@ -286,11 +285,19 @@ def _write_text(fpage: "fitz.Page", item: TextItem, use_original: bool = True) -
     measure = None
     orig = source_fonts.usable_font(item, text) if use_original else None
     if orig is not None:
-        xref, buf, ffont = orig
-        candidate = f"OrigF{xref}x{zlib.crc32(buf) & 0xFFFFFF:06x}"
+        candidate = f"OrigF{orig.key}"
         try:
-            fpage.insert_font(fontname=candidate, fontbuffer=buf)
+            if orig.buffer is not None:
+                fpage.insert_font(fontname=candidate, fontbuffer=orig.buffer)
+            else:
+                fpage.insert_font(fontname=candidate, fontfile=orig.file)
+                # 系统字体是完整字体，保存时要裁成子集，避免文件变得很大
+                try:
+                    fpage.parent._pdfedit_full_fonts = True
+                except Exception:
+                    pass
             fontname = candidate
+            ffont = orig.font
             measure = lambda ln: ffont.text_length(ln, fontsize=size)
         except Exception:
             logger.debug("嵌入原字体失败，改用内置字体", exc_info=True)
@@ -728,6 +735,12 @@ def build_output(document) -> "fitz.Document":
                 out.set_toc(fixed)
         except Exception:
             logger.exception("复制书签失败，已跳过。")
+
+    if getattr(out, "_pdfedit_full_fonts", False):
+        try:
+            out.subset_fonts()
+        except Exception:
+            logger.debug("字体子集化失败，保留完整字体", exc_info=True)
 
     try:
         out.set_metadata(_metadata(document))

@@ -45,6 +45,9 @@ def snapshot(item: ContentItem) -> Dict[str, Any]:
             bold=bool(item.bold),
             italic=bool(item.italic),
             alignment=getattr(item.alignment, "name", str(item.alignment)),
+            # 格式刷可能只换了“原字体”对象（名字、字号都一样），也要算作改过
+            source_font=id(getattr(item, "source_font", None)),
+            source_style=getattr(item, "source_style", None),
         )
     elif isinstance(item, ImageItem):
         data = item.image_data
