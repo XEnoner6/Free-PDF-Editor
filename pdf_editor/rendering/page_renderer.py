@@ -69,8 +69,36 @@ class PageRenderer:
         确保没有任何内容被裁切。同时将实际渲染尺寸存入 page._render_size。
         """
         actual_mode = mode or self.render_mode
-        if actual_mode == "edit" and self.show_original_bg:
+        # 未改动的原始内容只在 PDF 背景里显示（不再画成覆盖层），
+        # 所以编辑和预览都必须带上背景，否则页面会显示成空白。
+        if actual_mode in ("edit", "preview"):
             actual_mode = "edit_with_bg"
+        img = self._render_unrotated(page, zoom, actual_mode)
+        return self._apply_page_rotation(page, img)
+
+    @staticmethod
+    def extra_rotation(page: Page) -> int:
+        """用户在编辑器里额外旋转的角度（PDF 原有的 /Rotate 已由 PyMuPDF 渲染处理）。"""
+        fp = getattr(page, "_fitz_page", None)
+        base = 0
+        if fp is not None:
+            try:
+                base = int(fp.rotation)
+            except Exception:
+                base = 0
+        return (int(getattr(page, "rotation", 0) or 0) - base) % 360
+
+    def _apply_page_rotation(self, page: Page, img: QImage) -> QImage:
+        rot = self.extra_rotation(page)
+        if not rot or img is None or img.isNull():
+            return img
+        out = img.transformed(QTransform().rotate(rot), Qt.TransformationMode.SmoothTransformation)
+        w, h = getattr(page, "_render_size", (img.width(), img.height()))
+        if rot in (90, 270):
+            page._render_size = (h, w)
+        return out
+
+    def _render_unrotated(self, page: Page, zoom: float, actual_mode: str) -> QImage:
 
         media_box = page.media_box or (0, 0, 595.28, 841.89)
         mb_x0, mb_y0 = media_box[0], media_box[1]

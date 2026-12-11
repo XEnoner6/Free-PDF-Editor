@@ -85,6 +85,7 @@ class Document:
     def _load(self, file_path: Path, password: Optional[str] = None) -> None:
         """从文件加载（或保存后重新加载）页面与内容。"""
         self.file_path = file_path
+        self._open_password = password
         logger.info(f"正在打开文档: {file_path}")
 
         try:
@@ -239,6 +240,40 @@ class Document:
         # 先在内存里生成完整文件，成功后再写盘，避免写到一半损坏原文件
         data = render_document_bytes(self)
 
+        # 先写临时文件；写失败时原文件和当前编辑状态都不受影响
+        tmp_path = file_path.with_name(file_path.name + ".saving~")
+        try:
+            with open(tmp_path, "wb") as f:
+                f.write(data)
+        except OSError:
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+            raise
+
+        # 目标文件被别的程序（例如其他 PDF 阅读器）锁住时，先报错，不动当前状态
+        if file_path.exists():
+            try:
+                with open(file_path, "r+b"):
+                    pass
+            except OSError as e:
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
+                raise PermissionError(
+                    f"无法写入 {file_path.name}，文件可能正被其他程序打开或是只读文件。"
+                ) from e
+
+        # 记下每页来自原文件的第几页，万一替换失败可以重新接上
+        old_path = self.file_path
+        src_numbers = {}
+        for page in self.pages:
+            fp = getattr(page, "_fitz_page", None)
+            if fp is not None and self._fitz_doc is not None and fp.parent is self._fitz_doc:
+                src_numbers[id(page)] = fp.number
+
         # 释放对原文件的占用（Windows 上不释放无法覆盖）
         if self._fitz_doc is not None:
             try:
@@ -253,10 +288,14 @@ class Document:
                 pass
             self.pdf = None
 
-        tmp_path = file_path.with_name(file_path.name + ".saving~")
-        with open(tmp_path, "wb") as f:
-            f.write(data)
-        os.replace(tmp_path, file_path)
+        try:
+            os.replace(tmp_path, file_path)
+        except OSError:
+            # 目标文件被其他程序占用等：恢复打开原文件，保留临时文件让用户不丢内容
+            logger.exception("替换目标文件失败，新内容保留在 %s", tmp_path)
+            if old_path is not None:
+                self._reattach_sources(Path(old_path), src_numbers)
+            raise
 
         settings = getattr(self, "security_settings", None)
         password = None
@@ -264,6 +303,31 @@ class Document:
             password = settings.owner_password or settings.user_password or None
         self._load(file_path, password)
         logger.info("保存成功。")
+
+    def _reattach_sources(self, path: Path, src_numbers: dict) -> None:
+        """保存失败后重新打开原文件，把各页重新接到原文件上，内存里的编辑全部保留。"""
+        password = getattr(self, "_open_password", None)
+        try:
+            self.pdf = Pdf.open(str(path), password=password or "", allow_overwriting_input=True)
+        except Exception:
+            logger.exception("重新打开原文件（pikepdf）失败")
+        try:
+            import fitz
+            self._fitz_doc = fitz.open(str(path))
+            if self._fitz_doc.needs_pass:
+                self._fitz_doc.authenticate(password or "")
+        except Exception:
+            logger.exception("重新打开原文件（PyMuPDF）失败")
+            self._fitz_doc = None
+        for page in self.pages:
+            page._display_cache = None
+            num = src_numbers.get(id(page))
+            if num is not None and self._fitz_doc is not None and num < len(self._fitz_doc):
+                page._fitz_page = self._fitz_doc[num]
+                if self.pdf is not None and num < len(self.pdf.pages):
+                    page._original_pike_page = self.pdf.pages[num]
+            elif num is not None:
+                page._fitz_page = None
 
     def _apply_edits_to_pikepdf(self) -> bool:
         """

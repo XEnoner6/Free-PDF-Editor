@@ -9,6 +9,7 @@ from typing import Optional, Tuple, Dict, Any, List
 import fitz  # PyMuPDF (用于截图捕获模式)
 from PyQt6.QtCore import Qt, QPointF, QRectF, QTimer, pyqtSignal
 from PyQt6.QtGui import (
+    QKeySequence,
     QPainter, QPixmap, QImage, QPen, QBrush, QColor, QFont,
     QCursor, QMouseEvent, QWheelEvent, QKeyEvent, QPaintEvent,
     QResizeEvent, QAction
@@ -126,6 +127,7 @@ class CanvasWidget(QWidget):
         self._panning: bool = False
         self._pan_start: QPointF = QPointF()
         self._pan_start_scroll: float = 0.0
+        self._pan_start_scroll_x: float = 0.0
 
         # 拖拽状态
         self._drag_active: bool = False
@@ -240,7 +242,7 @@ class CanvasWidget(QWidget):
         self.update_view()
 
     def _finish_inline_edit(self):
-        """提交就地编辑。"""
+        """提交就地编辑（没有正在编辑的文字时什么也不做）。"""
         if not self._inline_editor or not self._editing_text_item:
             return
         item, is_new = self._editing_text_item, self._editing_is_new
@@ -291,14 +293,24 @@ class CanvasWidget(QWidget):
         item.rect = Rect(item.rect.x, item.rect.y, new_w, max(new_h, item.font_size * 1.2))
 
     # ── 公共接口 ──
-    def set_document(self, document: Document):
+    def set_document(self, document: Document, keep_view: bool = False):
+        """设置要显示的文档。keep_view=True 时保留缩放和滚动位置（保存后重新载入用）。"""
+        if self._inline_editor is not None:
+            self._close_inline_editor()
         self._document = document
-        self._current_page_index = 0
-        self._scroll_x = 0.0
-        self._scroll_y = 0.0
         self._page_images_dirty = True
         self._cached_images.clear()
         self._selection.clear_selection()
+        self._drag_active = False
+        self._drag_item = None
+        self._drag_group = []
+        if keep_view and document and document.pages:
+            self._current_page_index = min(self._current_page_index, len(document.pages) - 1)
+            self.update_view()
+            return
+        self._current_page_index = 0
+        self._scroll_x = 0.0
+        self._scroll_y = 0.0
         # WPS 风格：默认"适合宽度"（左右各留30px边距）
         if document and document.pages:
             pw, _ = self._page_dims(document.pages[0])
@@ -815,10 +827,14 @@ class CanvasWidget(QWidget):
 
     def mousePressEvent(self, event: QMouseEvent):
         pos = event.position()
+        self.setFocus()
+        if self._inline_editor:
+            self._finish_inline_edit()
         if event.button() == Qt.MouseButton.MiddleButton:
             self._panning = True
             self._pan_start = pos
             self._pan_start_scroll = self._scroll_y
+            self._pan_start_scroll_x = self._scroll_x
             self.setCursor(Qt.CursorShape.ClosedHandCursor)
             return
 
@@ -829,6 +845,15 @@ class CanvasWidget(QWidget):
         idx, page_pos = self._to_page_coord(pos)
         if self._document and 0 <= idx < len(self._document.pages):
             page = self._document.pages[idx]
+            if self._renderer is not None and self._renderer.extra_rotation(page):
+                # 旋转过的页面坐标与对象坐标不一致，暂不允许直接编辑，避免点错位置
+                self._selection.clear_selection()
+                self.selection_changed.emit()
+                if self.main_window is not None:
+                    self.main_window.statusBar().showMessage(
+                        "这一页已旋转，保存后生效；要编辑页面上的内容，请先把页面转回原方向", 5000)
+                self.update_view()
+                return
             if event.button() == Qt.MouseButton.LeftButton:
                 if self._current_mode == "capture":
                     self._start_capture(page_pos, idx)
@@ -849,6 +874,7 @@ class CanvasWidget(QWidget):
         if self._panning:
             dy = pos.y() - self._pan_start.y()
             self._scroll_y = self._pan_start_scroll - dy
+            self._scroll_x = self._pan_start_scroll_x - (pos.x() - self._pan_start.x())
             self.update_view()
             return
 
@@ -869,6 +895,44 @@ class CanvasWidget(QWidget):
             self._capture_end = page_pos
             self.update_view()
             return
+
+        self._update_hover_cursor(pos)
+
+    _HANDLE_CURSORS = None
+
+    def _update_hover_cursor(self, pos):
+        """鼠标悬停时按位置切换光标（控制点、可移动对象、文字）。"""
+        if not self._document:
+            return
+        if self._current_mode == "text":
+            self.setCursor(Qt.CursorShape.IBeamCursor)
+            return
+        if self._current_mode in ("capture", "link", "measure"):
+            self.setCursor(Qt.CursorShape.CrossCursor)
+            return
+        if self._current_mode != "select":
+            self.setCursor(Qt.CursorShape.ArrowCursor)
+            return
+        if CanvasWidget._HANDLE_CURSORS is None:
+            C = Qt.CursorShape
+            CanvasWidget._HANDLE_CURSORS = {
+                HandleRole.RESIZE_TOP_LEFT: C.SizeFDiagCursor, HandleRole.RESIZE_BOTTOM_RIGHT: C.SizeFDiagCursor,
+                HandleRole.RESIZE_TOP_RIGHT: C.SizeBDiagCursor, HandleRole.RESIZE_BOTTOM_LEFT: C.SizeBDiagCursor,
+                HandleRole.RESIZE_TOP: C.SizeVerCursor, HandleRole.RESIZE_BOTTOM: C.SizeVerCursor,
+                HandleRole.RESIZE_LEFT: C.SizeHorCursor, HandleRole.RESIZE_RIGHT: C.SizeHorCursor,
+                HandleRole.ROTATE: C.CrossCursor, HandleRole.MOVE: C.SizeAllCursor,
+            }
+        idx, page_pos = self._to_page_coord(pos)
+        handle = self._selection.hit_test_handle(page_pos, self._zoom) if self._selection.selected_items else None
+        if handle is not None:
+            self.setCursor(CanvasWidget._HANDLE_CURSORS.get(handle, Qt.CursorShape.ArrowCursor))
+            return
+        if 0 <= idx < len(self._document.pages):
+            for item in reversed(self._document.pages[idx].content_items):
+                if item.visible and item.contains_point(page_pos):
+                    self.setCursor(Qt.CursorShape.ArrowCursor if item.locked else Qt.CursorShape.SizeAllCursor)
+                    return
+        self.setCursor(Qt.CursorShape.ArrowCursor)
 
     def mouseReleaseEvent(self, event: QMouseEvent):
         if event.button() == Qt.MouseButton.MiddleButton:
@@ -913,6 +977,15 @@ class CanvasWidget(QWidget):
         key = event.key()
         mods = event.modifiers()
         sel = self._selection.selected_items
+        ctrl = bool(mods & Qt.KeyboardModifier.ControlModifier)
+        texts = [it for it in sel if isinstance(it, TextItem) and not it.locked]
+        if ctrl and key in (Qt.Key.Key_B, Qt.Key.Key_I) and texts:
+            prop = "bold" if key == Qt.Key.Key_B else "italic"
+            value = not all(getattr(it, prop) for it in texts)
+            for it in texts:
+                self._set_props(it, "加粗" if prop == "bold" else "倾斜", **{prop: value})
+            self.update_view()
+            return
         if key == Qt.Key.Key_Delete or key == Qt.Key.Key_Backspace:
             self.delete_selected()
         elif key == Qt.Key.Key_Escape:
@@ -982,153 +1055,196 @@ class CanvasWidget(QWidget):
         self.update_view()
 
     # ── 上下文菜单 ──
+    def _set_props(self, item, description: str, **props):
+        """修改对象属性并记入撤销历史。"""
+        from ..core.operators import ChangePropertyCommand, CompositeCommand
+        cmds = [ChangePropertyCommand(item, k, getattr(item, k), v)
+                for k, v in props.items() if getattr(item, k) != v]
+        if not cmds:
+            return
+        cmd = cmds[0] if len(cmds) == 1 else CompositeCommand(cmds, description)
+        if self.history is not None:
+            self.history.execute(cmd)
+        else:
+            cmd.execute()
+        if isinstance(item, TextItem) and set(props) & {"bold", "italic", "font_size", "font_name"}:
+            self._update_text_item_rect(item)
+        self._page_images_dirty = True
+        self._mark_modified()
+        self.selection_changed.emit()
+
     def _show_context_menu(self, view_pos: QPointF):
+        """右键菜单（WPS / Office 习惯：先剪切复制粘贴，再是对象相关操作）。"""
         idx, page_pos = self._to_page_coord(view_pos)
         if not self._document or idx < 0 or idx >= len(self._document.pages):
             return
         page = self._document.pages[idx]
+        if self._renderer is not None and self._renderer.extra_rotation(page):
+            return
+        if self._inline_editor:
+            self._finish_inline_edit()
 
-        menu = QMenu(self)
-        # 查找点击位置的内容项
         hit = None
         for item in reversed(page.content_items):
             if item.visible and item.contains_point(page_pos):
                 hit = item
                 break
 
-        if hit:
-            cut_act = menu.addAction("✂ 剪切")
-            copy_act = menu.addAction("📋 复制")
-            delete_act = menu.addAction("🗑 删除")
-            menu.addSeparator()
+        menu = QMenu(self)
+        acts = {}
 
-            # WPS 风格：旋转快捷菜单
-            rot_menu = menu.addMenu("🔄 旋转")
-            rot90 = rot_menu.addAction("顺时针 90°")
-            rot180 = rot_menu.addAction("180°")
-            rot270 = rot_menu.addAction("逆时针 90°")
-            rot_reset = rot_menu.addAction("重置旋转")
-            rot_menu.addSeparator()
-            rot_custom = rot_menu.addAction("自定义角度...")
+        def add(key, text, shortcut=None, enabled=True, checked=None, target=None):
+            a = (target or menu).addAction(text)
+            if shortcut:
+                a.setShortcut(QKeySequence(shortcut))
+            a.setEnabled(enabled)
+            if checked is not None:
+                a.setCheckable(True)
+                a.setChecked(checked)
+            acts[a] = key
+            return a
 
+        has_clip = bool(QApplication.clipboard().text())
+        if hit is not None:
+            if hit not in self._selection.selected_items:
+                self._selection.select(hit, add_to_selection=False)
+                self.selection_changed.emit()
+                self.update_view()
+            locked = bool(getattr(hit, "locked", False))
+            add("cut", "剪切", "Ctrl+X", not locked)
+            add("copy", "复制", "Ctrl+C")
+            add("paste", "粘贴", "Ctrl+V", has_clip)
+            add("delete", "删除", "Del", not locked)
             menu.addSeparator()
-            bring_fwd = menu.addAction("⬆ 上移一层")
-            send_back = menu.addAction("⬇ 下移一层")
-            menu.addSeparator()
-
             if isinstance(hit, TextItem):
-                edit_act = menu.addAction("✏ 编辑文本...")
-                menu.addSeparator()
-                # 对齐方式快捷菜单
-                align_menu = menu.addMenu("📐 对齐方式")
-                align_left = align_menu.addAction("⬅ 左对齐")
-                align_center = align_menu.addAction("⬌ 居中")
-                align_right = align_menu.addAction("➡ 右对齐")
-                align_justify = align_menu.addAction("↔ 两端对齐")
-                menu.addSeparator()
-                # 字体样式快捷菜单
-                style_menu = menu.addMenu("🔤 字体样式")
-                bold_act = style_menu.addAction("B 粗体")
-                bold_act.setCheckable(True)
-                italic_act = style_menu.addAction("I 斜体")
-                italic_act.setCheckable(True)
-            elif isinstance(hit, ImageItem):
-                menu.addAction("🖼 替换图片...")
-                menu.addAction("🔄 重置大小")
-            elif isinstance(hit, TableItem):
-                menu.addAction("📊 编辑单元格...")
-                menu.addAction("➕ 添加行")
-                menu.addAction("➕ 添加列")
-
-            decomposite_act = None
+                add("edit", "编辑文字", "F2", not locked)
+                fmt = menu.addMenu("字体")
+                add("bold", "加粗", "Ctrl+B", not locked, bool(hit.bold), fmt)
+                add("italic", "倾斜", "Ctrl+I", not locked, bool(hit.italic), fmt)
+                fmt.addSeparator()
+                add("size_up", "增大字号", None, not locked, None, fmt)
+                add("size_down", "减小字号", None, not locked, None, fmt)
+                al = menu.addMenu("对齐方式")
+                add("al_left", "左对齐", None, not locked, hit.alignment == TextAlignment.LEFT, al)
+                add("al_center", "居中", None, not locked, hit.alignment == TextAlignment.CENTER, al)
+                add("al_right", "右对齐", None, not locked, hit.alignment == TextAlignment.RIGHT, al)
+                add("al_justify", "两端对齐", None, not locked, hit.alignment == TextAlignment.JUSTIFY, al)
+            rot = menu.addMenu("旋转")
+            add("rot90", "顺时针旋转 90°", None, not locked, None, rot)
+            add("rot270", "逆时针旋转 90°", None, not locked, None, rot)
+            add("rot180", "旋转 180°", None, not locked, None, rot)
+            rot.addSeparator()
+            add("rot_custom", "指定角度...", None, not locked, None, rot)
+            add("rot_reset", "取消旋转", None, not locked and bool(hit.rotation), None, rot)
+            layer = menu.addMenu("排列")
+            add("front", "置于顶层", None, not locked, None, layer)
+            add("forward", "上移一层", None, not locked, None, layer)
+            add("backward", "下移一层", None, not locked, None, layer)
+            add("back", "置于底层", None, not locked, None, layer)
+            menu.addSeparator()
+            add("lock", "锁定位置", None, True, locked)
             if isinstance(hit, TextItem) and len(hit.text) > 1:
                 menu.addSeparator()
-                decomposite_act = menu.addAction("🔀 分解为单字")
-
-            action = menu.exec(self.mapToGlobal(view_pos.toPoint()))
-            if action is None:
-                return
-
-            if action == delete_act:
-                self._select_and_delete(hit, page)
-            elif action == cut_act:
-                self._select_and_cut(hit, page)
-            elif action == copy_act:
-                self._select_and_copy(hit)
-            elif action == bring_fwd:
-                self._reorder_item(page, hit, 1); hit.opacity = 1.0
-            elif action == send_back:
-                self._reorder_item(page, hit, -1); hit.opacity = 1.0
-            elif isinstance(hit, TextItem) and action == edit_act:
-                self._start_inline_edit(hit)
-            elif action == align_left and isinstance(hit, TextItem):
-                hit.alignment = TextAlignment.LEFT; hit.opacity = 1.0
-                self._page_images_dirty = True; self._mark_modified()
-            elif action == align_center and isinstance(hit, TextItem):
-                hit.alignment = TextAlignment.CENTER; hit.opacity = 1.0
-                self._page_images_dirty = True; self._mark_modified()
-            elif action == align_right and isinstance(hit, TextItem):
-                hit.alignment = TextAlignment.RIGHT; hit.opacity = 1.0
-                self._page_images_dirty = True; self._mark_modified()
-            elif action == align_justify and isinstance(hit, TextItem):
-                hit.alignment = TextAlignment.JUSTIFY; hit.opacity = 1.0
-                self._page_images_dirty = True; self._mark_modified()
-            elif isinstance(hit, TextItem) and action == bold_act:
-                hit.bold = not hit.bold; hit.opacity = 1.0
-                self._page_images_dirty = True; self._mark_modified()
-            elif isinstance(hit, TextItem) and action == italic_act:
-                hit.italic = not hit.italic; hit.opacity = 1.0
-                self._page_images_dirty = True; self._mark_modified()
-            elif action == rot90:
-                hit.rotation = (hit.rotation + 90) % 360; hit.opacity = 1.0
-                self._page_images_dirty = True
-                self._mark_modified()
-            elif action == rot180:
-                hit.rotation = (hit.rotation + 180) % 360; hit.opacity = 1.0
-                self._page_images_dirty = True
-                self._mark_modified()
-            elif action == rot270:
-                hit.rotation = (hit.rotation + 270) % 360; hit.opacity = 1.0
-                self._page_images_dirty = True
-                self._mark_modified()
-            elif action == rot_reset:
-                hit.rotation = 0.0; hit.opacity = 1.0
-                self._page_images_dirty = True
-                self._mark_modified()
-            elif action == rot_custom:
-                from PyQt6.QtWidgets import QInputDialog
-                angle, ok = QInputDialog.getDouble(
-                    self, "旋转", "角度:", hit.rotation, 0.0, 360.0, 1
-                )
-                if ok:
-                    hit.rotation = angle; hit.opacity = 1.0
-                    self._page_images_dirty = True
-                    self._mark_modified()
-            elif decomposite_act and action == decomposite_act:
-                from ..core.decomposer import PDFDecomposer
-                pi = page.content_items.index(hit)
-                PDFDecomposer.decomposite_single_element(page, pi)
-                # 分解后的新元素默认 opacity=1.0（由 TextItem 默认值保证）
-                self._page_images_dirty = True
-                self._mark_modified()
-            self.update_view()
+                add("decompose", "拆分为单个文字", None, not locked)
         else:
-            paste_act = menu.addAction("📋 粘贴")
+            add("paste", "粘贴", "Ctrl+V", has_clip)
+            add("select_all", "全选本页对象", "Ctrl+A")
             menu.addSeparator()
-            add_text = menu.addAction("📝 添加文本")
-            add_image = menu.addAction("🖼 插入图片...")
-            add_shape_menu = menu.addMenu("🔷 插入图形")
-            for shape_id, name, icon in [
-                ("rectangle", "矩形", "⬛"), ("ellipse", "椭圆", "⭕"),
-                ("line", "直线", "📏"),
-            ]:
-                add_shape_menu.addAction(f"{icon} {name}")
+            add("add_text", "在此处添加文字")
+            add("add_image", "插入图片...")
 
-            action = menu.exec(self.mapToGlobal(view_pos.toPoint()))
-            if action == add_text:
-                self._start_create_text(page_pos, idx, page)
-            elif action == add_image:
-                self._insert_image()
+        chosen = menu.exec(self.mapToGlobal(view_pos.toPoint()))
+        key = acts.get(chosen)
+        if key is None:
+            return
+
+        if key == "cut":
+            self.cut_selected()
+        elif key == "copy":
+            self.copy_selected()
+        elif key == "paste":
+            self.paste_from_clipboard()
+        elif key == "delete":
+            self.delete_selected()
+        elif key == "select_all":
+            self.select_all()
+        elif key == "add_text":
+            self._start_create_text(page_pos, idx, page)
+        elif key == "add_image":
+            self._insert_image()
+        elif key == "edit":
+            self._start_inline_edit(hit)
+        elif key == "bold":
+            self._set_props(hit, "加粗", bold=not hit.bold)
+        elif key == "italic":
+            self._set_props(hit, "倾斜", italic=not hit.italic)
+        elif key in ("size_up", "size_down"):
+            step = 1.0 if key == "size_up" else -1.0
+            self._set_props(hit, "字号", font_size=max(1.0, float(hit.font_size) + step))
+        elif key.startswith("al_"):
+            mapping = {"al_left": TextAlignment.LEFT, "al_center": TextAlignment.CENTER,
+                       "al_right": TextAlignment.RIGHT, "al_justify": TextAlignment.JUSTIFY}
+            self._set_props(hit, "对齐", alignment=mapping[key])
+        elif key in ("rot90", "rot180", "rot270"):
+            delta = {"rot90": 90, "rot180": 180, "rot270": 270}[key]
+            self._set_props(hit, "旋转", rotation=(float(hit.rotation) + delta) % 360)
+        elif key == "rot_reset":
+            self._set_props(hit, "旋转", rotation=0.0)
+        elif key == "rot_custom":
+            angle, ok = QInputDialog.getDouble(self, "旋转", "顺时针旋转角度（度）：",
+                                               float(hit.rotation), -360.0, 360.0, 1)
+            if ok:
+                self._set_props(hit, "旋转", rotation=angle % 360)
+        elif key in ("front", "forward", "backward", "back"):
+            self._arrange_item(page, hit, key)
+        elif key == "lock":
+            self._set_props(hit, "锁定", locked=not hit.locked)
+        elif key == "decompose":
+            from ..core.decomposer import PDFDecomposer
+            pi = page.content_items.index(hit)
+            PDFDecomposer.decomposite_single_element(page, pi)
+            self._selection.clear_selection()
+            self.selection_changed.emit()
+            self._page_images_dirty = True
+            self._mark_modified()
+        self.update_view()
+
+    def _arrange_item(self, page: Page, item: ContentItem, how: str):
+        """调整叠放次序（可撤销）。"""
+        items = page.content_items
+        if item not in items:
+            return
+        old = list(items)
+        idx = items.index(item)
+        new_idx = {"front": len(items) - 1, "back": 0,
+                   "forward": min(idx + 1, len(items) - 1), "backward": max(idx - 1, 0)}[how]
+        if new_idx == idx:
+            return
+        new = list(items)
+        new.pop(idx)
+        new.insert(new_idx, item)
+        canvas = self
+
+        class _OrderCommand:
+            description = "排列"
+
+            def execute(self):
+                page.content_items[:] = new
+                canvas._page_images_dirty = True
+
+            def redo(self):
+                self.execute()
+
+            def undo(self):
+                page.content_items[:] = old
+                canvas._page_images_dirty = True
+
+        cmd = _OrderCommand()
+        if self.history is not None:
+            self.history.execute(cmd)
+        else:
+            cmd.execute()
+        self._mark_modified()
 
     def _select_and_delete(self, item: ContentItem, page: Page):
         self._selection.select(item, add_to_selection=False)
@@ -1158,27 +1274,34 @@ class CanvasWidget(QWidget):
             self.update_view()
 
     # ── 选择与拖拽 ──
+    def _begin_drag(self, handle, item, page_pos, page_idx):
+        self._drag_active = True
+        self._drag_handle = handle
+        self._drag_item = item
+        self._drag_page_index = page_idx
+        self._drag_start_page_pos = Point(page_pos.x, page_pos.y)
+        self._drag_start_rect = Rect(item.rect.x, item.rect.y, item.rect.width, item.rect.height)
+        self._drag_start_rotation = item.rotation
+        movers = [item]
+        if handle == HandleRole.MOVE:
+            movers = [it for it in self._selection.selected_items if not it.locked] or [item]
+        self._drag_group = [(it, Rect(it.rect.x, it.rect.y, it.rect.width, it.rect.height), it.rotation)
+                            for it in movers]
+        if handle == HandleRole.ROTATE:
+            c = item.rect.center
+            self._drag_rotate_center = QPointF(c.x, c.y)
+            self._drag_rotate_start_angle = self._calc_angle(page_pos, self._drag_rotate_center)
+
     def _handle_select_press(self, view_pos, page_pos, page_idx, page):
         modifiers = QApplication.keyboardModifiers()
-        shift_held = bool(modifiers & Qt.KeyboardModifier.ShiftModifier)
+        shift_held = bool(modifiers & (Qt.KeyboardModifier.ShiftModifier | Qt.KeyboardModifier.ControlModifier))
 
-        # 控制点命中测试
+        # 控制点命中测试（只对单个选中对象显示控制点）
         handle = self._selection.hit_test_handle(page_pos, self._zoom)
-        if handle is not None:
-            self._drag_active = True
-            self._drag_handle = handle
-            if self._selection.selected_items:
-                self._drag_item = self._selection.selected_items[0]
-            self._drag_start_mouse = view_pos
-            self._drag_page_index = page_idx
-            if self._drag_item:
-                self._drag_start_rect = Rect(self._drag_item.rect.x, self._drag_item.rect.y,
-                                             self._drag_item.rect.width, self._drag_item.rect.height)
-                self._drag_start_rotation = self._drag_item.rotation
-                if handle == HandleRole.ROTATE:
-                    c = self._drag_item.rect.center
-                    self._drag_rotate_center = QPointF(c.x, c.y)
-                    self._drag_rotate_start_angle = self._calc_angle(page_pos, self._drag_rotate_center)
+        if handle is not None and self._selection.selected_items:
+            item = self._selection.selected_items[0]
+            if not item.locked:
+                self._begin_drag(handle, item, page_pos, page_idx)
             return
 
         # 查找内容项
@@ -1190,22 +1313,19 @@ class CanvasWidget(QWidget):
 
         if hit:
             if shift_held:
-                sel = self._selection.selected_items
+                sel = list(self._selection.selected_items)
                 if hit in sel:
                     sel.remove(hit)
                     self._selection.select_items(sel) if sel else self._selection.clear_selection()
-                else:
-                    self._selection.select(hit, add_to_selection=True)
+                    self.selection_changed.emit()
+                    return
+                self._selection.select(hit, add_to_selection=True)
                 self.selection_changed.emit()
             elif hit not in self._selection.selected_items:
                 self._selection.select(hit, add_to_selection=False)
                 self.selection_changed.emit()
-            self._drag_active = True
-            self._drag_handle = HandleRole.MOVE
-            self._drag_item = hit
-            self._drag_start_mouse = view_pos
-            self._drag_start_rect = hit.rect
-            self._drag_page_index = page_idx
+            if not hit.locked:
+                self._begin_drag(HandleRole.MOVE, hit, page_pos, page_idx)
             return
 
         # 框选
@@ -1220,36 +1340,29 @@ class CanvasWidget(QWidget):
     def _handle_drag_move(self, page_pos: Point):
         if not self._drag_item:
             return
-        delta_x = page_pos.x - self._drag_start_rect.x - (self._drag_start_mouse.x() / self._zoom)
-        delta_y = page_pos.y - self._drag_start_rect.y - ((self._drag_start_mouse.y() + self._scroll_y) / self._zoom)
-
-        # 简化：直接计算相对于起点的位移
-        doc_at_start = self._to_doc_coord(self._drag_start_mouse)
-        doc_y_offset = self._page_y_offset(self._drag_page_index)
-        page_start = Point(doc_at_start.x, doc_at_start.y - doc_y_offset)
-        dx = page_pos.x - page_start.x
-        dy = page_pos.y - page_start.y
+        dx = page_pos.x - self._drag_start_page_pos.x
+        dy = page_pos.y - self._drag_start_page_pos.y
 
         if self._drag_handle == HandleRole.MOVE:
-            self._drag_item.rect = Rect(
-                self._drag_start_rect.x + dx,
-                self._drag_start_rect.y + dy,
-                self._drag_start_rect.width,
-                self._drag_start_rect.height
-            )
+            for it, r0, _ in self._drag_group:
+                it.rect = Rect(r0.x + dx, r0.y + dy, r0.width, r0.height)
         elif self._drag_handle in (HandleRole.RESIZE_TOP_LEFT, HandleRole.RESIZE_TOP,
                                    HandleRole.RESIZE_TOP_RIGHT, HandleRole.RESIZE_RIGHT,
                                    HandleRole.RESIZE_BOTTOM_RIGHT, HandleRole.RESIZE_BOTTOM,
                                    HandleRole.RESIZE_BOTTOM_LEFT, HandleRole.RESIZE_LEFT):
-            self._resize_item(dx, dy)
+            keep_ratio = bool(QApplication.keyboardModifiers() & Qt.KeyboardModifier.ShiftModifier) \
+                or isinstance(self._drag_item, ImageItem)
+            self._resize_item(dx, dy, keep_ratio)
         elif self._drag_handle == HandleRole.ROTATE:
-            # 使用绝对旋转：基础角度 + 当前鼠标角度 - 起始鼠标角度
             current_angle = self._calc_angle(page_pos, self._drag_rotate_center)
-            delta = current_angle - self._drag_rotate_start_angle
-            self._drag_item.rotation = (self._drag_start_rotation + delta) % 360
+            angle = (self._drag_start_rotation + current_angle - self._drag_rotate_start_angle) % 360
+            # 按住 Shift 以 15° 为步进（与 Office 相同）
+            if QApplication.keyboardModifiers() & Qt.KeyboardModifier.ShiftModifier:
+                angle = round(angle / 15.0) * 15.0 % 360
+            self._drag_item.rotation = angle
         self._page_images_dirty = True
 
-    def _resize_item(self, dx, dy):
+    def _resize_item(self, dx, dy, keep_ratio: bool = False):
         rect = self._drag_start_rect
         handle = self._drag_handle
         x, y, w, h = rect.x, rect.y, rect.width, rect.height
@@ -1271,30 +1384,35 @@ class CanvasWidget(QWidget):
             x, w = x + dx, w - dx
         else:
             return
-        if w < 5: w = 5
-        if h < 5: h = 5
+        corner = handle in (HandleRole.RESIZE_TOP_LEFT, HandleRole.RESIZE_TOP_RIGHT,
+                            HandleRole.RESIZE_BOTTOM_LEFT, HandleRole.RESIZE_BOTTOM_RIGHT)
+        if keep_ratio and corner and rect.width > 0 and rect.height > 0:
+            ratio = rect.width / rect.height
+            if abs(w / max(h, 1e-6)) > ratio:
+                w = h * ratio
+            else:
+                h = w / ratio
+            # 固定对角
+            if handle in (HandleRole.RESIZE_TOP_LEFT, HandleRole.RESIZE_BOTTOM_LEFT):
+                x = rect.x + rect.width - w
+            if handle in (HandleRole.RESIZE_TOP_LEFT, HandleRole.RESIZE_TOP_RIGHT):
+                y = rect.y + rect.height - h
+        w = max(w, 5)
+        h = max(h, 5)
         self._drag_item.rect = Rect(x, y, w, h)
 
     def _handle_drag_release(self):
-        if not self._drag_item or not self.history:
+        if not self._drag_item:
             return
-        if self._drag_handle == HandleRole.MOVE and self._drag_start_rect != self._drag_item.rect:
-            from ..core.operators import MoveContentCommand
-            dx = self._drag_item.rect.x - self._drag_start_rect.x
-            dy = self._drag_item.rect.y - self._drag_start_rect.y
-            self._drag_item.rect = self._drag_start_rect
-            self.history.execute(MoveContentCommand(self._drag_item, Point(dx, dy)))
-            self._mark_modified()
-        elif self._drag_handle is not None and self._drag_handle != HandleRole.MOVE:
-            if self._drag_start_rect != self._drag_item.rect:
-                from ..core.operators import ResizeContentCommand
-                old = self._drag_start_rect
-                self._drag_item.rect = old
-                self.history.execute(ResizeContentCommand(self._drag_item,
-                    (self._drag_item.rect.width, self._drag_item.rect.height), "top-left"))
-                self._mark_modified()
+        changes = []
+        for it, r0, rot0 in self._drag_group:
+            r1 = Rect(it.rect.x, it.rect.y, it.rect.width, it.rect.height)
+            changes.append((it, r0, r1, rot0, it.rotation))
+        names = {HandleRole.MOVE: "移动", HandleRole.ROTATE: "旋转"}
+        self._commit_geometry(changes, names.get(self._drag_handle, "调整大小"))
         self._drag_item = None
         self._drag_handle = None
+        self._drag_group = []
 
     def _finish_box_selection(self):
         page = self._document.pages[self._box_page_index] if self._document and 0 <= self._box_page_index < len(self._document.pages) else None
@@ -1419,20 +1537,26 @@ class CanvasWidget(QWidget):
 
     # ── 编辑操作 ──
     def delete_selected(self):
-        items = self._selection.selected_items
-        page = self.current_page
-        if not items or not page:
+        """删除选中对象（可撤销，可跨页）。"""
+        items = [it for it in self._selection.selected_items if not it.locked]
+        if not items or not self._document:
             return
+        from ..core.operators import DeleteContentCommand, CompositeCommand
+        cmds = []
         for item in items:
-            if isinstance(item, TextItem) and self.text_editor:
-                self.text_editor.delete_text(page, item)
-            elif isinstance(item, ImageItem) and self.image_editor:
-                self.image_editor.delete_image(page, item)
-            elif isinstance(item, ShapeItem) and self.shape_editor:
-                self.shape_editor.delete_shape(page, item)
-            elif isinstance(item, FormulaItem) and self.formula_editor:
-                self.formula_editor.delete_formula(page, item)
+            for page in self._document.pages:
+                if item in page.content_items:
+                    cmds.append(DeleteContentCommand(page, item))
+                    break
+        if not cmds:
+            return
+        cmd = cmds[0] if len(cmds) == 1 else CompositeCommand(cmds, "删除")
+        if self.history is not None:
+            self.history.execute(cmd)
+        else:
+            cmd.execute()
         self._selection.clear_selection()
+        self.selection_changed.emit()
         self._page_images_dirty = True
         self._mark_modified()
         self.update_view()
@@ -1468,6 +1592,7 @@ class CanvasWidget(QWidget):
             clip_data = json.loads(text)
             if not isinstance(clip_data, list):
                 return
+            pasted = []
             for data in clip_data:
                 item_type = data.get("type", "")
                 if item_type == "TextItem":
@@ -1483,7 +1608,18 @@ class CanvasWidget(QWidget):
                 # 偏移位置避免重叠
                 item.rect = Rect(item.rect.x + 20, item.rect.y + 20,
                                  item.rect.width, item.rect.height)
-                page.add_item(item)
+                pasted.append(item)
+            if not pasted:
+                return
+            from ..core.operators import AddContentCommand, CompositeCommand
+            cmds = [AddContentCommand(page, it) for it in pasted]
+            cmd = CompositeCommand(cmds, "粘贴")
+            if self.history is not None:
+                self.history.execute(cmd)
+            else:
+                cmd.execute()
+            self._selection.select_items(pasted)
+            self.selection_changed.emit()
             self._page_images_dirty = True
             self._mark_modified()
             self.update_view()
@@ -1493,7 +1629,8 @@ class CanvasWidget(QWidget):
     def select_all(self):
         page = self.current_page
         if page:
-            self._selection.select_items(page.content_items)
+            self._selection.select_items([it for it in page.content_items if it.visible])
+            self.selection_changed.emit()
             self.update_view()
 
     def insert_image_at_center(self, image_path: str):
@@ -1512,12 +1649,15 @@ class CanvasWidget(QWidget):
         self.update_view()
 
     def _start_create_text(self, page_pos, page_idx, page):
+        """文本工具：在点击处新建文本框并直接进入编辑（不再插入“文本”占位字）。"""
         if not self.text_editor or not page:
             return
-        self.text_editor.add_text(page, "文本", Rect(page_pos.x, page_pos.y, 120, 24))
+        item = self.text_editor.add_text(page, "", Rect(page_pos.x, page_pos.y, 120, 16),
+                                         font_name="SimSun", font_size=12.0)
         self._page_images_dirty = True
         self._mark_modified()
         self.update_view()
+        self._start_inline_edit(item, is_new=True)
 
     def _insert_image(self):
         from PyQt6.QtWidgets import QFileDialog
