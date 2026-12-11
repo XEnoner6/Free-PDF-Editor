@@ -43,8 +43,10 @@ def config():
 
 
 @pytest.fixture
-def main_window(qapp, config):
+def main_window(qapp, config, monkeypatch):
     """创建主窗口并显示（需 show 以正确初始化某些功能）。"""
+    # 文档改过时关闭会弹出模态的“是否保存”对话框，测试里没人点会一直卡住；按“不保存”处理
+    monkeypatch.setattr(MainWindow, "_maybe_save", lambda self: True)
     win = MainWindow(config)
     win.show()
     yield win
@@ -146,6 +148,8 @@ class TestOpenDocument:
             nonlocal called
             called = True
         monkeypatch.setattr(QMessageBox, "critical", mock_critical)
+        # 找不到文件时弹的是 warning
+        monkeypatch.setattr(QMessageBox, "warning", mock_critical)
 
         main_window.open_document(str(tmp_path / "nonexistent.pdf"))
         QApplication.processEvents()

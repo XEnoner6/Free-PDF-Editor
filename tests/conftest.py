@@ -36,7 +36,7 @@ def minimal_pdf_bytes() -> bytes:
     from pikepdf import Pdf, Page
 
     pdf = Pdf.new()
-    pdf.pages.add_blank_page(page_size=(595.28, 841.89))  # A4 in points
+    pdf.add_blank_page(page_size=(595.28, 841.89))  # A4 in points
     buf = io.BytesIO()
     pdf.save(buf)
     return buf.getvalue()
@@ -50,18 +50,19 @@ def empty_document() -> "Document":
 
 
 @pytest.fixture
-def loaded_document(minimal_pdf_bytes) -> "Document":
+def loaded_document(minimal_pdf_bytes, tmp_path) -> "Document":
     """从最小 PDF 字节流加载一个文档（有页面但无内容）。"""
     from pdf_editor.core.document import Document
-    import tempfile
-    # 写入临时文件然后打开
-    with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tmp:
-        tmp.write(minimal_pdf_bytes)
-        tmp_path = tmp.name
-    doc = Document.open(tmp_path)
-    # 清理临时文件
-    Path(tmp_path).unlink(missing_ok=True)
-    return doc
+    # 写入 pytest 的临时目录再打开。文档打开期间文件被占用（Windows 上不能删除），
+    # 测试结束后先关闭文档，临时目录由 pytest 清理
+    path = tmp_path / "loaded.pdf"
+    path.write_bytes(minimal_pdf_bytes)
+    doc = Document.open(path)
+    yield doc
+    try:
+        doc.close()
+    except Exception:
+        pass
 
 
 @pytest.fixture

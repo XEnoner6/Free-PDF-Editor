@@ -33,7 +33,7 @@ class TestAddAnnotations:
         assert item.annotation_type == AnnotationType.HIGHLIGHT
         assert item.rect == rect
         assert item.color == color
-        assert item.opacity == 0.5  # 默认半透明
+        assert item.opacity == 1.0  # 默认不透明（高亮按正片叠底显示，不会盖住文字）
         assert item in page.content_items
         assert history.can_undo
 
@@ -72,7 +72,7 @@ class TestAddAnnotations:
         rect = Rect(5, 5, 30, 15)
         item = ann_engine.add_annotation(page, AnnotationType.HIGHLIGHT, rect)
         assert item.color == (1, 1, 0)  # 默认黄色
-        assert item.opacity == 0.5
+        assert item.opacity == 1.0
 
     def test_undo_add_removes_annotation(self, ann_engine, page, history):
         rect = Rect(10, 10, 100, 20)
@@ -117,7 +117,7 @@ class TestAnnotationProperties:
         ann_engine.set_opacity(item, 0.8)
         assert item.opacity == 0.8
         history.undo()
-        assert item.opacity == 0.5  # 默认值
+        assert item.opacity == 1.0  # 默认值
 
     def test_set_opacity_invalid(self, ann_engine, page):
         rect = Rect(0, 0, 50, 10)
@@ -134,12 +134,13 @@ class TestAnnotationProperties:
         assert item.note_text == "Old"
 
     def test_set_note_text_on_non_note(self, ann_engine, page, history):
-        """尝试在非便签注释上设置文本应被忽略（仅记录警告）。"""
+        """高亮等批注也可以附带说明文字，并可撤销。"""
         rect = Rect(0, 0, 100, 20)
         item = ann_engine.add_highlight(page, rect)
-        # 不应改变 note_text，因为 annotation_type 不是 NOTE
-        ann_engine.set_note_text(item, "cannot set")
-        assert item.note_text == ""  # 未设置
+        ann_engine.set_note_text(item, "comment")
+        assert item.note_text == "comment"
+        history.undo()
+        assert item.note_text == ""
 
     def test_set_freehand_points(self, ann_engine, page, history):
         pts = [Point(10, 10), Point(20, 20)]
