@@ -7,22 +7,24 @@ import logging
 from typing import Optional, Tuple, Dict, Any, List
 
 import fitz  # PyMuPDF (用于截图捕获模式)
-from PyQt6.QtCore import Qt, QPointF, QRectF, QTimer, pyqtSignal
+from PyQt6.QtCore import Qt, QPointF, QRect, QRectF, QTimer, pyqtSignal
 from PyQt6.QtGui import (
+    QKeySequence,
     QPainter, QPixmap, QImage, QPen, QBrush, QColor, QFont,
     QCursor, QMouseEvent, QWheelEvent, QKeyEvent, QPaintEvent,
     QResizeEvent, QAction
 )
 from PyQt6.QtWidgets import (
     QWidget, QApplication, QScrollArea, QVBoxLayout, QInputDialog, QMenu,
-    QLineEdit
+    QLineEdit, QScrollBar, QPlainTextEdit, QToolTip, QColorDialog
 )
 
 from ..core.document import Document
 from ..core.page import Page
 from ..core.content_items import (
     ContentItem, TextItem, ImageItem, ShapeItem, FormulaItem,
-    AnnotationItem, FormFieldItem, LinkItem, TextAlignment
+    AnnotationItem, FormFieldItem, LinkItem, TableItem, TextAlignment,
+    AnnotationType, TEXT_MARKUP_TYPES,
 )
 from ..core.operators import CommandHistory
 from ..core.text_editor import TextEditor
@@ -32,8 +34,11 @@ from ..core.formula_editor import FormulaEditor
 from ..core.layer_manager import LayerManager
 
 from ..rendering.page_renderer import PageRenderer
+from ..io_utils.mupdf_utils import page_text_dict, page_text_in
 from ..rendering.selection import SelectionManager, HandleRole
 from ..utils.geometry import Rect, Point
+from ..core import page_geometry as pgeo
+from .view_layout import ViewLayout, compute_layout, page_at, top_of, group_of, group_pages
 
 logger = logging.getLogger(__name__)
 
@@ -42,12 +47,163 @@ PAGE_GAP = 20  # 页面之间的间距（像素）
 # WPS 风格预设缩放级别
 WPS_ZOOM_LEVELS = [0.10, 0.25, 0.50, 0.75, 1.00, 1.25, 1.50, 2.00, 3.00, 4.00]
 
+# PDF 以 72 点/英寸计，屏幕逻辑像素以 96 像素/英寸计。
+# 与 WPS/Office 一致：显示比例 100% = 纸张实际大小 = 内部缩放 96/72。
+ACTUAL_SIZE_ZOOM = 96.0 / 72.0
+
+
+SCROLLBAR_SIZE = 14
+
+# 批注工具：画布模式名 → 批注类型
+ANNOT_MODES = {
+    "annot_highlight": AnnotationType.HIGHLIGHT,
+    "annot_underline": AnnotationType.UNDERLINE,
+    "annot_strikeout": AnnotationType.STRIKEOUT,
+    "annot_note": AnnotationType.NOTE,
+    "annot_pen": AnnotationType.FREEHAND,
+    "annot_rect": AnnotationType.RECTANGLE,
+    "annot_ellipse": AnnotationType.ELLIPSE,
+    "annot_arrow": AnnotationType.ARROW,
+    "annot_line": AnnotationType.LINE,
+}
+
+# 各批注工具的默认颜色（与常见 PDF 阅读器习惯一致：高亮黄、下划线蓝、删除线和图形红）
+DEFAULT_ANNOT_COLORS = {
+    "annot_highlight": (1.0, 0.92, 0.23),
+    "annot_underline": (0.13, 0.45, 0.95),
+    "annot_strikeout": (0.90, 0.20, 0.20),
+    "annot_note": (1.0, 0.82, 0.20),
+    "annot_pen": (0.90, 0.20, 0.20),
+    "annot_rect": (0.90, 0.20, 0.20),
+    "annot_ellipse": (0.90, 0.20, 0.20),
+    "annot_arrow": (0.90, 0.20, 0.20),
+    "annot_line": (0.90, 0.20, 0.20),
+}
+
+# 表单工具：画布模式名 → 表单域类型（拖出或单击放置新表单域）
+FORM_TOOL_MODES = {
+    "form_text": "text",
+    "form_checkbox": "checkbox",
+    "form_radio": "radio",
+    "form_combobox": "combobox",
+    "form_listbox": "listbox",
+}
+# 放置手写签名
+SIGN_PLACE_MODE = "sign_place"
+PLACE_MODES = tuple(FORM_TOOL_MODES) + (SIGN_PLACE_MODE,)
+
+# 这些批注有线宽（高亮 / 下划线 / 删除线 / 便签没有）
+_ANNOT_WIDTH_TYPES = (AnnotationType.FREEHAND, AnnotationType.RECTANGLE, AnnotationType.ELLIPSE,
+                      AnnotationType.LINE, AnnotationType.ARROW)
+
+
+class InlineTextEditor(QPlainTextEdit):
+    """就地文字编辑框：Enter 确认，Shift+Enter 换行，Esc 取消，点到别处自动确认。"""
+
+    committed = pyqtSignal()
+    cancelled = pyqtSignal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._done = False
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
+        self.textChanged.connect(self._fit_to_text)
+
+    def _fit_to_text(self):
+        fm = self.fontMetrics()
+        lines = self.toPlainText().split("\n") or [""]
+        w = max(fm.horizontalAdvance(ln) for ln in lines) + fm.averageCharWidth() * 2 + 12
+        h = fm.lineSpacing() * len(lines) + 12
+        self.resize(max(self.minimumWidth(), int(w)), max(self.minimumHeight(), int(h)))
+
+    def keyPressEvent(self, event):
+        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter) and not (
+                event.modifiers() & Qt.KeyboardModifier.ShiftModifier):
+            self._finish(True)
+            return
+        if event.key() == Qt.Key.Key_Escape:
+            self._finish(False)
+            return
+        super().keyPressEvent(event)
+
+    def focusOutEvent(self, event):
+        super().focusOutEvent(event)
+        self._finish(True)
+
+    def _finish(self, ok: bool):
+        if self._done:
+            return
+        self._done = True
+        (self.committed if ok else self.cancelled).emit()
+
+
+class FieldTextEdit(InlineTextEditor):
+    """填写多行文本域：大小固定、自动换行；Enter 确认，Shift+Enter 换行，Esc 取消。"""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.textChanged.disconnect(self._fit_to_text)
+        self.setLineWrapMode(QPlainTextEdit.LineWrapMode.WidgetWidth)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+
+    def _finish(self, ok: bool, go_next: bool = False):
+        super()._finish(ok)
+
+
+class FieldLineEdit(QLineEdit):
+    """填写单行文本域用的输入框：Enter 确认，Tab 确认并跳到下一个域，Esc 取消。"""
+    committed = pyqtSignal(bool)   # 参数：是否跳到下一个域
+    cancelled = pyqtSignal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._done = False
+
+    def event(self, ev):
+        # Tab 默认会切换焦点，这里拦下来当作“下一个域”
+        if ev.type() == ev.Type.KeyPress and ev.key() in (Qt.Key.Key_Tab, Qt.Key.Key_Backtab):
+            self._finish(True, ev.key() == Qt.Key.Key_Tab)
+            return True
+        return super().event(ev)
+
+    def keyPressEvent(self, event):
+        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            self._finish(True, False)
+        elif event.key() == Qt.Key.Key_Escape:
+            self._finish(False, False)
+        else:
+            super().keyPressEvent(event)
+
+    def focusOutEvent(self, event):
+        super().focusOutEvent(event)
+        self._finish(True, False)
+
+    def _finish(self, ok: bool, go_next: bool):
+        if self._done:
+            return
+        self._done = True
+        if ok:
+            self.committed.emit(go_next)
+        else:
+            self.cancelled.emit()
+
 
 class CanvasWidget(QWidget):
     """PDF 连续页面画布，支持编辑与预览。"""
 
     page_changed = pyqtSignal(int)
     selection_changed = pyqtSignal()
+    zoom_changed = pyqtSignal(float)
+    # 框选翻译：(PDF 里读出的原文或 None, 扫描件区域的 PNG 或 None, 屏幕上的区域)
+    translate_requested = pyqtSignal(object, object, QRect)
+    # 格式刷结束（刷完一次，或按 Esc 取消）
+    format_painter_finished = pyqtSignal()
+    # 裁剪页面：在第几页框出了要保留的区域 → (页面索引, 显示方向的上右下左边距（磅）)
+    crop_box_drawn = pyqtSignal(int, object)
+    # 放好了一个签名或新表单域（工具用一次就回到选择）
+    place_finished = pyqtSignal()
 
     def __init__(self, main_window=None, parent=None):
         super().__init__(parent)
@@ -80,6 +236,7 @@ class CanvasWidget(QWidget):
         self._panning: bool = False
         self._pan_start: QPointF = QPointF()
         self._pan_start_scroll: float = 0.0
+        self._pan_start_scroll_x: float = 0.0
 
         # 拖拽状态
         self._drag_active: bool = False
@@ -107,6 +264,29 @@ class CanvasWidget(QWidget):
         self._capture_start: Point = Point(0, 0)
         self._capture_end: Point = Point(0, 0)
         self._capture_page_index: int = 0
+        # 格式刷
+        self._format_source: Optional[dict] = None
+        self._format_sticky: bool = False
+        # 批注工具：拖动中的状态、各工具颜色、线宽
+        self._annot_drag: Optional[dict] = None
+        self.annot_colors: Dict[str, tuple] = dict(DEFAULT_ANNOT_COLORS)
+        self.annot_line_width: float = 1.5
+        # 签名 / 表单：放置时拖出的框、要放的签名图片、鼠标位置（预览用）
+        self._place_drag: Optional[dict] = None
+        self._sign_png: Optional[bytes] = None
+        self._sign_image: Optional[QImage] = None
+        self._sign_hover: Optional[Tuple[int, Point]] = None
+        # 编辑表单域（设计）：开着时表单域像普通对象一样选中、移动；关着时单击就是填写
+        self.form_design: bool = False
+        self._fill_editor = None
+        self._fill_item: Optional[FormFieldItem] = None
+
+        # 阅读方式（WPS 式）：每行几页、是否连续滚动；页面着色（护眼 / 夜间，只影响显示）
+        self._columns: int = 1
+        self._continuous: bool = True
+        self._tint: str = ""
+        self._layout_cache: Optional[Tuple[tuple, ViewLayout]] = None
+        self._flip_acc: int = 0
 
         self.setMouseTracking(True)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
@@ -114,90 +294,164 @@ class CanvasWidget(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, False)
 
         # 内联文本编辑器（WPS/Word 风格）
-        self._inline_editor: Optional[QLineEdit] = None
+        self._inline_editor: Optional[InlineTextEditor] = None
         self._editing_text_item: Optional[TextItem] = None
+        self._editing_is_new: bool = False
+
+        # 拖拽中的一组对象（多选时一起移动）：[(item, rect, rotation), ...]
+        self._drag_group: list = []
+        self._drag_start_page_pos: Point = Point(0, 0)
+
+        # 滚动条（WPS / Office 一样始终可见）
+        self._vbar = QScrollBar(Qt.Orientation.Vertical, self)
+        self._hbar = QScrollBar(Qt.Orientation.Horizontal, self)
+        self._vbar.valueChanged.connect(self._on_vbar)
+        self._hbar.valueChanged.connect(self._on_hbar)
+        self._hbar.hide()
+        self._syncing_bars = False
 
     # ── 内联文本编辑 ──
-    def _start_inline_edit(self, item: TextItem):
-        """在当前文本项上显示内联编辑器（类似 WPS 双击编辑）。"""
+    def _page_index_of(self, item) -> int:
+        if self._document:
+            for i, page in enumerate(self._document.pages):
+                if item in page.content_items:
+                    return i
+        return self._current_page_index
+
+    def _item_view_pos(self, item, page_idx: int) -> QPointF:
+        """内容项左上角在视口中的位置。"""
+        vx, vy = self._page_origin_view(page_idx)
+        return QPointF(vx + item.rect.x * self._zoom, vy + item.rect.y * self._zoom)
+
+    def _start_inline_edit(self, item: TextItem, is_new: bool = False):
+        """在文本项上显示就地编辑框（类似 WPS 双击编辑）。"""
         if self._inline_editor:
             self._finish_inline_edit()
         self._editing_text_item = item
-        self._inline_editor = QLineEdit(self)
-        self._inline_editor.setText(item.text)
-        font_size = max(12, int(item.font_size * self._zoom * 0.85))
-        self._inline_editor.setStyleSheet(
-            f"QLineEdit{{border:2px solid #1976d2;background:rgba(255,255,255,0.95);"
-            f"padding:2px 4px;font-size:{font_size}px;}}"
+        self._editing_is_new = is_new
+        page_idx = self._page_index_of(item)
+        editor = InlineTextEditor(self)
+        # 编辑框里也用原 PDF 的字体，打字时看到的就是保存后的样子
+        from ..rendering.page_renderer import _qt_family_for
+        family, embedded = _qt_family_for(item)
+        font = QFont(family or item.font_name)
+        font.setPixelSize(max(8, int(round(item.font_size * self._zoom))))
+        if not embedded:
+            font.setBold(item.bold)
+            font.setItalic(item.italic)
+        editor.setFont(font)
+        editor.setStyleSheet(
+            "QPlainTextEdit{border:1px solid #2b79d8;background:rgba(255,255,255,0.97);padding:1px;}"
         )
-        # 放置在正确位置（考虑缩放和滚动）
-        page_y = self._page_y_offset(self._current_page_index)
-        pw = self._page_dims(self._document.pages[self._current_page_index])[0]
-        x_center = self._page_x_offset(pw)
-        self._inline_editor.move(
-            int(x_center + item.rect.x * self._zoom),
-            int(page_y * self._zoom - self._scroll_y + item.rect.y * self._zoom)
-        )
-        self._inline_editor.resize(
-            max(80, int(item.rect.width * self._zoom)),
-            max(24, int(item.rect.height * self._zoom))
-        )
-        self._inline_editor.selectAll()
-        self._inline_editor.setFocus()
-        self._inline_editor.editingFinished.connect(self._finish_inline_edit)
-        self._inline_editor.show()
+        pos = self._item_view_pos(item, page_idx)
+        editor.move(int(pos.x()) - 3, int(pos.y()) - 3)
+        editor.setMinimumSize(max(60, int(item.rect.width * self._zoom) + 8),
+                              max(20, int(item.rect.height * self._zoom) + 8))
+        editor.setPlainText(item.text)
+        editor.selectAll()
+        editor.committed.connect(self._finish_inline_edit)
+        editor.cancelled.connect(self._cancel_inline_edit)
+        self._inline_editor = editor
+        editor.show()
+        editor.setFocus()
+        if self.main_window is not None:
+            self.main_window.statusBar().showMessage("正在编辑文字：Enter 确认，Shift+Enter 换行，Esc 取消")
 
-    def _finish_inline_edit(self):
-        """提交内联编辑。"""
-        if not self._inline_editor or not self._editing_text_item:
-            return
-        new_text = self._inline_editor.text()
-        if new_text and new_text != self._editing_text_item.text and self.text_editor:
-            self.text_editor.set_text(self._editing_text_item, new_text)
-            # 重新测量并更新 rect 以适应新文本长度
-            self._update_text_item_rect(self._editing_text_item)
-            # WPS风格：编辑后使覆盖层可见，替换原PDF文字显示
-            self._editing_text_item.opacity = 1.0
-            self._page_images_dirty = True
-            self._mark_modified()
-        self._inline_editor.deleteLater()
+    def _close_inline_editor(self):
+        if self._inline_editor is not None:
+            self._inline_editor.hide()
+            self._inline_editor.deleteLater()
         self._inline_editor = None
         self._editing_text_item = None
+        self._editing_is_new = False
+        self.setFocus()
+
+    def _cancel_inline_edit(self):
+        item, is_new = self._editing_text_item, self._editing_is_new
+        self._close_inline_editor()
+        if item is not None and is_new and not item.text.strip():
+            self._remove_item(item)
         self.update_view()
 
+    def _finish_inline_edit(self):
+        """提交就地编辑（没有正在编辑的文字时什么也不做）。正在填写的表单域一并提交。"""
+        if self._fill_editor is not None:
+            self._fill_editor._finish(True, False)
+        if not self._inline_editor or not self._editing_text_item:
+            return
+        item, is_new = self._editing_text_item, self._editing_is_new
+        new_text = self._inline_editor.toPlainText()
+        self._close_inline_editor()
+        if not new_text.strip():
+            if is_new:
+                self._remove_item(item)
+            self.update_view()
+            return
+        if is_new:
+            # 新建的文字框：文字和大小直接设好，不单独占一步撤销（撤销会直接删掉这个框）
+            item.text = new_text
+            self._update_text_item_rect(item)
+            self._page_images_dirty = True
+            self._mark_modified()
+        elif new_text != item.text:
+            self._set_props(item, "编辑文字", text=new_text)
+        self._selection.select(item, add_to_selection=False)
+        self.selection_changed.emit()
+        self.update_view()
+
+    def _remove_item(self, item):
+        page_idx = self._page_index_of(item)
+        if not self._document or item not in self._document.pages[page_idx].content_items:
+            return
+        page = self._document.pages[page_idx]
+        if self.history is not None:
+            from ..core.operators import DeleteContentCommand
+            self.history.execute(DeleteContentCommand(page, item))
+        else:
+            page.remove_item(item)
+        self._page_images_dirty = True
+
     def _update_text_item_rect(self, item: TextItem):
-        """根据当前文本内容重新测量并更新 item.rect，
-        使选择框始终贴合文字实际宽度。"""
+        """根据文字内容重新测量 item.rect（单位 pt，与缩放无关），使选择框贴合文字。"""
         if not item or not item.text:
             return
-        from PyQt6.QtGui import QFontMetrics
-        font = QFont(item.font_name, max(1, int(item.font_size)))
+        from PyQt6.QtGui import QFontMetricsF
+        font = QFont(item.font_name)
+        font.setPixelSize(max(1, int(round(item.font_size * 10))))
         font.setBold(item.bold)
         font.setItalic(item.italic)
-        fm = QFontMetrics(font)
-        text_w = fm.horizontalAdvance(item.text) + 6
-        text_h = fm.height() + 2
-        new_w = text_w / max(self._zoom, 0.05)
-        new_h = text_h / max(self._zoom, 0.05)
-        if abs(new_w - item.rect.width) > 1 or abs(new_h - item.rect.height) > 1:
-            item.rect = Rect(item.rect.x, item.rect.y,
-                           max(item.rect.width, new_w),
-                           max(item.rect.height, new_h))
+        fm = QFontMetricsF(font)
+        lines = item.text.split("\n")
+        new_w = max(fm.horizontalAdvance(ln) for ln in lines) / 10.0 + 2
+        new_h = fm.lineSpacing() * len(lines) / 10.0
+        item.rect = Rect(item.rect.x, item.rect.y, new_w, max(new_h, item.font_size * 1.2))
 
     # ── 公共接口 ──
-    def set_document(self, document: Document):
+    def set_document(self, document: Document, keep_view: bool = False):
+        """设置要显示的文档。keep_view=True 时保留缩放和滚动位置（保存后重新载入用）。"""
+        if self._inline_editor is not None:
+            self._close_inline_editor()
+        self._close_fill_editor()
+        self._place_drag = None
         self._document = document
+        self._page_images_dirty = True
+        self._cached_images.clear()
+        self._layout_cache = None
+        self._selection.clear_selection()
+        self._drag_active = False
+        self._drag_item = None
+        self._drag_group = []
+        if keep_view and document and document.pages:
+            self._current_page_index = min(self._current_page_index, len(document.pages) - 1)
+            self.update_view()
+            return
         self._current_page_index = 0
         self._scroll_x = 0.0
         self._scroll_y = 0.0
-        self._page_images_dirty = True
-        self._cached_images.clear()
-        self._selection.clear_selection()
-        # WPS 风格：默认"适合宽度"（左右各留30px边距）
-        if document and document.pages:
-            pw, _ = self._page_dims(document.pages[0])
-            if pw > 0 and self.width() > 60:
-                self._zoom = (self.width() - 60) / pw
+        # WPS 风格：默认"适合宽度"（左右各留30px边距；双页时两页一起适合宽度）
+        if document and document.pages and self._view_w() > 60:
+            self._zoom = self._fit_width_zoom()
+            self.zoom_changed.emit(self._zoom)
         self.update_view()
 
     def set_renderer(self, renderer: PageRenderer):
@@ -219,6 +473,48 @@ class CanvasWidget(QWidget):
         """激活截图模式：框选 PDF 区域捕获为可编辑图片。"""
         self._current_mode = "capture"
         self.setCursor(Qt.CursorShape.CrossCursor)
+
+    def activate_crop_mode(self):
+        """裁剪页面：在页面上拖出要保留的区域，松开后弹出裁剪设置。"""
+        self._current_mode = "crop"
+        self._capturing = False
+        if self._selection.selected_items:
+            self._selection.clear_selection()
+            self.selection_changed.emit()
+        self.setCursor(Qt.CursorShape.CrossCursor)
+        self.update_view()
+
+    def deactivate_crop_mode(self):
+        if self._current_mode == "crop":
+            self._current_mode = "select"
+        self._capturing = False
+        self.setCursor(Qt.CursorShape.ArrowCursor)
+        self.update_view()
+
+    def _finish_crop_box(self):
+        """把拖出的框（页面坐标）换算成相对整页、按显示方向的上右下左边距，交给主窗口确认。"""
+        if not self._document:
+            return
+        r = self._capture_rect()
+        idx = self._capture_page_index
+        if r is None or not (0 <= idx < len(self._document.pages)):
+            return
+        page = self._document.pages[idx]
+        rot = self._renderer.extra_rotation(page) if self._renderer is not None else 0
+        # 页面图像（可能含超出页面的内容、可能已旋转）在基准坐标中的范围
+        ox, oy = getattr(page, '_render_origin', (0.0, 0.0))
+        dw, dh = self._page_dims(page)
+        w, h = pgeo.rotated_size(dw, dh, rot)
+        image_box = (ox, oy, ox + w, oy + h)
+        x1, y1, x2, y2 = r
+        base = pgeo.display_rect_to_base((x1 - ox, y1 - oy, x2 - ox, y2 - oy), rot, image_box)
+        base = pgeo.clamp_box(base, pgeo.display_box(page))
+        if base is None:
+            if self.main_window is not None:
+                self.main_window.statusBar().showMessage("框出的区域太小或不在页面上，请重新框选", 4000)
+            return
+        margins = pgeo.crop_to_margins(pgeo.full_box(page), base, rot)
+        self.crop_box_drawn.emit(idx, margins)
 
     def deactivate_capture_mode(self):
         """退出截图模式。"""
@@ -247,9 +543,18 @@ class CanvasWidget(QWidget):
         return None
 
     # ── 缩放 ──
+    @property
+    def zoom_percent(self) -> float:
+        """界面上显示的缩放百分比（100% = 实际大小）。"""
+        return self._zoom / ACTUAL_SIZE_ZOOM * 100.0
+
+    def set_zoom_percent(self, percent: float, anchor: Optional[QPointF] = None):
+        self.set_zoom(percent / 100.0 * ACTUAL_SIZE_ZOOM, anchor)
+
     def zoom_in(self):
         """WPS风格：跳到下一个预设缩放级别"""
         for lvl in WPS_ZOOM_LEVELS:
+            lvl *= ACTUAL_SIZE_ZOOM
             if lvl > self._zoom + 0.001:
                 self.set_zoom(lvl)
                 return
@@ -258,42 +563,75 @@ class CanvasWidget(QWidget):
     def zoom_out(self):
         """WPS风格：跳到上一个预设缩放级别"""
         for lvl in reversed(WPS_ZOOM_LEVELS):
+            lvl *= ACTUAL_SIZE_ZOOM
             if lvl < self._zoom - 0.001:
                 self.set_zoom(lvl)
                 return
         self.set_zoom(max(self._zoom * 0.8, 0.05))
 
-    def zoom_by(self, factor: float):
-        """按因子自由缩放（Ctrl+滚轮使用）"""
+    def zoom_by(self, factor: float, anchor: Optional[QPointF] = None):
+        """按因子自由缩放（Ctrl+滚轮使用，以鼠标位置为中心）"""
         new_zoom = max(0.05, min(self._zoom * factor, 20.0))
-        self.set_zoom(new_zoom)
+        self.set_zoom(new_zoom, anchor)
+
+    def _fit_pages(self) -> List[Page]:
+        """“适合页面 / 适合宽度”要放进窗口的页面：单页为当前页，双页为当前这一组。"""
+        pages = self._document.pages
+        idx = max(0, min(self._current_page_index, len(pages) - 1))
+        return [pages[i] for i in group_pages(idx, self._columns, len(pages))] or [pages[idx]]
+
+    def _fit_width_zoom(self) -> float:
+        pages = self._fit_pages()
+        total_w = sum(max(self._page_dims(p)[0], 1) for p in pages)
+        avail = self._view_w() - 60 - PAGE_GAP * (len(pages) - 1)
+        return max(0.05, avail / max(total_w, 1))
 
     def fit_page(self):
-        if not self._document:
+        """适合页面：整页（双页时为这两页）完整显示在窗口内。"""
+        if not self._document or not self._document.pages:
             return
-        pw, ph = self._page_dims(self._document.pages[0])
-        self.set_zoom(min((self.width() - 20) / max(pw, 1), (self.height() - 20) / max(ph, 1), 2.0))
-        self._scroll_y = 0
+        idx = self._current_page_index
+        pages = self._fit_pages()
+        total_w = sum(max(self._page_dims(p)[0], 1) for p in pages)
+        max_h = max(max(self._page_dims(p)[1], 1) for p in pages)
+        avail_w = self._view_w() - 40 - PAGE_GAP * (len(pages) - 1)
+        z = min(avail_w / total_w, (self._view_h() - 30) / max_h)
+        self.set_zoom(max(0.05, z))
+        self.go_to_page(idx)
 
     def fit_width(self):
-        """适合宽度：页面宽度 = 视口宽度 - 60px，左右各留30px空白。"""
-        if not self._document:
+        """适合宽度：页面宽度 = 视口宽度 - 60px，左右各留30px空白（双页时两页一起算）。"""
+        if not self._document or not self._document.pages:
             return
-        pw, _ = self._page_dims(self._document.pages[0])
-        self.set_zoom(max(0.05, (self.width() - 60) / max(pw, 1)))
+        self.set_zoom(self._fit_width_zoom())
 
-    def set_zoom(self, zoom: float):
-        """设置缩放级别并刷新缓存。"""
+    def set_zoom(self, zoom: float, anchor: Optional[QPointF] = None):
+        """设置缩放比例。anchor 为视口中保持不动的点（默认视口中心）。"""
+        zoom = max(0.05, min(float(zoom), 20.0))
         old_zoom = self._zoom
+        if abs(old_zoom - zoom) < 0.0005:
+            return
+        ay = anchor.y() if anchor is not None else self._view_h() / 2
+        ax = anchor.x() if anchor is not None else self._view_w() / 2
+        # 记住锚点落在哪一页的哪个位置，缩放后让它停在屏幕同一处
+        # （页间距按像素固定，不能简单地按文档坐标等比换算）
+        idx, ppos = self._to_page_coord(QPointF(ax, ay))
         self._zoom = zoom
-        if abs(old_zoom - self._zoom) > 0.001:
-            self._page_images_dirty = True
-            old_keys = [k for k in self._cached_images if abs(k[1] - old_zoom) < 0.01]
-            for k in old_keys:
-                del self._cached_images[k]
-        # 缩放后重置水平滚动（页面适配视口时居中）
+        layout = self._layout()
+        rect = layout.rect(idx) if idx >= 0 else None
+        if rect is not None:
+            ox, oy = getattr(self._document.pages[idx], '_render_origin', (0.0, 0.0))
+            self._scroll_y = rect[1] + (ppos.y - oy) * zoom - ay
+            self._scroll_x = rect[0] + (ppos.x - ox) * zoom - ax
+        else:
+            self._scroll_y = 0.0
+            self._scroll_x = 0.0
+        old_keys = [k for k in self._cached_images if abs(k[1] - old_zoom) < 0.01]
+        for k in old_keys:
+            del self._cached_images[k]
         self._clamp_scroll()
         self.update_view()
+        self.zoom_changed.emit(self._zoom)
 
     # ── 页面导航 ──
     def go_to_page(self, index: int):
@@ -301,14 +639,10 @@ class CanvasWidget(QWidget):
             return
         old = self._current_page_index
         self._current_page_index = index
-        # 计算该页的滚动位置
-        y = 0
-        for i in range(index):
-            _, ph = self._page_dims(self._document.pages[i])
-            y += ph + PAGE_GAP / self._zoom
+        # 滚动到该页所在的那一行（不连续阅读时只显示这一组，滚到顶部）
         self._scroll_x = 0.0
-        self._scroll_y = y
-        self._selection.clear_selection()
+        self._scroll_y = top_of(self._layout(), index)
+        self._flip_acc = 0
         if old != index:
             self.page_changed.emit(index)
         self._page_images_dirty = True
@@ -316,111 +650,226 @@ class CanvasWidget(QWidget):
 
     def next_page(self):
         if self._document:
-            self.go_to_page(min(self._current_page_index + 1, len(self._document.pages) - 1))
+            self.go_to_page(min(self._current_page_index + self.page_step(), len(self._document.pages) - 1))
 
     def prev_page(self):
-        self.go_to_page(max(self._current_page_index - 1, 0))
+        self.go_to_page(max(self._current_page_index - self.page_step(), 0))
 
-    # ── 计算文档总高度与各页位置 ──
+    # ── 阅读方式：单页 / 双页 / 连续阅读 ──
+    @property
+    def page_columns(self) -> int:
+        return self._columns
+
+    @property
+    def continuous(self) -> bool:
+        return self._continuous
+
+    def page_step(self) -> int:
+        """上一页 / 下一页一次翻几页（双页时两页）。"""
+        return self._columns
+
+    def set_page_layout(self, columns: Optional[int] = None, continuous: Optional[bool] = None):
+        """切换阅读方式。columns: 1 单页 / 2 双页；continuous: 是否连续滚动。"""
+        if columns is not None:
+            self._columns = 2 if int(columns) >= 2 else 1
+        if continuous is not None:
+            self._continuous = bool(continuous)
+        self._layout_cache = None
+        if self._document and self._document.pages:
+            self.go_to_page(self._current_page_index)
+        else:
+            self.update_view()
+
+    def flip(self, delta: int, to_bottom: bool = False) -> bool:
+        """不连续阅读时翻到上一组 / 下一组页面。to_bottom 为 True 时停在新一组的底部。"""
+        if not self._document or not self._document.pages:
+            return False
+        count = len(self._document.pages)
+        group = group_of(self._current_page_index, self._columns) + delta
+        start = group * self._columns
+        if start < 0 or start >= count:
+            return False
+        self.go_to_page(start)
+        if to_bottom:
+            self._scroll_y = self._layout().content_h
+            self.update_view()
+        return True
+
+    # ── 页面着色（护眼 / 夜间）：只改屏幕显示，不影响保存的文件 ──
+    @property
+    def tint(self) -> str:
+        return self._tint
+
+    def set_tint(self, mode: str):
+        """mode: "" 正常，"eye" 护眼（暖色纸张），"night" 夜间（黑底浅色字）。"""
+        mode = mode if mode in ("eye", "night") else ""
+        if mode == self._tint:
+            return
+        self._tint = mode
+        self._cached_images.clear()
+        self.update()
+
+    def _apply_tint(self, img: Optional[QImage]) -> Optional[QImage]:
+        if not self._tint or img is None or img.isNull():
+            return img
+        out = img.convertToFormat(QImage.Format.Format_ARGB32_Premultiplied)
+        if out is img:
+            out = img.copy()
+        if self._tint == "night":
+            out.invertPixels()
+            # 纯黑白反相对比太强，稍微压暗一点更柔和
+            p = QPainter(out)
+            p.fillRect(out.rect(), QColor(0, 0, 0, 40))
+            p.end()
+        else:
+            p = QPainter(out)
+            p.setCompositionMode(QPainter.CompositionMode.CompositionMode_Multiply)
+            p.fillRect(out.rect(), QColor(250, 238, 210))
+            p.end()
+        return out
+
+    # ── 页面尺寸与排版 ──
     def _page_dims(self, page) -> Tuple[float, float]:
         """返回页面的显示尺寸（pt）。优先使用渲染器计算的扩展尺寸。"""
         rs = getattr(page, '_render_size', None)
         if rs is not None:
             return rs
-        m = page.media_box or (0, 0, 595.28, 841.89)
-        return m[2] - m[0], m[3] - m[1]
+        w, h = pgeo.box_size(pgeo.display_box(page))
+        return pgeo.rotated_size(w, h, pgeo.extra_rotation(page))
 
-    def _doc_height(self) -> float:
-        if not self._document:
-            return 0
-        h = 0.0
-        for p in self._document.pages:
-            _, ph = self._page_dims(p)
-            h += ph + PAGE_GAP / self._zoom
-        return h
+    def _layout(self) -> ViewLayout:
+        """当前缩放和阅读方式下所有页面的位置（内容像素）。结果按输入缓存。"""
+        pages = self._document.pages if self._document else []
+        dims = tuple(self._page_dims(p) for p in pages)
+        group = -1 if self._continuous else group_of(self._current_page_index, self._columns)
+        key = (round(self._zoom, 6), self._columns, self._continuous, group, dims)
+        if self._layout_cache is not None and self._layout_cache[0] == key:
+            return self._layout_cache[1]
+        z = self._zoom
+        layout = compute_layout([(w * z, h * z) for w, h in dims], self._columns,
+                                self._continuous, self._current_page_index, PAGE_GAP)
+        self._layout_cache = (key, layout)
+        return layout
 
-    def _get_page_at_y(self, doc_y: float) -> int:
-        """根据文档 Y 坐标（未缩放）返回所在页面索引。"""
-        if not self._document:
-            return 0
-        y = 0.0
-        for i, p in enumerate(self._document.pages):
-            _, ph = self._page_dims(p)
-            if doc_y < y + ph:
-                return i
-            y += ph + PAGE_GAP / self._zoom
-        return len(self._document.pages) - 1
+    def _content_offset_x(self, layout: Optional[ViewLayout] = None) -> float:
+        """内容区域左边在视口中的位置：比窗口窄时居中，超宽时随水平滚动。"""
+        layout = layout or self._layout()
+        view_w = self._view_w()
+        if layout.content_w <= view_w:
+            return (view_w - layout.content_w) / 2.0
+        return -self._scroll_x
 
-    def _page_y_offset(self, page_index: int) -> float:
-        """返回指定页面在文档中的 Y 偏移。"""
-        y = 0.0
-        for i in range(page_index):
-            _, ph = self._page_dims(self._document.pages[i])
-            y += ph + PAGE_GAP / self._zoom
-        return y
+    def _page_image_pos(self, page_index: int, layout: Optional[ViewLayout] = None) -> Optional[Tuple[float, float]]:
+        """页面图像左上角在视口中的位置；该页当前不显示时返回 None。"""
+        layout = layout or self._layout()
+        r = layout.rect(page_index)
+        if r is None:
+            return None
+        return (self._content_offset_x(layout) + r[0], r[1] - self._scroll_y)
 
-    def _page_x_offset(self, page_width: float) -> float:
-        """返回页面在视口中的 X 偏移。
-        页面适配视口时直接居中（不依赖 _scroll_x），超宽时使用滚动偏移。
+    def _page_origin_view(self, page_index: int) -> Tuple[float, float]:
+        """页面坐标原点 (0, 0) 在视口中的位置（已补偿渲染原点偏移）。
+
+        所有“页面坐标 ↔ 视口坐标”的换算都经过这里：
+        视口 = 原点 + 页面坐标 × 缩放；页面坐标 = (视口 − 原点) / 缩放。
         """
-        pw_px = max(1, int(page_width * self._zoom))
-        view_w = self.width()
-        if pw_px <= view_w:
-            return (view_w - pw_px) / 2.0  # 直接居中
-        else:
-            return -self._scroll_x  # 水平滚动
+        pos = self._page_image_pos(page_index)
+        if pos is None:
+            return (-1e7, -1e7)   # 不显示的页面：画到屏幕外
+        ox, oy = getattr(self._document.pages[page_index], '_render_origin', (0.0, 0.0))
+        return (pos[0] - ox * self._zoom, pos[1] - oy * self._zoom)
+
+    # ── 视口尺寸（去掉滚动条） ──
+    def _view_w(self) -> int:
+        return max(1, self.width() - (SCROLLBAR_SIZE if self._vbar.isVisible() else 0))
+
+    def _view_h(self) -> int:
+        return max(1, self.height() - (SCROLLBAR_SIZE if self._hbar.isVisible() else 0))
+
+    def _on_vbar(self, value: int):
+        if self._syncing_bars:
+            return
+        self._scroll_y = float(value)
+        self.update_view()
+
+    def _on_hbar(self, value: int):
+        if self._syncing_bars:
+            return
+        self._scroll_x = float(value)
+        self.update_view()
+
+    def _sync_scrollbars(self):
+        self._syncing_bars = True
+        try:
+            layout = self._layout()
+            content_h = int(layout.content_h)
+            max_y = max(0, content_h - self._view_h())
+            self._vbar.setRange(0, max_y)
+            self._vbar.setPageStep(self._view_h())
+            self._vbar.setSingleStep(40)
+            self._vbar.setValue(int(self._scroll_y))
+            self._vbar.setVisible(bool(self._document))
+            page_px = int(layout.content_w)
+            need_h = page_px > self._view_w()
+            self._hbar.setVisible(need_h)
+            if need_h:
+                self._hbar.setRange(0, max(0, page_px - self._view_w()))
+                self._hbar.setPageStep(self._view_w())
+                self._hbar.setSingleStep(40)
+                self._hbar.setValue(int(self._scroll_x))
+            self._layout_scrollbars()
+        finally:
+            self._syncing_bars = False
+
+    def _layout_scrollbars(self):
+        w, h = self.width(), self.height()
+        hb = SCROLLBAR_SIZE if self._hbar.isVisible() else 0
+        vb = SCROLLBAR_SIZE if self._vbar.isVisible() else 0
+        self._vbar.setGeometry(w - SCROLLBAR_SIZE, 0, SCROLLBAR_SIZE, h - hb)
+        self._hbar.setGeometry(0, h - SCROLLBAR_SIZE, w - vb, SCROLLBAR_SIZE)
 
     # ── 坐标转换 ──
-    def _to_doc_coord(self, view_pos: QPointF) -> Point:
-        """视口坐标 → 文档坐标（未缩放，全局 XY，含水平/垂直滚动）。"""
-        px = (view_pos.x() + self._scroll_x) / self._zoom
-        py = (view_pos.y() + self._scroll_y) / self._zoom
-        return Point(px, py)
-
     def _to_page_coord(self, view_pos: QPointF) -> Tuple[int, Point]:
-        """视口坐标 → (page_index, 页面内坐标)，含水平滚动和渲染原点补偿。"""
+        """视口坐标 → (page_index, 页面内坐标)。
+
+        所有工具（选择、文字、截图、批注、格式刷、裁剪……）的命中测试都走这里，
+        单页 / 双页 / 连续等排版的差别只在 _layout / _page_origin_view 里处理。
+        """
+        if not self._document or not self._document.pages:
+            return -1, Point(0, 0)
         self._clamp_scroll()  # 确保 _scroll_x 反映实际居中状态
-        doc_pos = self._to_doc_coord(view_pos)
-        idx = self._get_page_at_y(doc_pos.y)
-        page_y = self._page_y_offset(idx)
-        pw = self._page_dims(self._document.pages[idx])[0] if self._document else 595
-        page_x = self._page_x_offset(pw)
-        # 补偿渲染原点偏移（与 paintEvent 和选择覆盖层保持一致）
-        ox, oy = getattr(self._document.pages[idx], '_render_origin', (0.0, 0.0))
-        page_x_offset = page_x - ox * self._zoom
-        # 页面内坐标 = 视口坐标减去页面左上角在视口中的位置，再除以zoom
-        px = (view_pos.x() - page_x_offset) / self._zoom
-        py = (view_pos.y() - (page_y * self._zoom - self._scroll_y) + oy * self._zoom) / self._zoom
-        return idx, Point(px, py)
+        layout = self._layout()
+        idx = page_at(layout, view_pos.x() - self._content_offset_x(layout),
+                      view_pos.y() + self._scroll_y)
+        if idx < 0:
+            return -1, Point(0, 0)
+        return idx, self._view_to_page(view_pos, idx)
 
     # ── 滚动 ──
     def _clamp_scroll(self):
-        """限制滚动范围。页面适配视口时 _scroll_x 不影响居中（已直接计算）。"""
-        max_y = max(0, self._doc_height() - self.height() / max(self._zoom, 0.01))
+        """限制滚动范围（单位：像素）。"""
+        layout = self._layout()
+        max_y = max(0.0, layout.content_h - self._view_h())
         self._scroll_y = max(0.0, min(self._scroll_y, max_y))
-        # 水平滚动：仅在页面超宽时需要
-        if self._document and self._document.pages:
-            visible_center_y = self._scroll_y + self.height() / (2 * self._zoom)
-            page_idx = self._get_page_at_y(visible_center_y)
-            if 0 <= page_idx < len(self._document.pages):
-                pw = self._page_dims(self._document.pages[page_idx])[0]
-            else:
-                pw = self._page_dims(self._document.pages[0])[0]
-            page_px = max(1, int(pw * self._zoom))
-            if page_px > self.width():
-                max_x = max(0, page_px - self.width())
-                self._scroll_x = max(0.0, min(self._scroll_x, max_x))
-            else:
-                self._scroll_x = 0.0
+        if layout.content_w > self._view_w():
+            self._scroll_x = max(0.0, min(self._scroll_x, layout.content_w - self._view_w()))
+        else:
+            self._scroll_x = 0.0
 
     def update_view(self):
         self._clamp_scroll()
-        # 根据滚动位置更新当前页
-        visible_center_y = self._scroll_y + self.height() / (2 * self._zoom)
-        new_page = self._get_page_at_y(visible_center_y)
-        if new_page != self._current_page_index and self._document:
-            self._current_page_index = new_page
-            self.page_changed.emit(new_page)
+        self._sync_scrollbars()
+        # 连续阅读时，根据滚动位置更新当前页（视口中线所在的页；同一行里保留原来的当前页）
+        if self._document and self._document.pages and self._continuous:
+            layout = self._layout()
+            new_page = page_at(layout, self._view_w() / 2 - self._content_offset_x(layout),
+                               self._scroll_y + self._view_h() / 2)
+            cur = self._current_page_index
+            same_row = (cur in layout.row_tops and new_page in layout.row_tops
+                        and layout.row_tops[cur] == layout.row_tops[new_page])
+            if new_page >= 0 and new_page != cur and not same_row:
+                self._current_page_index = new_page
+                self.page_changed.emit(new_page)
         # 强制重绘以确保居中
         self.update()
 
@@ -428,8 +877,8 @@ class CanvasWidget(QWidget):
     def paintEvent(self, event: QPaintEvent):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        # WPS风格画布背景：中性灰
-        painter.fillRect(self.rect(), QColor(185, 185, 190))
+        # WPS风格画布背景：中性灰（夜间模式为深灰）
+        painter.fillRect(self.rect(), QColor(40, 40, 44) if self._tint == "night" else QColor(185, 185, 190))
 
         if not self._document or not self._renderer:
             return
@@ -441,42 +890,53 @@ class CanvasWidget(QWidget):
             self._cached_images.clear()
             self._page_images_dirty = False
 
-        # 渲染所有页面（连续排列）
+        # 按当前阅读方式（单页 / 双页 / 连续）排好的页面位置
+        # 按屏幕真实像素渲染：Windows 显示缩放 125%/150% 时，
+        # 直接以 zoom×缩放倍数 解码原 PDF，不让 Qt 再放大位图（放大会发糊）。
+        dpr = max(1.0, float(self.devicePixelRatioF()))
         zoom_key = round(self._zoom, 3)
-        y_offset = 0.0
-        for i, page in enumerate(self._document.pages):
-            pw, ph = self._page_dims(page)
-            # 判断该页是否在可视区域内
-            page_top = y_offset * self._zoom - self._scroll_y
-            page_bottom = (y_offset + ph) * self._zoom - self._scroll_y
-            if page_bottom < -50 or page_top > self.height() + 50:
-                y_offset += ph + PAGE_GAP / self._zoom
+        layout = self._layout()
+        offset_x = self._content_offset_x(layout)
+        view_h = self._view_h()
+        single_column = self._columns == 1
+        for i in layout.visible:
+            page = self._document.pages[i]
+            rx, ry, rw, rh = layout.rects[i]
+            page_top = ry - self._scroll_y
+            page_bottom = page_top + rh
+            if page_bottom < -50 or page_top > view_h + 50:
                 continue
+            pw, ph = self._page_dims(page)
 
             # 缓存/渲染页面图像 — key 包含 zoom 确保缩放后重渲染
-            cache_key = (i, zoom_key)
+            cache_key = (i, zoom_key, round(dpr, 3), self._tint)
             if cache_key not in self._cached_images:
                 try:
-                    self._cached_images[cache_key] = self._renderer.render_page(
-                        page, self._zoom,
+                    # 单页位图上限约 6000 万像素，超大放大倍数时避免内存暴涨
+                    scale = self._zoom * dpr
+                    max_scale = (60e6 / max(1.0, pw * ph)) ** 0.5
+                    scale = min(scale, max(max_scale, self._zoom))
+                    rendered = self._renderer.render_page(
+                        page, scale,
                         mode=self._renderer.render_mode
                     )
+                    # 护眼 / 夜间只改屏幕上的图像，保存的文件不受影响
+                    rendered = self._apply_tint(rendered)
+                    if rendered is not None and not rendered.isNull():
+                        rendered.setDevicePixelRatio(scale / self._zoom)
+                    self._cached_images[cache_key] = rendered
                 except Exception as e:
                     logger.error("渲染页面 %d 失败: %s", i, e)
                     self._cached_images[cache_key] = None
 
             img = self._cached_images.get(cache_key)
+            x = offset_x + rx
             if img and not img.isNull():
                 painter.save()
-                pw_px_img = img.width()
-                ph_px_img = img.height()
-                view_w = self.width()
-                if pw_px_img <= view_w:
-                    # 页面适配视口：总空白 / 2 = 精确左右边距
-                    x = (view_w - pw_px_img) / 2.0
-                else:
-                    # 页面超宽：使用水平滚动
-                    x = -self._scroll_x
+                # 图像按物理像素渲染，排版用逻辑尺寸
+                img_dpr = img.devicePixelRatio() or 1.0
+                pw_px_img = img.width() / img_dpr
+                ph_px_img = img.height() / img_dpr
 
                 # ── WPS风格页面阴影（右下偏移） ──
                 shadow_offset = max(2, int(3 * self._zoom))
@@ -488,21 +948,26 @@ class CanvasWidget(QWidget):
                 painter.drawImage(QPointF(x, page_top), img)
                 painter.restore()
 
-            # ── WPS风格页面间距阴影（渐变效果） ──
-            gap_y = y_offset * self._zoom + ph * self._zoom - self._scroll_y
-            for gy in range(int(gap_y), int(gap_y + PAGE_GAP)):
-                alpha = int(60 * (1 - (gy - gap_y) / PAGE_GAP))
-                painter.fillRect(
-                    QRectF(0, gy, self.width(), 1),
-                    QColor(160, 160, 165, max(0, alpha))
-                )
+            # ── WPS风格页面间距阴影（渐变效果，单列时） ──
+            if single_column and self._tint != "night":
+                gap_y = page_bottom
+                for gy in range(int(gap_y), int(gap_y + PAGE_GAP)):
+                    alpha = int(60 * (1 - (gy - gap_y) / PAGE_GAP))
+                    painter.fillRect(
+                        QRectF(0, gy, self._view_w(), 1),
+                        QColor(160, 160, 165, max(0, alpha))
+                    )
 
-            y_offset += ph + PAGE_GAP / self._zoom
+        # 渲染后页面尺寸可能变了（第一次渲染、内容超出页面等）：按新尺寸再排一次
+        if self._layout() is not layout:
+            QTimer.singleShot(0, self.update_view)
 
         # 绘制选择覆盖层
         self._draw_selection_overlay(painter)
         self._draw_box_selection(painter)
         self._draw_capture_overlay(painter)
+        self._draw_annot_preview(painter)
+        self._draw_place_preview(painter)
 
     def _draw_selection_overlay(self, painter: QPainter):
         if not self._selection.has_selection:
@@ -521,15 +986,9 @@ class CanvasWidget(QWidget):
             if page_idx is None:
                 continue
 
-            page_y = self._page_y_offset(page_idx)
-            pw = self._page_dims(self._document.pages[page_idx])[0]
-            x_center = self._page_x_offset(pw)
-
             painter.save()
-            painter.translate(x_center, page_y * self._zoom - self._scroll_y)
-            # 补偿渲染原点偏移（当内容超出 media_box 时）
-            ox, oy = getattr(self._document.pages[page_idx], '_render_origin', (0.0, 0.0))
-            painter.translate(-ox * self._zoom, -oy * self._zoom)
+            # 页面坐标原点（已补偿渲染原点偏移，适用于各种排版）
+            painter.translate(*self._page_origin_view(page_idx))
             painter.scale(self._zoom, self._zoom)
 
             # 绘制该项的精确选择框和控制点
@@ -546,14 +1005,8 @@ class CanvasWidget(QWidget):
                     if sel_items[0] in page.content_items:
                         page_idx = i
                         break
-                page_y = self._page_y_offset(page_idx)
-                pw = self._page_dims(self._document.pages[page_idx])[0]
-                x_center = self._page_x_offset(pw)
                 painter.save()
-                painter.translate(x_center, page_y * self._zoom - self._scroll_y)
-                # 补偿渲染原点偏移
-                ox, oy = getattr(self._document.pages[page_idx], '_render_origin', (0.0, 0.0))
-                painter.translate(-ox * self._zoom, -oy * self._zoom)
+                painter.translate(*self._page_origin_view(page_idx))
                 painter.scale(self._zoom, self._zoom)
 
                 pen = QPen(QColor(0, 120, 215, 120), 1.5 / self._zoom, Qt.PenStyle.DashLine)
@@ -622,14 +1075,8 @@ class CanvasWidget(QWidget):
         if w < 1 and h < 1:
             return
 
-        page_y = self._page_y_offset(self._box_page_index)
         painter.save()
-        pw = self._page_dims(self._document.pages[self._box_page_index])[0]
-        px = self._page_x_offset(pw)
-        painter.translate(px, page_y * self._zoom - self._scroll_y)
-        # 补偿渲染原点偏移
-        ox, oy = getattr(self._document.pages[self._box_page_index], '_render_origin', (0.0, 0.0))
-        painter.translate(-ox * self._zoom, -oy * self._zoom)
+        painter.translate(*self._page_origin_view(self._box_page_index))
         painter.scale(self._zoom, self._zoom)
         pen = QPen(QColor(0, 120, 215, 200), 1.5, Qt.PenStyle.DashLine)
         painter.setPen(pen)
@@ -641,21 +1088,38 @@ class CanvasWidget(QWidget):
     def mouseDoubleClickEvent(self, event: QMouseEvent):
         if event.button() != Qt.MouseButton.LeftButton:
             return
+        if self._current_mode in ANNOT_MODES:
+            return
         idx, pos = self._to_page_coord(event.position())
         if self._document and 0 <= idx < len(self._document.pages):
             page = self._document.pages[idx]
             for item in reversed(page.content_items):
                 if item.visible and item.contains_point(pos):
-                    if isinstance(item, TextItem):
+                    if isinstance(item, AnnotationItem) and item.annotation_type in TEXT_MARKUP_TYPES:
+                        # 高亮等标记下面有文字时，双击照常改字；批注说明用右键菜单编辑
+                        under = next((t for t in reversed(page.content_items)
+                                      if isinstance(t, TextItem) and t.visible and t.contains_point(pos)), None)
+                        if under is not None:
+                            self._start_inline_edit(under)
+                        elif not item.locked:
+                            self.edit_annotation_text(item)
+                    elif isinstance(item, AnnotationItem):
+                        if not item.locked:
+                            self.edit_annotation_text(item)
+                    elif isinstance(item, TextItem):
                         self._start_inline_edit(item)  # WPS 风格：内联编辑
                     return
 
     def mousePressEvent(self, event: QMouseEvent):
         pos = event.position()
+        self.setFocus()
+        if self._inline_editor or self._fill_editor is not None:
+            self._finish_inline_edit()
         if event.button() == Qt.MouseButton.MiddleButton:
             self._panning = True
             self._pan_start = pos
             self._pan_start_scroll = self._scroll_y
+            self._pan_start_scroll_x = self._scroll_x
             self.setCursor(Qt.CursorShape.ClosedHandCursor)
             return
 
@@ -666,9 +1130,26 @@ class CanvasWidget(QWidget):
         idx, page_pos = self._to_page_coord(pos)
         if self._document and 0 <= idx < len(self._document.pages):
             page = self._document.pages[idx]
-            if event.button() == Qt.MouseButton.LeftButton:
-                if self._current_mode == "capture":
+            if self._current_mode == "crop":
+                # 裁剪框按显示方向计算，旋转过的页面也可以裁剪
+                if event.button() == Qt.MouseButton.LeftButton:
                     self._start_capture(page_pos, idx)
+                    self.update_view()
+                return
+            if self._renderer is not None and self._renderer.extra_rotation(page):
+                # 旋转过的页面坐标与对象坐标不一致，暂不允许直接编辑，避免点错位置
+                self._selection.clear_selection()
+                self.selection_changed.emit()
+                if self.main_window is not None:
+                    self.main_window.statusBar().showMessage(
+                        "这一页已旋转，保存后生效；要编辑页面上的内容，请先把页面转回原方向", 5000)
+                self.update_view()
+                return
+            if event.button() == Qt.MouseButton.LeftButton:
+                if self._current_mode in ("capture", "translate"):
+                    self._start_capture(page_pos, idx)
+                elif self._current_mode == "format_painter":
+                    self._format_painter_press(page_pos, idx, page)
                 elif self._current_mode == "select":
                     self._handle_select_press(pos, page_pos, idx, page)
                 elif self._current_mode == "text":
@@ -679,6 +1160,10 @@ class CanvasWidget(QWidget):
                     self._start_create_link(page_pos, page)
                 elif self._current_mode == "measure":
                     self._add_measure_point(page_pos, idx)
+                elif self._current_mode in ANNOT_MODES:
+                    self._annot_press(page_pos, idx, page)
+                elif self._current_mode in PLACE_MODES:
+                    self._place_drag = {"page": idx, "start": page_pos, "end": page_pos}
                 self.update_view()
 
     def mouseMoveEvent(self, event: QMouseEvent):
@@ -686,26 +1171,100 @@ class CanvasWidget(QWidget):
         if self._panning:
             dy = pos.y() - self._pan_start.y()
             self._scroll_y = self._pan_start_scroll - dy
+            self._scroll_x = self._pan_start_scroll_x - (pos.x() - self._pan_start.x())
             self.update_view()
             return
 
         if self._drag_active and self._drag_item:
-            _, page_pos = self._to_page_coord(pos)
+            # 按起始页计算：拖过页面边界（或双页时拖到旁边一页）位置也不会跳
+            page_pos = self._view_to_page(pos, self._drag_page_index)
             self._handle_drag_move(page_pos)
             self.update_view()
             return
 
         if self._box_selecting:
-            _, page_pos = self._to_page_coord(pos)
-            self._box_end = page_pos
+            # 拖到别的页面上时仍按起始页计算（双页并排时尤其重要）
+            self._box_end = self._view_to_page(pos, self._box_page_index)
             self.update_view()
             return
 
         if self._capturing:
-            _, page_pos = self._to_page_coord(pos)
-            self._capture_end = page_pos
+            self._capture_end = self._view_to_page(pos, self._capture_page_index)
             self.update_view()
             return
+
+        if self._annot_drag is not None:
+            self._annot_move(pos)
+            return
+
+        if self._place_drag is not None:
+            self._place_drag["end"] = self._view_to_page(pos, self._place_drag["page"])
+            self.update()
+            return
+        if self._current_mode == SIGN_PLACE_MODE:
+            idx, page_pos = self._to_page_coord(pos)
+            self._sign_hover = (idx, page_pos) if idx >= 0 else None
+            self.update()
+
+        self._update_hover_cursor(pos)
+
+    _HANDLE_CURSORS = None
+
+    def _update_hover_cursor(self, pos):
+        """鼠标悬停时按位置切换光标（控制点、可移动对象、文字）。"""
+        if not self._document:
+            return
+        if self._current_mode == "text":
+            self.setCursor(Qt.CursorShape.IBeamCursor)
+            return
+        if self._current_mode in ("capture", "link", "measure", "translate", "crop") \
+                or self._current_mode in PLACE_MODES:
+            self.setCursor(Qt.CursorShape.CrossCursor)
+            return
+        if self._current_mode == "format_painter":
+            self.setCursor(self._painter_cursor())
+            return
+        if self._current_mode in ANNOT_MODES:
+            markup = ANNOT_MODES[self._current_mode] in TEXT_MARKUP_TYPES
+            self.setCursor(Qt.CursorShape.IBeamCursor if markup else Qt.CursorShape.CrossCursor)
+            return
+        if self._current_mode != "select":
+            self.setCursor(Qt.CursorShape.ArrowCursor)
+            return
+        if CanvasWidget._HANDLE_CURSORS is None:
+            C = Qt.CursorShape
+            CanvasWidget._HANDLE_CURSORS = {
+                HandleRole.RESIZE_TOP_LEFT: C.SizeFDiagCursor, HandleRole.RESIZE_BOTTOM_RIGHT: C.SizeFDiagCursor,
+                HandleRole.RESIZE_TOP_RIGHT: C.SizeBDiagCursor, HandleRole.RESIZE_BOTTOM_LEFT: C.SizeBDiagCursor,
+                HandleRole.RESIZE_TOP: C.SizeVerCursor, HandleRole.RESIZE_BOTTOM: C.SizeVerCursor,
+                HandleRole.RESIZE_LEFT: C.SizeHorCursor, HandleRole.RESIZE_RIGHT: C.SizeHorCursor,
+                HandleRole.ROTATE: C.CrossCursor, HandleRole.MOVE: C.SizeAllCursor,
+            }
+        idx, page_pos = self._to_page_coord(pos)
+        handle = self._selection.hit_test_handle(page_pos, self._zoom) if self._selection.selected_items else None
+        if handle is not None:
+            self.setCursor(CanvasWidget._HANDLE_CURSORS.get(handle, Qt.CursorShape.ArrowCursor))
+            return
+        if 0 <= idx < len(self._document.pages):
+            for item in reversed(self._document.pages[idx].content_items):
+                if item.visible and item.contains_point(page_pos):
+                    if isinstance(item, FormFieldItem) and not self.form_design:
+                        # 填写表单：文本类显示输入光标，其它显示手形
+                        self.setCursor(Qt.CursorShape.IBeamCursor if item.field_type == "text"
+                                       else Qt.CursorShape.PointingHandCursor)
+                        tip = item.tooltip or item.field_name
+                        if tip:
+                            QToolTip.showText(self.mapToGlobal(pos.toPoint()), tip[:200], self)
+                        return
+                    self.setCursor(Qt.CursorShape.ArrowCursor if item.locked else Qt.CursorShape.SizeAllCursor)
+                    # 鼠标停在批注上时显示它的说明文字（与常见 PDF 阅读器一样）
+                    if isinstance(item, AnnotationItem) and item.note_text:
+                        QToolTip.showText(self.mapToGlobal(pos.toPoint()), item.note_text[:500], self)
+                    else:
+                        QToolTip.hideText()
+                    return
+        QToolTip.hideText()
+        self.setCursor(Qt.CursorShape.ArrowCursor)
 
     def mouseReleaseEvent(self, event: QMouseEvent):
         if event.button() == Qt.MouseButton.MiddleButton:
@@ -717,6 +1276,14 @@ class CanvasWidget(QWidget):
             self._drag_active = False
             self.update_view()
             return
+        if self._annot_drag is not None and event.button() == Qt.MouseButton.LeftButton:
+            self._annot_release()
+            self.update_view()
+            return
+        if self._place_drag is not None and event.button() == Qt.MouseButton.LeftButton:
+            self._finish_place()
+            self.update_view()
+            return
         if self._box_selecting:
             self._box_selecting = False
             self._finish_box_selection()
@@ -725,190 +1292,361 @@ class CanvasWidget(QWidget):
 
         if self._capturing:
             self._capturing = False
-            self._finish_capture()
+            if self._current_mode == "translate":
+                self._finish_translate_capture()
+            elif self._current_mode == "crop":
+                self._finish_crop_box()
+            elif self._current_mode == "format_painter":
+                self._finish_format_box()
+            else:
+                self._finish_capture()
             self.update_view()
             return
 
     def wheelEvent(self, event: QWheelEvent):
+        if self._inline_editor or self._fill_editor is not None:
+            self._finish_inline_edit()
+        delta = event.angleDelta().y()
         if event.modifiers() & Qt.KeyboardModifier.ControlModifier:
-            delta = event.angleDelta().y()
-            factor = 1.1 if delta > 0 else 0.9
-            self.zoom_by(factor)
+            if delta:
+                factor = 1.1 if delta > 0 else 1 / 1.1
+                self.zoom_by(factor, event.position())
         elif event.modifiers() & Qt.KeyboardModifier.ShiftModifier:
-            # Shift+滚轮 = 水平滚动
-            self._scroll_x -= event.angleDelta().y() / self._zoom
+            self._scroll_x -= event.angleDelta().x() or delta
             self.update_view()
         else:
-            # 垂直滚动
-            self._scroll_y -= event.angleDelta().y() / self._zoom
+            # 触控板会同时给出横向和纵向位移，两个方向都要用上
+            pd = event.pixelDelta()
+            old_y = self._scroll_y
+            if not pd.isNull():
+                self._scroll_x -= pd.x()
+                self._scroll_y -= pd.y()
+            else:
+                self._scroll_x -= event.angleDelta().x()
+                self._scroll_y -= delta
             self.update_view()
+            if not self._continuous and delta and abs(self._scroll_y - old_y) < 0.5:
+                # 不连续阅读：已经滚到这一页的顶 / 底，再滚就翻页（累计一格滚轮才翻，触控板不会一下翻好几页）
+                self._flip_acc += delta
+                if abs(self._flip_acc) >= 120:
+                    step = -1 if self._flip_acc > 0 else 1
+                    self._flip_acc = 0
+                    self.flip(step, to_bottom=step < 0)
+            else:
+                self._flip_acc = 0
+        event.accept()
 
     def keyPressEvent(self, event: QKeyEvent):
-        if event.key() == Qt.Key.Key_Delete:
+        key = event.key()
+        mods = event.modifiers()
+        sel = self._selection.selected_items
+        ctrl = bool(mods & Qt.KeyboardModifier.ControlModifier)
+        texts = [it for it in sel if isinstance(it, TextItem) and not it.locked]
+        if ctrl and key in (Qt.Key.Key_B, Qt.Key.Key_I) and texts:
+            prop = "bold" if key == Qt.Key.Key_B else "italic"
+            value = not all(getattr(it, prop) for it in texts)
+            for it in texts:
+                self._set_props(it, "加粗" if prop == "bold" else "倾斜", **{prop: value})
+            self.update_view()
+            return
+        if key == Qt.Key.Key_Delete or key == Qt.Key.Key_Backspace:
             self.delete_selected()
-        elif event.key() == Qt.Key.Key_Escape:
+        elif key == Qt.Key.Key_Escape:
+            if self._current_mode == "format_painter":
+                self.stop_format_painter()
+                return
+            self._annot_drag = None
+            self._place_drag = None
+            self._sign_hover = None
             self._selection.clear_selection()
+            self.selection_changed.emit()
             self._current_mode = "select"
             self._measure_points.clear()
+            if self.main_window is not None and hasattr(self.main_window, "set_tool_mode"):
+                self.main_window.set_tool_mode("select")
             self.update_view()
+        elif key in (Qt.Key.Key_F2, Qt.Key.Key_Return, Qt.Key.Key_Enter) and len(sel) == 1 \
+                and isinstance(sel[0], TextItem):
+            self._start_inline_edit(sel[0])
+        elif key in (Qt.Key.Key_Left, Qt.Key.Key_Right, Qt.Key.Key_Up, Qt.Key.Key_Down) and sel:
+            # 方向键微调：1pt，按住 Shift 为 10pt（与 WPS / Office 一致）
+            step = 10.0 if mods & Qt.KeyboardModifier.ShiftModifier else 1.0
+            dx = {Qt.Key.Key_Left: -step, Qt.Key.Key_Right: step}.get(key, 0.0)
+            dy = {Qt.Key.Key_Up: -step, Qt.Key.Key_Down: step}.get(key, 0.0)
+            self._nudge_selection(dx, dy)
+        elif key in (Qt.Key.Key_Up, Qt.Key.Key_Down):
+            self._scroll_y += -40 if key == Qt.Key.Key_Up else 40
+            self.update_view()
+        elif key in (Qt.Key.Key_Left, Qt.Key.Key_Right):
+            self._scroll_x += -40 if key == Qt.Key.Key_Left else 40
+            self.update_view()
+        elif key == Qt.Key.Key_Home:
+            self.go_to_page(0)
+        elif key == Qt.Key.Key_End and self._document:
+            self.go_to_page(len(self._document.pages) - 1)
+        elif key == Qt.Key.Key_Space:
+            back = bool(mods & Qt.KeyboardModifier.ShiftModifier)
+            old_y = self._scroll_y
+            self._scroll_y += self._view_h() * 0.9 * (-1 if back else 1)
+            self.update_view()
+            if not self._continuous and abs(self._scroll_y - old_y) < 0.5:
+                self.flip(-1 if back else 1, to_bottom=back)
         else:
             super().keyPressEvent(event)
 
-    def resizeEvent(self, event: QResizeEvent):
+    def _nudge_selection(self, dx: float, dy: float):
+        items = [it for it in self._selection.selected_items if not it.locked]
+        if not items:
+            return
+        changes = []
+        for it in items:
+            old = Rect(it.rect.x, it.rect.y, it.rect.width, it.rect.height)
+            new = Rect(old.x + dx, old.y + dy, old.width, old.height)
+            changes.append((it, old, new, it.rotation, it.rotation))
+        self._commit_geometry(changes, "移动")
+
+    def _commit_geometry(self, changes, description: str):
+        """把一组位置/大小/旋转变化记入撤销历史。"""
+        changes = [c for c in changes if (c[1].x, c[1].y, c[1].width, c[1].height, c[3]) !=
+                   (c[2].x, c[2].y, c[2].width, c[2].height, c[4])]
+        if not changes:
+            return
+        from ..core.operators import SetGeometryCommand
+        cmd = SetGeometryCommand(changes, description)
+        if self.history is not None:
+            self.history.execute(cmd)
+        else:
+            cmd.execute()
         self._page_images_dirty = True
-        self._scroll_x = 0.0  # 重置滚动，居中由渲染时直接计算
-        self._cached_images.clear()
+        self._mark_modified()
+        self._refresh_selection_handles()
+        self.selection_changed.emit()
+        self.update_view()
+
+    def resizeEvent(self, event: QResizeEvent):
         super().resizeEvent(event)
+        self._layout_scrollbars()
         self.update_view()
 
     # ── 上下文菜单 ──
+    def _refresh_selection_handles(self):
+        """对象移动/变形后，让控制点跟着更新位置。"""
+        if self._selection.selected_items:
+            self._selection.select_items(list(self._selection.selected_items))
+
+    def _set_props(self, item, description: str, **props):
+        """修改对象属性并记入撤销历史。文字内容或字体变化时，文本框大小一并记录，撤销时一起恢复。"""
+        from ..core.operators import ChangePropertyCommand, CompositeCommand, SetGeometryCommand
+        changed = {k: v for k, v in props.items() if getattr(item, k) != v}
+        if not changed:
+            return
+        cmds = [ChangePropertyCommand(item, k, getattr(item, k), v) for k, v in changed.items()]
+        if isinstance(item, TextItem) and set(changed) & {"text", "bold", "italic", "font_size", "font_name"}:
+            old_vals = {k: getattr(item, k) for k in changed}
+            old_rect = Rect(item.rect.x, item.rect.y, item.rect.width, item.rect.height)
+            for k, v in changed.items():
+                setattr(item, k, v)
+            self._update_text_item_rect(item)
+            new_rect = Rect(item.rect.x, item.rect.y, item.rect.width, item.rect.height)
+            for k, v in old_vals.items():
+                setattr(item, k, v)
+            item.rect = old_rect
+            if (new_rect.width, new_rect.height) != (old_rect.width, old_rect.height):
+                cmds.append(SetGeometryCommand([(item, old_rect, new_rect, item.rotation, item.rotation)],
+                                               description))
+        cmd = cmds[0] if len(cmds) == 1 else CompositeCommand(cmds, description)
+        if self.history is not None:
+            self.history.execute(cmd)
+        else:
+            cmd.execute()
+        self._page_images_dirty = True
+        self._mark_modified()
+        self._refresh_selection_handles()
+        self.selection_changed.emit()
+
     def _show_context_menu(self, view_pos: QPointF):
+        """右键菜单（WPS / Office 习惯：先剪切复制粘贴，再是对象相关操作）。"""
         idx, page_pos = self._to_page_coord(view_pos)
         if not self._document or idx < 0 or idx >= len(self._document.pages):
             return
         page = self._document.pages[idx]
+        if self._renderer is not None and self._renderer.extra_rotation(page):
+            return
+        if self._inline_editor:
+            self._finish_inline_edit()
 
-        menu = QMenu(self)
-        # 查找点击位置的内容项
         hit = None
         for item in reversed(page.content_items):
             if item.visible and item.contains_point(page_pos):
                 hit = item
                 break
 
-        if hit:
-            cut_act = menu.addAction("✂ 剪切")
-            copy_act = menu.addAction("📋 复制")
-            delete_act = menu.addAction("🗑 删除")
-            menu.addSeparator()
+        menu = QMenu(self)
+        acts = {}
 
-            # WPS 风格：旋转快捷菜单
-            rot_menu = menu.addMenu("🔄 旋转")
-            rot90 = rot_menu.addAction("顺时针 90°")
-            rot180 = rot_menu.addAction("180°")
-            rot270 = rot_menu.addAction("逆时针 90°")
-            rot_reset = rot_menu.addAction("重置旋转")
-            rot_menu.addSeparator()
-            rot_custom = rot_menu.addAction("自定义角度...")
+        def add(key, text, shortcut=None, enabled=True, checked=None, target=None):
+            a = (target or menu).addAction(text)
+            if shortcut:
+                a.setShortcut(QKeySequence(shortcut))
+            a.setEnabled(enabled)
+            if checked is not None:
+                a.setCheckable(True)
+                a.setChecked(checked)
+            acts[a] = key
+            return a
 
+        has_clip = bool(QApplication.clipboard().text())
+        if hit is not None:
+            if hit not in self._selection.selected_items:
+                self._selection.select(hit, add_to_selection=False)
+                self.selection_changed.emit()
+                self.update_view()
+            locked = bool(getattr(hit, "locked", False))
+            add("cut", "剪切", "Ctrl+X", not locked)
+            add("copy", "复制", "Ctrl+C")
+            add("paste", "粘贴", "Ctrl+V", has_clip)
+            add("delete", "删除", "Del", not locked)
             menu.addSeparator()
-            bring_fwd = menu.addAction("⬆ 上移一层")
-            send_back = menu.addAction("⬇ 下移一层")
-            menu.addSeparator()
-
             if isinstance(hit, TextItem):
-                edit_act = menu.addAction("✏ 编辑文本...")
-                menu.addSeparator()
-                # 对齐方式快捷菜单
-                align_menu = menu.addMenu("📐 对齐方式")
-                align_left = align_menu.addAction("⬅ 左对齐")
-                align_center = align_menu.addAction("⬌ 居中")
-                align_right = align_menu.addAction("➡ 右对齐")
-                align_justify = align_menu.addAction("↔ 两端对齐")
-                menu.addSeparator()
-                # 字体样式快捷菜单
-                style_menu = menu.addMenu("🔤 字体样式")
-                bold_act = style_menu.addAction("B 粗体")
-                bold_act.setCheckable(True)
-                italic_act = style_menu.addAction("I 斜体")
-                italic_act.setCheckable(True)
-            elif isinstance(hit, ImageItem):
-                menu.addAction("🖼 替换图片...")
-                menu.addAction("🔄 重置大小")
-            elif isinstance(hit, TableItem):
-                menu.addAction("📊 编辑单元格...")
-                menu.addAction("➕ 添加行")
-                menu.addAction("➕ 添加列")
-
-            decomposite_act = None
+                add("edit", "编辑文字", "F2", not locked)
+                fmt = menu.addMenu("字体")
+                add("bold", "加粗", "Ctrl+B", not locked, bool(hit.bold), fmt)
+                add("italic", "倾斜", "Ctrl+I", not locked, bool(hit.italic), fmt)
+                fmt.addSeparator()
+                add("size_up", "增大字号", None, not locked, None, fmt)
+                add("size_down", "减小字号", None, not locked, None, fmt)
+                al = menu.addMenu("对齐方式")
+                add("al_left", "左对齐", None, not locked, hit.alignment == TextAlignment.LEFT, al)
+                add("al_center", "居中", None, not locked, hit.alignment == TextAlignment.CENTER, al)
+                add("al_right", "右对齐", None, not locked, hit.alignment == TextAlignment.RIGHT, al)
+                add("al_justify", "两端对齐", None, not locked, hit.alignment == TextAlignment.JUSTIFY, al)
+            if isinstance(hit, AnnotationItem):
+                # 批注：编辑说明、改颜色；PDF 批注不支持任意旋转
+                add("annot_text", "编辑批注内容...", None, not locked)
+                add("annot_color", "批注颜色...", None, not locked)
+            else:
+                rot = menu.addMenu("旋转")
+                add("rot90", "顺时针旋转 90°", None, not locked, None, rot)
+                add("rot270", "逆时针旋转 90°", None, not locked, None, rot)
+                add("rot180", "旋转 180°", None, not locked, None, rot)
+                rot.addSeparator()
+                add("rot_custom", "指定角度...", None, not locked, None, rot)
+                add("rot_reset", "取消旋转", None, not locked and bool(hit.rotation), None, rot)
+            layer = menu.addMenu("排列")
+            add("front", "置于顶层", None, not locked, None, layer)
+            add("forward", "上移一层", None, not locked, None, layer)
+            add("backward", "下移一层", None, not locked, None, layer)
+            add("back", "置于底层", None, not locked, None, layer)
+            menu.addSeparator()
+            add("lock", "锁定位置", None, True, locked)
             if isinstance(hit, TextItem) and len(hit.text) > 1:
                 menu.addSeparator()
-                decomposite_act = menu.addAction("🔀 分解为单字")
-
-            action = menu.exec(self.mapToGlobal(view_pos.toPoint()))
-            if action is None:
-                return
-
-            if action == delete_act:
-                self._select_and_delete(hit, page)
-            elif action == cut_act:
-                self._select_and_cut(hit, page)
-            elif action == copy_act:
-                self._select_and_copy(hit)
-            elif action == bring_fwd:
-                self._reorder_item(page, hit, 1); hit.opacity = 1.0
-            elif action == send_back:
-                self._reorder_item(page, hit, -1); hit.opacity = 1.0
-            elif isinstance(hit, TextItem) and action == edit_act:
-                self._start_inline_edit(hit)
-            elif action == align_left and isinstance(hit, TextItem):
-                hit.alignment = TextAlignment.LEFT; hit.opacity = 1.0
-                self._page_images_dirty = True; self._mark_modified()
-            elif action == align_center and isinstance(hit, TextItem):
-                hit.alignment = TextAlignment.CENTER; hit.opacity = 1.0
-                self._page_images_dirty = True; self._mark_modified()
-            elif action == align_right and isinstance(hit, TextItem):
-                hit.alignment = TextAlignment.RIGHT; hit.opacity = 1.0
-                self._page_images_dirty = True; self._mark_modified()
-            elif action == align_justify and isinstance(hit, TextItem):
-                hit.alignment = TextAlignment.JUSTIFY; hit.opacity = 1.0
-                self._page_images_dirty = True; self._mark_modified()
-            elif isinstance(hit, TextItem) and action == bold_act:
-                hit.bold = not hit.bold; hit.opacity = 1.0
-                self._page_images_dirty = True; self._mark_modified()
-            elif isinstance(hit, TextItem) and action == italic_act:
-                hit.italic = not hit.italic; hit.opacity = 1.0
-                self._page_images_dirty = True; self._mark_modified()
-            elif action == rot90:
-                hit.rotation = (hit.rotation + 90) % 360; hit.opacity = 1.0
-                self._page_images_dirty = True
-                self._mark_modified()
-            elif action == rot180:
-                hit.rotation = (hit.rotation + 180) % 360; hit.opacity = 1.0
-                self._page_images_dirty = True
-                self._mark_modified()
-            elif action == rot270:
-                hit.rotation = (hit.rotation + 270) % 360; hit.opacity = 1.0
-                self._page_images_dirty = True
-                self._mark_modified()
-            elif action == rot_reset:
-                hit.rotation = 0.0; hit.opacity = 1.0
-                self._page_images_dirty = True
-                self._mark_modified()
-            elif action == rot_custom:
-                from PyQt6.QtWidgets import QInputDialog
-                angle, ok = QInputDialog.getDouble(
-                    self, "旋转", "角度:", hit.rotation, 0.0, 360.0, 1
-                )
-                if ok:
-                    hit.rotation = angle; hit.opacity = 1.0
-                    self._page_images_dirty = True
-                    self._mark_modified()
-            elif decomposite_act and action == decomposite_act:
-                from ..core.decomposer import PDFDecomposer
-                pi = page.content_items.index(hit)
-                PDFDecomposer.decomposite_single_element(page, pi)
-                # 分解后的新元素默认 opacity=1.0（由 TextItem 默认值保证）
-                self._page_images_dirty = True
-                self._mark_modified()
-            self.update_view()
+                add("decompose", "拆分为单个文字", None, not locked)
         else:
-            paste_act = menu.addAction("📋 粘贴")
+            add("paste", "粘贴", "Ctrl+V", has_clip)
+            add("select_all", "全选本页对象", "Ctrl+A")
             menu.addSeparator()
-            add_text = menu.addAction("📝 添加文本")
-            add_image = menu.addAction("🖼 插入图片...")
-            add_shape_menu = menu.addMenu("🔷 插入图形")
-            for shape_id, name, icon in [
-                ("rectangle", "矩形", "⬛"), ("ellipse", "椭圆", "⭕"),
-                ("line", "直线", "📏"),
-            ]:
-                add_shape_menu.addAction(f"{icon} {name}")
+            add("add_text", "在此处添加文字")
+            add("add_image", "插入图片...")
 
-            action = menu.exec(self.mapToGlobal(view_pos.toPoint()))
-            if action == add_text:
-                self._start_create_text(page_pos, idx, page)
-            elif action == add_image:
-                self._insert_image()
+        chosen = menu.exec(self.mapToGlobal(view_pos.toPoint()))
+        key = acts.get(chosen)
+        if key is None:
+            return
+
+        if key == "cut":
+            self.cut_selected()
+        elif key == "copy":
+            self.copy_selected()
+        elif key == "paste":
+            self.paste_from_clipboard()
+        elif key == "delete":
+            self.delete_selected()
+        elif key == "select_all":
+            self.select_all()
+        elif key == "add_text":
+            self._start_create_text(page_pos, idx, page)
+        elif key == "add_image":
+            self._insert_image()
+        elif key == "edit":
+            self._start_inline_edit(hit)
+        elif key == "annot_text":
+            self.edit_annotation_text(hit)
+        elif key == "annot_color":
+            color = QColorDialog.getColor(QColor.fromRgbF(*[float(c) for c in hit.color[:3]]), self, "批注颜色")
+            if color.isValid():
+                self._set_props(hit, "批注颜色", color=(color.redF(), color.greenF(), color.blueF()))
+        elif key == "bold":
+            self._set_props(hit, "加粗", bold=not hit.bold)
+        elif key == "italic":
+            self._set_props(hit, "倾斜", italic=not hit.italic)
+        elif key in ("size_up", "size_down"):
+            step = 1.0 if key == "size_up" else -1.0
+            self._set_props(hit, "字号", font_size=max(1.0, float(hit.font_size) + step))
+        elif key.startswith("al_"):
+            mapping = {"al_left": TextAlignment.LEFT, "al_center": TextAlignment.CENTER,
+                       "al_right": TextAlignment.RIGHT, "al_justify": TextAlignment.JUSTIFY}
+            self._set_props(hit, "对齐", alignment=mapping[key])
+        elif key in ("rot90", "rot180", "rot270"):
+            delta = {"rot90": 90, "rot180": 180, "rot270": 270}[key]
+            self._set_props(hit, "旋转", rotation=(float(hit.rotation) + delta) % 360)
+        elif key == "rot_reset":
+            self._set_props(hit, "旋转", rotation=0.0)
+        elif key == "rot_custom":
+            angle, ok = QInputDialog.getDouble(self, "旋转", "顺时针旋转角度（度）：",
+                                               float(hit.rotation), -360.0, 360.0, 1)
+            if ok:
+                self._set_props(hit, "旋转", rotation=angle % 360)
+        elif key in ("front", "forward", "backward", "back"):
+            self._arrange_item(page, hit, key)
+        elif key == "lock":
+            self._set_props(hit, "锁定", locked=not hit.locked)
+        elif key == "decompose":
+            from ..core.decomposer import PDFDecomposer
+            pi = page.content_items.index(hit)
+            PDFDecomposer.decomposite_single_element(page, pi)
+            self._selection.clear_selection()
+            self.selection_changed.emit()
+            self._page_images_dirty = True
+            self._mark_modified()
+        self.update_view()
+
+    def _arrange_item(self, page: Page, item: ContentItem, how: str):
+        """调整叠放次序（可撤销）。"""
+        items = page.content_items
+        if item not in items:
+            return
+        old = list(items)
+        idx = items.index(item)
+        new_idx = {"front": len(items) - 1, "back": 0,
+                   "forward": min(idx + 1, len(items) - 1), "backward": max(idx - 1, 0)}[how]
+        if new_idx == idx:
+            return
+        new = list(items)
+        new.pop(idx)
+        new.insert(new_idx, item)
+        canvas = self
+
+        class _OrderCommand:
+            description = "排列"
+
+            def execute(self):
+                page.content_items[:] = new
+                canvas._page_images_dirty = True
+
+            def redo(self):
+                self.execute()
+
+            def undo(self):
+                page.content_items[:] = old
+                canvas._page_images_dirty = True
+
+        cmd = _OrderCommand()
+        if self.history is not None:
+            self.history.execute(cmd)
+        else:
+            cmd.execute()
+        self._mark_modified()
 
     def _select_and_delete(self, item: ContentItem, page: Page):
         self._selection.select(item, add_to_selection=False)
@@ -938,27 +1676,36 @@ class CanvasWidget(QWidget):
             self.update_view()
 
     # ── 选择与拖拽 ──
+    def _begin_drag(self, handle, item, page_pos, page_idx):
+        self._drag_active = True
+        self._drag_handle = handle
+        self._drag_item = item
+        self._drag_page_index = page_idx
+        self._drag_start_page_pos = Point(page_pos.x, page_pos.y)
+        self._drag_start_rect = Rect(item.rect.x, item.rect.y, item.rect.width, item.rect.height)
+        self._drag_start_rotation = item.rotation
+        movers = [item]
+        if handle == HandleRole.MOVE:
+            movers = [it for it in self._selection.selected_items if not it.locked] or [item]
+        self._drag_group = [(it, Rect(it.rect.x, it.rect.y, it.rect.width, it.rect.height), it.rotation)
+                            for it in movers]
+        if handle == HandleRole.ROTATE:
+            c = item.rect.center
+            self._drag_rotate_center = QPointF(c.x, c.y)
+            self._drag_rotate_start_angle = self._calc_angle(page_pos, self._drag_rotate_center)
+
     def _handle_select_press(self, view_pos, page_pos, page_idx, page):
         modifiers = QApplication.keyboardModifiers()
-        shift_held = bool(modifiers & Qt.KeyboardModifier.ShiftModifier)
+        shift_held = bool(modifiers & (Qt.KeyboardModifier.ShiftModifier | Qt.KeyboardModifier.ControlModifier))
 
-        # 控制点命中测试
+        # 控制点命中测试（只对单个选中对象显示控制点）
         handle = self._selection.hit_test_handle(page_pos, self._zoom)
-        if handle is not None:
-            self._drag_active = True
-            self._drag_handle = handle
-            if self._selection.selected_items:
-                self._drag_item = self._selection.selected_items[0]
-            self._drag_start_mouse = view_pos
-            self._drag_page_index = page_idx
-            if self._drag_item:
-                self._drag_start_rect = Rect(self._drag_item.rect.x, self._drag_item.rect.y,
-                                             self._drag_item.rect.width, self._drag_item.rect.height)
-                self._drag_start_rotation = self._drag_item.rotation
-                if handle == HandleRole.ROTATE:
-                    c = self._drag_item.rect.center
-                    self._drag_rotate_center = QPointF(c.x, c.y)
-                    self._drag_rotate_start_angle = self._calc_angle(page_pos, self._drag_rotate_center)
+        if handle is not None and self._selection.selected_items:
+            item = self._selection.selected_items[0]
+            if handle == HandleRole.ROTATE and isinstance(item, (AnnotationItem, FormFieldItem)):
+                return  # PDF 批注、表单域不能任意旋转
+            if not item.locked:
+                self._begin_drag(handle, item, page_pos, page_idx)
             return
 
         # 查找内容项
@@ -968,24 +1715,29 @@ class CanvasWidget(QWidget):
                 hit = item
                 break
 
+        if isinstance(hit, FormFieldItem) and not self.form_design and not shift_held:
+            # 与 WPS / 常见阅读器一样：单击表单域就是填写；要移动表单域请打开“编辑表单域”
+            if self._selection.selected_items:
+                self._selection.clear_selection()
+                self.selection_changed.emit()
+            self.fill_field(hit, page_idx)
+            return
+
         if hit:
             if shift_held:
-                sel = self._selection.selected_items
+                sel = list(self._selection.selected_items)
                 if hit in sel:
                     sel.remove(hit)
                     self._selection.select_items(sel) if sel else self._selection.clear_selection()
-                else:
-                    self._selection.select(hit, add_to_selection=True)
+                    self.selection_changed.emit()
+                    return
+                self._selection.select(hit, add_to_selection=True)
                 self.selection_changed.emit()
             elif hit not in self._selection.selected_items:
                 self._selection.select(hit, add_to_selection=False)
                 self.selection_changed.emit()
-            self._drag_active = True
-            self._drag_handle = HandleRole.MOVE
-            self._drag_item = hit
-            self._drag_start_mouse = view_pos
-            self._drag_start_rect = hit.rect
-            self._drag_page_index = page_idx
+            if not hit.locked:
+                self._begin_drag(HandleRole.MOVE, hit, page_pos, page_idx)
             return
 
         # 框选
@@ -1000,36 +1752,30 @@ class CanvasWidget(QWidget):
     def _handle_drag_move(self, page_pos: Point):
         if not self._drag_item:
             return
-        delta_x = page_pos.x - self._drag_start_rect.x - (self._drag_start_mouse.x() / self._zoom)
-        delta_y = page_pos.y - self._drag_start_rect.y - ((self._drag_start_mouse.y() + self._scroll_y) / self._zoom)
-
-        # 简化：直接计算相对于起点的位移
-        doc_at_start = self._to_doc_coord(self._drag_start_mouse)
-        doc_y_offset = self._page_y_offset(self._drag_page_index)
-        page_start = Point(doc_at_start.x, doc_at_start.y - doc_y_offset)
-        dx = page_pos.x - page_start.x
-        dy = page_pos.y - page_start.y
+        dx = page_pos.x - self._drag_start_page_pos.x
+        dy = page_pos.y - self._drag_start_page_pos.y
 
         if self._drag_handle == HandleRole.MOVE:
-            self._drag_item.rect = Rect(
-                self._drag_start_rect.x + dx,
-                self._drag_start_rect.y + dy,
-                self._drag_start_rect.width,
-                self._drag_start_rect.height
-            )
+            for it, r0, _ in self._drag_group:
+                it.rect = Rect(r0.x + dx, r0.y + dy, r0.width, r0.height)
         elif self._drag_handle in (HandleRole.RESIZE_TOP_LEFT, HandleRole.RESIZE_TOP,
                                    HandleRole.RESIZE_TOP_RIGHT, HandleRole.RESIZE_RIGHT,
                                    HandleRole.RESIZE_BOTTOM_RIGHT, HandleRole.RESIZE_BOTTOM,
                                    HandleRole.RESIZE_BOTTOM_LEFT, HandleRole.RESIZE_LEFT):
-            self._resize_item(dx, dy)
+            keep_ratio = bool(QApplication.keyboardModifiers() & Qt.KeyboardModifier.ShiftModifier) \
+                or isinstance(self._drag_item, ImageItem)
+            self._resize_item(dx, dy, keep_ratio)
         elif self._drag_handle == HandleRole.ROTATE:
-            # 使用绝对旋转：基础角度 + 当前鼠标角度 - 起始鼠标角度
             current_angle = self._calc_angle(page_pos, self._drag_rotate_center)
-            delta = current_angle - self._drag_rotate_start_angle
-            self._drag_item.rotation = (self._drag_start_rotation + delta) % 360
+            angle = (self._drag_start_rotation + current_angle - self._drag_rotate_start_angle) % 360
+            # 按住 Shift 以 15° 为步进（与 Office 相同）
+            if QApplication.keyboardModifiers() & Qt.KeyboardModifier.ShiftModifier:
+                angle = round(angle / 15.0) * 15.0 % 360
+            self._drag_item.rotation = angle
+        self._refresh_selection_handles()
         self._page_images_dirty = True
 
-    def _resize_item(self, dx, dy):
+    def _resize_item(self, dx, dy, keep_ratio: bool = False):
         rect = self._drag_start_rect
         handle = self._drag_handle
         x, y, w, h = rect.x, rect.y, rect.width, rect.height
@@ -1051,30 +1797,35 @@ class CanvasWidget(QWidget):
             x, w = x + dx, w - dx
         else:
             return
-        if w < 5: w = 5
-        if h < 5: h = 5
+        corner = handle in (HandleRole.RESIZE_TOP_LEFT, HandleRole.RESIZE_TOP_RIGHT,
+                            HandleRole.RESIZE_BOTTOM_LEFT, HandleRole.RESIZE_BOTTOM_RIGHT)
+        if keep_ratio and corner and rect.width > 0 and rect.height > 0:
+            ratio = rect.width / rect.height
+            if abs(w / max(h, 1e-6)) > ratio:
+                w = h * ratio
+            else:
+                h = w / ratio
+            # 固定对角
+            if handle in (HandleRole.RESIZE_TOP_LEFT, HandleRole.RESIZE_BOTTOM_LEFT):
+                x = rect.x + rect.width - w
+            if handle in (HandleRole.RESIZE_TOP_LEFT, HandleRole.RESIZE_TOP_RIGHT):
+                y = rect.y + rect.height - h
+        w = max(w, 5)
+        h = max(h, 5)
         self._drag_item.rect = Rect(x, y, w, h)
 
     def _handle_drag_release(self):
-        if not self._drag_item or not self.history:
+        if not self._drag_item:
             return
-        if self._drag_handle == HandleRole.MOVE and self._drag_start_rect != self._drag_item.rect:
-            from ..core.operators import MoveContentCommand
-            dx = self._drag_item.rect.x - self._drag_start_rect.x
-            dy = self._drag_item.rect.y - self._drag_start_rect.y
-            self._drag_item.rect = self._drag_start_rect
-            self.history.execute(MoveContentCommand(self._drag_item, Point(dx, dy)))
-            self._mark_modified()
-        elif self._drag_handle is not None and self._drag_handle != HandleRole.MOVE:
-            if self._drag_start_rect != self._drag_item.rect:
-                from ..core.operators import ResizeContentCommand
-                old = self._drag_start_rect
-                self._drag_item.rect = old
-                self.history.execute(ResizeContentCommand(self._drag_item,
-                    (self._drag_item.rect.width, self._drag_item.rect.height), "top-left"))
-                self._mark_modified()
+        changes = []
+        for it, r0, rot0 in self._drag_group:
+            r1 = Rect(it.rect.x, it.rect.y, it.rect.width, it.rect.height)
+            changes.append((it, r0, r1, rot0, it.rotation))
+        names = {HandleRole.MOVE: "移动", HandleRole.ROTATE: "旋转"}
+        self._commit_geometry(changes, names.get(self._drag_handle, "调整大小"))
         self._drag_item = None
         self._drag_handle = None
+        self._drag_group = []
 
     def _finish_box_selection(self):
         page = self._document.pages[self._box_page_index] if self._document and 0 <= self._box_page_index < len(self._document.pages) else None
@@ -1120,8 +1871,8 @@ class CanvasWidget(QWidget):
         if fitz_page is None:
             return
 
-        # 渲染高分辨率截图区域
-        capture_zoom = max(2.0, self._zoom)  # 至少2x以保证清晰度
+        # 渲染高分辨率截图区域（至少 300 DPI）
+        capture_zoom = max(300.0 / 72.0, self._zoom * max(1.0, float(self.devicePixelRatioF())))
         try:
             mat = fitz.Matrix(capture_zoom, capture_zoom)
             pix = fitz_page.get_pixmap(
@@ -1161,6 +1912,174 @@ class CanvasWidget(QWidget):
         except Exception as e:
             logger.error(f"截图捕获失败: {e}")
 
+    # ── 框选翻译 ──
+    def activate_translate_mode(self):
+        self._current_mode = "translate"
+        self.setCursor(Qt.CursorShape.CrossCursor)
+
+    def _capture_rect(self) -> Optional[Tuple[float, float, float, float]]:
+        x1 = min(self._capture_start.x, self._capture_end.x)
+        y1 = min(self._capture_start.y, self._capture_end.y)
+        x2 = max(self._capture_start.x, self._capture_end.x)
+        y2 = max(self._capture_start.y, self._capture_end.y)
+        if x2 - x1 < 3 or y2 - y1 < 3:
+            return None
+        return x1, y1, x2, y2
+
+    def _page_rect_to_global(self, page_idx: int, x1, y1, x2, y2) -> QRect:
+        ox, oy = self._page_origin_view(page_idx)
+        vx = ox + x1 * self._zoom
+        vy = oy + y1 * self._zoom
+        tl = self.mapToGlobal(QPointF(vx, vy).toPoint())
+        return QRect(tl.x(), tl.y(), int((x2 - x1) * self._zoom), int((y2 - y1) * self._zoom))
+
+    def _finish_translate_capture(self):
+        """框选翻译：直接读出 PDF 里这块区域的文字；扫描件没有文字时交给识字。"""
+        if not self._document:
+            return
+        r = self._capture_rect()
+        if r is None:
+            return
+        x1, y1, x2, y2 = r
+        page = self._document.pages[self._capture_page_index]
+        from ..core.fitz_saver import page_for_display
+        from ..core import edit_tracking as et
+        clip = fitz.Rect(x1, y1, x2, y2)
+        text = ""
+        fpage = page_for_display(page)
+        if fpage is not None:
+            try:
+                text = page_text_in(fpage, clip)
+            except Exception:
+                logger.debug("读取区域文字失败", exc_info=True)
+        # 新加的、改过的文字不在原页面里，单独补上
+        extra = []
+        for it in page.content_items:
+            if isinstance(it, TextItem) and it.visible and it.text and \
+                    (not et.is_original(it) or et.is_dirty(it)):
+                ir = it.rect
+                if ir.x < x2 and ir.x + ir.width > x1 and ir.y < y2 and ir.y + ir.height > y1:
+                    extra.append((ir.y, ir.x, it.text))
+        if extra:
+            extra.sort()
+            text = (text.rstrip("\n") + "\n" + "\n".join(t for _, _, t in extra)).strip("\n")
+        png = None
+        if not text.strip() and fpage is not None:
+            try:
+                pix = fpage.get_pixmap(matrix=fitz.Matrix(300 / 72, 300 / 72), clip=clip, alpha=False)
+                png = pix.tobytes("png")
+            except Exception:
+                logger.debug("渲染区域失败", exc_info=True)
+        if not text.strip() and png is None:
+            return
+        self.translate_requested.emit(text if text.strip() else None, png,
+                                      self._page_rect_to_global(self._capture_page_index, x1, y1, x2, y2))
+
+    # ── 格式刷 ──
+    _PAINTER_CURSOR = None
+
+    def _painter_cursor(self):
+        if CanvasWidget._PAINTER_CURSOR is None:
+            from .ribbon import load_icon
+            icon = load_icon("format_painter")
+            pm = icon.pixmap(24, 24) if not icon.isNull() else None
+            CanvasWidget._PAINTER_CURSOR = QCursor(pm, 4, 20) if pm is not None and not pm.isNull() \
+                else QCursor(Qt.CursorShape.PointingHandCursor)
+        return CanvasWidget._PAINTER_CURSOR
+
+    def start_format_painter(self, sticky: bool = False) -> bool:
+        """吸取选中文字的格式。sticky=True 时可以连续刷多处，按 Esc 结束。"""
+        self._finish_inline_edit()
+        src = next((it for it in self._selection.selected_items if isinstance(it, TextItem)), None)
+        if src is None:
+            return False
+        style = (src.font_name, bool(src.bold), bool(src.italic))
+        keep_original = src.source_font is not None and src.source_style == style
+        self._format_source = dict(
+            font_name=src.font_name,
+            font_size=float(src.font_size),
+            font_color=tuple(src.font_color),
+            bold=bool(src.bold),
+            italic=bool(src.italic),
+            # 关键：连同原 PDF 嵌入字体一起刷过去，显示和保存都用同一套字形
+            source_font=src.source_font if keep_original else None,
+            source_style=style if keep_original else None,
+        )
+        self._format_source_item = src
+        self._format_sticky = sticky
+        self._current_mode = "format_painter"
+        self.setCursor(self._painter_cursor())
+        return True
+
+    def stop_format_painter(self):
+        self._format_source = None
+        self._format_source_item = None
+        if self._current_mode == "format_painter":
+            self._current_mode = "select"
+            self.setCursor(Qt.CursorShape.ArrowCursor)
+        self.format_painter_finished.emit()
+        self.update_view()
+
+    def _apply_format(self, items) -> Tuple[int, int]:
+        """把吸取的格式刷到文字上。返回 (刷了几处, 其中原字体缺字、只能用相近字体的几处)。"""
+        from ..core import source_fonts
+        if not self._format_source:
+            return 0, 0
+        done = missing = 0
+        for it in items:
+            if not isinstance(it, TextItem) or it.locked or it is getattr(self, "_format_source_item", None):
+                continue
+            self._set_props(it, "格式刷", **self._format_source)
+            done += 1
+            if self._format_source.get("source_font") is not None and source_fonts.usable_font(it) is None:
+                missing += 1
+        if done:
+            self._page_images_dirty = True
+            self.update_view()
+        return done, missing
+
+    def _report_format(self, done: int, missing: int):
+        if self.main_window is None:
+            return
+        if not done:
+            msg = "这里没有文字可以刷"
+        elif missing:
+            msg = (f"已刷 {done} 处；其中 {missing} 处里有原字体没有的字，"
+                   f"电脑上也没装这种字体，这几处暂用相近字体")
+        else:
+            msg = f"已刷 {done} 处" + ("，字体与原文一致" if self._format_source.get("source_font") else "")
+        self.main_window.statusBar().showMessage(msg, 6000)
+
+    def _format_painter_press(self, page_pos: Point, page_idx: int, page):
+        hit = None
+        for item in reversed(page.content_items):
+            if isinstance(item, TextItem) and item.visible and item.contains_point(page_pos):
+                hit = item
+                break
+        if hit is None:
+            # 空白处按下：拖出一个框，框里的文字都刷上
+            self._start_capture(page_pos, page_idx)
+            return
+        done, missing = self._apply_format([hit])
+        self._report_format(done, missing)
+        if not self._format_sticky:
+            self.stop_format_painter()
+
+    def _finish_format_box(self):
+        r = self._capture_rect()
+        if r is None or not self._document:
+            return
+        x1, y1, x2, y2 = r
+        page = self._document.pages[self._capture_page_index]
+        targets = [it for it in page.content_items
+                   if isinstance(it, TextItem) and it.visible
+                   and it.rect.x < x2 and it.rect.x + it.rect.width > x1
+                   and it.rect.y < y2 and it.rect.y + it.rect.height > y1]
+        done, missing = self._apply_format(targets)
+        self._report_format(done, missing)
+        if not self._format_sticky:
+            self.stop_format_painter()
+
     def _draw_capture_overlay(self, painter: QPainter):
         """绘制截图区域选择框。"""
         if not self._capturing:
@@ -1173,20 +2092,19 @@ class CanvasWidget(QWidget):
         if w < 1 and h < 1:
             return
 
-        page_y = self._page_y_offset(self._capture_page_index)
         painter.save()
-        pw = self._page_dims(self._document.pages[self._capture_page_index])[0]
-        px = self._page_x_offset(pw)
-        painter.translate(px, page_y * self._zoom - self._scroll_y)
+        painter.translate(*self._page_origin_view(self._capture_page_index))
         painter.scale(self._zoom, self._zoom)
 
-        # 红色虚线框（区别于蓝色框选）
-        pen = QPen(QColor(220, 50, 50, 200), 1.5, Qt.PenStyle.DashLine)
+        # 截图：红色虚线框；翻译：蓝色；格式刷：绿色；裁剪：橙色
+        base = {"translate": QColor(31, 95, 191), "format_painter": QColor(40, 150, 80),
+                "crop": QColor(230, 120, 20)}.get(self._current_mode, QColor(220, 50, 50))
+        pen = QPen(QColor(base.red(), base.green(), base.blue(), 200), 1.5, Qt.PenStyle.DashLine)
         painter.setPen(pen)
-        painter.setBrush(QColor(220, 50, 50, 25))
+        painter.setBrush(QColor(base.red(), base.green(), base.blue(), 25))
         painter.drawRect(QRectF(x1, y1, w, h))
         # 显示尺寸提示
-        painter.setPen(QPen(QColor(220, 50, 50)))
+        painter.setPen(QPen(base))
         painter.setFont(QFont("Arial", 9))
         painter.drawText(QRectF(x1, y1 - 15, 200, 15),
                          Qt.AlignmentFlag.AlignLeft,
@@ -1199,20 +2117,26 @@ class CanvasWidget(QWidget):
 
     # ── 编辑操作 ──
     def delete_selected(self):
-        items = self._selection.selected_items
-        page = self.current_page
-        if not items or not page:
+        """删除选中对象（可撤销，可跨页）。"""
+        items = [it for it in self._selection.selected_items if not it.locked]
+        if not items or not self._document:
             return
+        from ..core.operators import DeleteContentCommand, CompositeCommand
+        cmds = []
         for item in items:
-            if isinstance(item, TextItem) and self.text_editor:
-                self.text_editor.delete_text(page, item)
-            elif isinstance(item, ImageItem) and self.image_editor:
-                self.image_editor.delete_image(page, item)
-            elif isinstance(item, ShapeItem) and self.shape_editor:
-                self.shape_editor.delete_shape(page, item)
-            elif isinstance(item, FormulaItem) and self.formula_editor:
-                self.formula_editor.delete_formula(page, item)
+            for page in self._document.pages:
+                if item in page.content_items:
+                    cmds.append(DeleteContentCommand(page, item))
+                    break
+        if not cmds:
+            return
+        cmd = cmds[0] if len(cmds) == 1 else CompositeCommand(cmds, "删除")
+        if self.history is not None:
+            self.history.execute(cmd)
+        else:
+            cmd.execute()
         self._selection.clear_selection()
+        self.selection_changed.emit()
         self._page_images_dirty = True
         self._mark_modified()
         self.update_view()
@@ -1248,6 +2172,7 @@ class CanvasWidget(QWidget):
             clip_data = json.loads(text)
             if not isinstance(clip_data, list):
                 return
+            pasted = []
             for data in clip_data:
                 item_type = data.get("type", "")
                 if item_type == "TextItem":
@@ -1260,10 +2185,24 @@ class CanvasWidget(QWidget):
                     item = FormulaItem.from_dict(data)
                 else:
                     continue
+                # 原文件里的对象平时透明（由背景显示），粘贴出来的副本要设为可见
+                if item.opacity < 0.01:
+                    item.opacity = 1.0
                 # 偏移位置避免重叠
                 item.rect = Rect(item.rect.x + 20, item.rect.y + 20,
                                  item.rect.width, item.rect.height)
-                page.add_item(item)
+                pasted.append(item)
+            if not pasted:
+                return
+            from ..core.operators import AddContentCommand, CompositeCommand
+            cmds = [AddContentCommand(page, it) for it in pasted]
+            cmd = CompositeCommand(cmds, "粘贴")
+            if self.history is not None:
+                self.history.execute(cmd)
+            else:
+                cmd.execute()
+            self._selection.select_items(pasted)
+            self.selection_changed.emit()
             self._page_images_dirty = True
             self._mark_modified()
             self.update_view()
@@ -1273,31 +2212,36 @@ class CanvasWidget(QWidget):
     def select_all(self):
         page = self.current_page
         if page:
-            self._selection.select_items(page.content_items)
+            self._selection.select_items([it for it in page.content_items if it.visible])
+            self.selection_changed.emit()
             self.update_view()
 
     def insert_image_at_center(self, image_path: str):
         page = self.current_page
         if not page or not self.image_editor:
             return
-        mbox = page.media_box or (0, 0, 595.28, 841.89)
-        pw, ph = mbox[2] - mbox[0], mbox[3] - mbox[1]
+        # 放在页面可见区域（裁剪过的页面为裁剪框）的中间
+        bx0, by0, bx1, by1 = pgeo.display_box(page)
+        pw, ph = bx1 - bx0, by1 - by0
         from ..io_utils.image_io import get_image_size
         iw, ih = get_image_size(image_path)
         scale = min(pw * 0.3 / max(iw, 1), ph * 0.3 / max(ih, 1), 1.0)
-        rect = Rect((pw - iw * scale) / 2, (ph - ih * scale) / 2, iw * scale, ih * scale)
+        rect = Rect(bx0 + (pw - iw * scale) / 2, by0 + (ph - ih * scale) / 2, iw * scale, ih * scale)
         self.image_editor.add_image(page, image_path, rect)
         self._page_images_dirty = True
         self._mark_modified()
         self.update_view()
 
     def _start_create_text(self, page_pos, page_idx, page):
+        """文本工具：在点击处新建文本框并直接进入编辑（不再插入“文本”占位字）。"""
         if not self.text_editor or not page:
             return
-        self.text_editor.add_text(page, "文本", Rect(page_pos.x, page_pos.y, 120, 24))
+        item = self.text_editor.add_text(page, "", Rect(page_pos.x, page_pos.y, 120, 16),
+                                         font_name="SimSun", font_size=12.0)
         self._page_images_dirty = True
         self._mark_modified()
         self.update_view()
+        self._start_inline_edit(item, is_new=True)
 
     def _insert_image(self):
         from PyQt6.QtWidgets import QFileDialog
@@ -1321,13 +2265,605 @@ class CanvasWidget(QWidget):
 
     def _edit_text_item(self, item: TextItem):
         new_text, ok = QInputDialog.getMultiLineText(self, "编辑文本", "内容:", item.text)
-        if ok and new_text and new_text != item.text and self.text_editor:
-            self.text_editor.set_text(item, new_text)
-            self._update_text_item_rect(item)
-            self._page_images_dirty = True
-            self._mark_modified()
+        if ok and new_text and new_text != item.text:
+            self._set_props(item, "编辑文字", text=new_text)
             self.update_view()
 
     def _mark_modified(self):
         if self._document:
             self._document.modified = True
+
+    # ── 批注工具（高亮 / 下划线 / 删除线 / 注释 / 画笔 / 图形） ──
+    def set_annotation_mode(self, mode: Optional[str]):
+        """切换到某个批注工具（ANNOT_MODES 里的名字）；传 None 退回选择。"""
+        self._annot_drag = None
+        if self._inline_editor is not None:
+            self._finish_inline_edit()
+        if mode in ANNOT_MODES:
+            self._current_mode = mode
+            if self._selection.selected_items:
+                self._selection.clear_selection()
+                self.selection_changed.emit()
+        elif self._current_mode in ANNOT_MODES:
+            self._current_mode = "select"
+        self.setCursor(Qt.CursorShape.ArrowCursor)
+        self.update_view()
+
+    def annot_color(self, mode: str) -> tuple:
+        return tuple(self.annot_colors.get(mode, (0.9, 0.2, 0.2)))
+
+    def _annot_engine(self):
+        from ..core.annotations import AnnotationEngine
+        return AnnotationEngine(self._document, self.history if self.history is not None else CommandHistory())
+
+    def _view_to_page(self, view_pos: QPointF, page_idx: int) -> Point:
+        """视口坐标 → 指定页面的页面坐标（拖动越过页面边界时仍按起始页计算）。"""
+        vx, vy = self._page_origin_view(page_idx)
+        return Point((view_pos.x() - vx) / self._zoom, (view_pos.y() - vy) / self._zoom)
+
+    def _annot_press(self, page_pos: Point, page_idx: int, page):
+        mode = self._current_mode
+        kind = ANNOT_MODES[mode]
+        if kind == AnnotationType.NOTE:
+            self._place_note(page_pos, page)
+            return
+        drag = {"mode": mode, "kind": kind, "page": page_idx, "start": page_pos,
+                "end": page_pos, "points": [page_pos], "rects": []}
+        if kind in TEXT_MARKUP_TYPES:
+            drag["chars"] = self._annot_text_chars(page)
+        self._annot_drag = drag
+
+    def _annot_move(self, view_pos: QPointF):
+        import math
+        d = self._annot_drag
+        if d is None or not self._document:
+            return
+        p = self._view_to_page(view_pos, d["page"])
+        kind = d["kind"]
+        s = d["start"]
+        shift = bool(QApplication.keyboardModifiers() & Qt.KeyboardModifier.ShiftModifier)
+        if shift and kind in (AnnotationType.RECTANGLE, AnnotationType.ELLIPSE):
+            # Shift：正方形 / 正圆
+            side = max(abs(p.x - s.x), abs(p.y - s.y))
+            p = Point(s.x + (side if p.x >= s.x else -side), s.y + (side if p.y >= s.y else -side))
+        elif shift and kind in (AnnotationType.LINE, AnnotationType.ARROW):
+            # Shift：按 45° 吸附
+            length = math.hypot(p.x - s.x, p.y - s.y)
+            ang = round(math.atan2(p.y - s.y, p.x - s.x) / (math.pi / 4)) * (math.pi / 4)
+            p = Point(s.x + length * math.cos(ang), s.y + length * math.sin(ang))
+        d["end"] = p
+        if kind == AnnotationType.FREEHAND:
+            last = d["points"][-1]
+            if (abs(p.x - last.x) + abs(p.y - last.y)) * self._zoom >= 1.5:
+                d["points"].append(p)
+        elif kind in TEXT_MARKUP_TYPES:
+            d["rects"] = self._markup_line_rects(d)
+        self.update()
+
+    def _annot_release(self):
+        import math
+        d = self._annot_drag
+        self._annot_drag = None
+        if d is None or not self._document or not (0 <= d["page"] < len(self._document.pages)):
+            return
+        page = self._document.pages[d["page"]]
+        kind = d["kind"]
+        color = self.annot_color(d["mode"])
+        eng = self._annot_engine()
+        s, e = d["start"], d["end"]
+        item = None
+        if kind in TEXT_MARKUP_TYPES:
+            if abs(e.x - s.x) + abs(e.y - s.y) < 2:
+                return
+            item = eng.add_text_markup(page, kind, self._markup_line_rects(d), color)
+            if item is None and self.main_window is not None:
+                self.main_window.statusBar().showMessage("这里没有选到文字", 3000)
+        elif kind == AnnotationType.FREEHAND:
+            pts = list(d["points"])
+            if pts[-1] is not e:
+                pts.append(e)
+            item = eng.add_freehand_page_points(page, pts, color=color, line_width=self.annot_line_width)
+        elif kind in (AnnotationType.RECTANGLE, AnnotationType.ELLIPSE):
+            if abs(e.x - s.x) < 3 or abs(e.y - s.y) < 3:
+                return
+            item = eng.add_shape(page, kind, s, e, color=color, line_width=self.annot_line_width)
+        elif kind in (AnnotationType.LINE, AnnotationType.ARROW):
+            if math.hypot(e.x - s.x, e.y - s.y) < 3:
+                return
+            item = eng.add_shape(page, kind, s, e, color=color, line_width=self.annot_line_width)
+        if item is not None:
+            self._page_images_dirty = True
+            self._mark_modified()
+
+    def _place_note(self, page_pos: Point, page):
+        """注释工具：在点击处放一个便签，并输入内容。"""
+        text, ok = QInputDialog.getMultiLineText(self, "添加注释", "注释内容：", "")
+        if not ok:
+            return
+        size = 20.0
+        rect = Rect(page_pos.x - size / 2, page_pos.y - size / 2, size, size)
+        self._annot_engine().add_note(page, rect, text, color=self.annot_color("annot_note"))
+        self._page_images_dirty = True
+        self._mark_modified()
+        self.update_view()
+
+    def edit_annotation_text(self, item: AnnotationItem):
+        """编辑批注的说明文字（便签的内容，或高亮等附带的说明）。可撤销。"""
+        label = "注释内容：" if item.annotation_type == AnnotationType.NOTE else "批注说明："
+        text, ok = QInputDialog.getMultiLineText(self, "批注内容", label, item.note_text or "")
+        if ok and text != (item.note_text or ""):
+            self._set_props(item, "编辑批注内容", note_text=text)
+            self.update_view()
+
+    def selected_annotations(self) -> List[AnnotationItem]:
+        return [it for it in self._selection.selected_items if isinstance(it, AnnotationItem)]
+
+    def delete_annotations(self, scope: str = "selected") -> int:
+        """删除批注。scope: selected（选中的）/ page（当前页全部）/ all（全部页面）。可撤销。"""
+        if not self._document:
+            return 0
+        targets = []
+        if scope == "selected":
+            for it in self.selected_annotations():
+                if it.locked:
+                    continue
+                for page in self._document.pages:
+                    if it in page.content_items:
+                        targets.append((page, it))
+                        break
+        else:
+            pages = [self.current_page] if scope == "page" else list(self._document.pages)
+            for page in pages:
+                if page is None:
+                    continue
+                targets.extend((page, it) for it in page.content_items
+                               if isinstance(it, AnnotationItem) and not it.locked)
+        n = self._annot_engine().delete_annotations(targets)
+        if n:
+            removed = {id(it) for _, it in targets}
+            keep = [it for it in self._selection.selected_items if id(it) not in removed]
+            if keep:
+                self._selection.select_items(keep)
+            else:
+                self._selection.clear_selection()
+            self.selection_changed.emit()
+            self._page_images_dirty = True
+            self._mark_modified()
+            self.update_view()
+        return n
+
+    def apply_annotation_style(self, **props) -> int:
+        """把颜色 / 线宽应用到选中的批注上（一步撤销）。返回改动的条数。"""
+        items = [it for it in self.selected_annotations() if not it.locked]
+        if "line_width" in props:
+            items = [it for it in items if it.annotation_type in _ANNOT_WIDTH_TYPES]
+        n = self._annot_engine().set_props(items, "批注样式", **props)
+        if n:
+            self._page_images_dirty = True
+            self._mark_modified()
+            self.selection_changed.emit()
+            self.update_view()
+        return n
+
+    def _annot_text_chars(self, page) -> list:
+        """页面文字的字符框，按阅读顺序：[(行号, x0, y0, x1, y1, 字符), ...]。
+        用原 PDF 的文字层（已抹掉改过的原文），再补上新加 / 改过的文字。"""
+        from ..core.fitz_saver import page_for_display
+        from ..core import edit_tracking as et
+        chars = []
+        line_no = 0
+        fpage = page_for_display(page)
+        if fpage is not None:
+            try:
+                raw = page_text_dict(fpage, raw=True)
+            except Exception:
+                logger.debug("读取文字层失败", exc_info=True)
+                raw = {}
+            for block in raw.get("blocks", []):
+                if block.get("type") != 0:
+                    continue
+                for line in block.get("lines", []):
+                    for span in line.get("spans", []):
+                        for ch in span.get("chars", []):
+                            x0, y0, x1, y1 = ch.get("bbox", (0, 0, 0, 0))
+                            if x1 - x0 <= 0 or y1 - y0 <= 0:
+                                continue
+                            chars.append((line_no, x0, y0, x1, y1, ch.get("c", "")))
+                    line_no += 1
+        for it in page.content_items:
+            if not (isinstance(it, TextItem) and it.visible and it.text and not it.rotation):
+                continue
+            if et.is_original(it) and not et.is_dirty(it):
+                continue
+            lines = it.text.split("\n")
+            longest = max(len(ln) for ln in lines) or 1
+            cw = it.rect.width / longest
+            lh = it.rect.height / max(1, len(lines))
+            for i, ln in enumerate(lines):
+                y0 = it.rect.y + i * lh
+                for j, c in enumerate(ln):
+                    x0 = it.rect.x + j * cw
+                    chars.append((line_no, x0, y0, x0 + cw, y0 + lh, c))
+                line_no += 1
+        return chars
+
+    @staticmethod
+    def _markup_line_rects(drag: dict) -> List[Rect]:
+        """把拖动范围换成每一行文字的矩形。
+
+        起点和终点都落在文字行上时，像选文字一样从起点的字选到终点的字（可跨行）；
+        否则选中拖出的框里的字；一个字也没有时，直接用拖出的框。"""
+        chars = drag.get("chars") or []
+        s, e = drag["start"], drag["end"]
+
+        def hit(p):
+            best, best_d = None, 1e9
+            for i, c in enumerate(chars):
+                if c[2] <= p.y <= c[4]:
+                    dist = 0.0 if c[1] <= p.x <= c[3] else min(abs(p.x - c[1]), abs(p.x - c[3]))
+                    if dist < best_d:
+                        best, best_d = i, dist
+                        if dist == 0.0:
+                            break
+            # 拖到行尾以外、行首左侧的空白里，仍算这一行的末字 / 首字
+            return best if best_d <= 200 else None
+
+        selected = []
+        si, ei = hit(s), hit(e)
+        if si is not None and ei is not None:
+            if si > ei:
+                si, ei, s, e = ei, si, e, s
+            if si < ei:
+                c = chars[si]
+                if s.x > (c[1] + c[3]) / 2 and c[0] == chars[si + 1][0]:
+                    si += 1
+                c = chars[ei]
+                if e.x < (c[1] + c[3]) / 2 and c[0] == chars[ei - 1][0]:
+                    ei -= 1
+            selected = chars[si:ei + 1]
+        else:
+            x0, x1 = sorted((s.x, e.x))
+            y0, y1 = sorted((s.y, e.y))
+            selected = [c for c in chars
+                        if x0 <= (c[1] + c[3]) / 2 <= x1 and y0 <= (c[2] + c[4]) / 2 <= y1]
+
+        rects: List[Rect] = []
+        if selected:
+            groups: Dict[int, list] = {}
+            order = []
+            for c in selected:
+                if c[0] not in groups:
+                    groups[c[0]] = []
+                    order.append(c[0])
+                groups[c[0]].append(c)
+            for ln in order:
+                g = groups[ln]
+                # 去掉行首行尾的空格
+                while g and not g[0][5].strip():
+                    g = g[1:]
+                while g and not g[-1][5].strip():
+                    g = g[:-1]
+                if not g:
+                    continue
+                x0 = min(c[1] for c in g)
+                y0 = min(c[2] for c in g)
+                x1 = max(c[3] for c in g)
+                y1 = max(c[4] for c in g)
+                rects.append(Rect(x0, y0, x1 - x0, y1 - y0))
+        if not rects:
+            x0, x1 = sorted((s.x, e.x))
+            y0, y1 = sorted((s.y, e.y))
+            if x1 - x0 >= 3 and y1 - y0 >= 3:
+                rects.append(Rect(x0, y0, x1 - x0, y1 - y0))
+        return rects
+
+    def _draw_annot_preview(self, painter: QPainter):
+        """拖动批注工具时的实时预览。"""
+        d = self._annot_drag
+        if d is None or not self._document or not (0 <= d["page"] < len(self._document.pages)):
+            return
+        from PyQt6.QtGui import QPolygonF
+        from ..rendering.page_renderer import draw_arrow_head
+        idx = d["page"]
+        painter.save()
+        painter.translate(*self._page_origin_view(idx))
+        painter.scale(self._zoom, self._zoom)
+        color = QColor.fromRgbF(*[max(0.0, min(1.0, float(c))) for c in self.annot_color(d["mode"])])
+        kind = d["kind"]
+        s, e = d["start"], d["end"]
+        lw = max(0.5, float(self.annot_line_width))
+        pen = QPen(QBrush(color), lw, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap,
+                   Qt.PenJoinStyle.RoundJoin)
+        if kind in TEXT_MARKUP_TYPES:
+            for r in d.get("rects") or []:
+                if kind == AnnotationType.HIGHLIGHT:
+                    fill = QColor(color)
+                    fill.setAlphaF(0.45)
+                    painter.fillRect(QRectF(r.x, r.y, r.width, r.height), fill)
+                else:
+                    t = max(0.6, r.height / 14.0)
+                    painter.setPen(QPen(QBrush(color), t))
+                    y = r.y + r.height - t if kind == AnnotationType.UNDERLINE else r.y + r.height * 0.55
+                    painter.drawLine(QPointF(r.x, y), QPointF(r.x + r.width, y))
+        elif kind == AnnotationType.FREEHAND:
+            painter.setPen(pen)
+            pts = [QPointF(p.x, p.y) for p in d["points"]] + [QPointF(e.x, e.y)]
+            painter.drawPolyline(QPolygonF(pts))
+        elif kind in (AnnotationType.RECTANGLE, AnnotationType.ELLIPSE):
+            painter.setPen(pen)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            r = QRectF(min(s.x, e.x), min(s.y, e.y), abs(e.x - s.x), abs(e.y - s.y))
+            if kind == AnnotationType.RECTANGLE:
+                painter.drawRect(r)
+            else:
+                painter.drawEllipse(r)
+        elif kind in (AnnotationType.LINE, AnnotationType.ARROW):
+            painter.setPen(pen)
+            p0, p1 = QPointF(s.x, s.y), QPointF(e.x, e.y)
+            painter.drawLine(p0, p1)
+            if kind == AnnotationType.ARROW:
+                draw_arrow_head(painter, p0, p1, max(6.0, lw * 4))
+        painter.restore()
+
+    # ── 签名 / 表单：放置 ──
+    def set_place_mode(self, mode: Optional[str], sign_png: Optional[bytes] = None):
+        """进入放置模式：放手写签名（SIGN_PLACE_MODE）或新表单域（FORM_TOOL_MODES）；None 回到选择。"""
+        self._place_drag = None
+        self._sign_hover = None
+        if self._inline_editor is not None or self._fill_editor is not None:
+            self._finish_inline_edit()
+        if mode in PLACE_MODES:
+            if mode == SIGN_PLACE_MODE:
+                img = QImage()
+                if not sign_png or not img.loadFromData(sign_png) or img.isNull():
+                    return False
+                self._sign_png = sign_png
+                self._sign_image = img
+            self._current_mode = mode
+            if self._selection.selected_items:
+                self._selection.clear_selection()
+                self.selection_changed.emit()
+            self.setCursor(Qt.CursorShape.CrossCursor)
+        else:
+            if self._current_mode in PLACE_MODES:
+                self._current_mode = "select"
+            self._sign_png = None
+            self._sign_image = None
+            self.setCursor(Qt.CursorShape.ArrowCursor)
+        self.update_view()
+        return True
+
+    def _form_editor(self):
+        from ..core.form_editor import FormEditor
+        return FormEditor(self._document, self.history if self.history is not None else CommandHistory())
+
+    def _place_rect(self, drag: dict, mode: str) -> Optional[Rect]:
+        """拖出的框（太小就当单击）→ 要放的外框（页面坐标）。"""
+        from ..core import form_data
+        s, e = drag["start"], drag["end"]
+        moved = abs(e.x - s.x) * self._zoom >= 4 or abs(e.y - s.y) * self._zoom >= 4
+        box = (s.x, s.y, e.x, e.y) if moved else None
+        if mode == SIGN_PLACE_MODE:
+            from ..core.signature_store import place_rect
+            img = self._sign_image
+            if img is None or img.isNull():
+                return None
+            x, y, w, h = place_rect(img.width(), img.height(), s.x, s.y, box)
+        else:
+            x, y, w, h = form_data.default_rect(FORM_TOOL_MODES[mode], s.x, s.y, box)
+        return Rect(x, y, w, h)
+
+    def _finish_place(self):
+        d = self._place_drag
+        self._place_drag = None
+        mode = self._current_mode
+        if d is None or mode not in PLACE_MODES or not self._document \
+                or not (0 <= d["page"] < len(self._document.pages)):
+            return
+        page = self._document.pages[d["page"]]
+        rect = self._place_rect(d, mode)
+        if rect is None:
+            return
+        item = None
+        if mode == SIGN_PLACE_MODE:
+            if self.image_editor is None or not self._sign_png:
+                return
+            # 手写签名作为一张透明背景图片放到页面上（可移动、缩放，保存时写进页面内容）
+            item = self.image_editor.add_image(page, self._sign_png, rect, keep_aspect_ratio=True)
+            item.name = "签名"
+            item.custom_data = dict(item.custom_data or {}, signature=True)
+            msg = "已放置签名，可拖动调整位置和大小"
+        else:
+            ftype = FORM_TOOL_MODES[mode]
+            item = self._form_editor().add_form_field(page, ftype, rect)
+            msg = f"已添加{item.name}“{item.field_name}”，可在右侧属性里改名称、选项"
+        self._page_images_dirty = True
+        self._mark_modified()
+        self.set_place_mode(None)
+        if item is not None:
+            self._selection.select(item, add_to_selection=False)
+            self.selection_changed.emit()
+        if self.main_window is not None:
+            self.main_window.statusBar().showMessage(msg, 5000)
+        self.place_finished.emit()
+
+    def _draw_place_preview(self, painter: QPainter):
+        """放签名 / 表单域时的预览：拖动中的框，或跟着鼠标的签名虚影。"""
+        mode = self._current_mode
+        if mode not in PLACE_MODES or not self._document:
+            return
+        if self._place_drag is not None:
+            idx = self._place_drag["page"]
+            rect = self._place_rect(self._place_drag, mode)
+        elif mode == SIGN_PLACE_MODE and self._sign_hover is not None:
+            idx, pos = self._sign_hover
+            rect = self._place_rect({"start": pos, "end": pos}, mode)
+        else:
+            return
+        if rect is None or not (0 <= idx < len(self._document.pages)):
+            return
+        painter.save()
+        painter.translate(*self._page_origin_view(idx))
+        painter.scale(self._zoom, self._zoom)
+        r = QRectF(rect.x, rect.y, rect.width, rect.height)
+        if mode == SIGN_PLACE_MODE and self._sign_image is not None:
+            painter.setOpacity(0.6)
+            painter.drawImage(r, self._sign_image)
+            painter.setOpacity(1.0)
+        pen = QPen(QColor(0, 120, 215), 1.2 / self._zoom, Qt.PenStyle.DashLine)
+        painter.setPen(pen)
+        painter.setBrush(QColor(0, 120, 215, 20) if mode != SIGN_PLACE_MODE else Qt.BrushStyle.NoBrush)
+        painter.drawRect(r)
+        painter.restore()
+
+    # ── 表单：填写 ──
+    def set_form_design(self, on: bool):
+        """编辑表单域（设计）开关。打开时表单域可以选中、移动、改属性；关闭时单击即填写。"""
+        self.form_design = bool(on)
+        if not on:
+            keep = [it for it in self._selection.selected_items if not isinstance(it, FormFieldItem)]
+            if len(keep) != len(self._selection.selected_items):
+                if keep:
+                    self._selection.select_items(keep)
+                else:
+                    self._selection.clear_selection()
+                self.selection_changed.emit()
+        self.update_view()
+
+    def _after_form_change(self):
+        self._page_images_dirty = True
+        self._mark_modified()
+        self.update_view()
+
+    def fill_field(self, item: FormFieldItem, page_idx: int):
+        """单击表单域：文本框打开输入框，复选框 / 单选按钮切换，下拉列表弹出选项。"""
+        status = self.main_window.statusBar() if self.main_window is not None else None
+        if item.read_only:
+            if status is not None:
+                status.showMessage("这个表单域是只读的，不能填写", 3000)
+            return
+        ftype = item.field_type
+        if ftype in ("checkbox", "radio"):
+            if self._form_editor().toggle(item):
+                self._after_form_change()
+        elif ftype == "text":
+            self._start_fill_edit(item, page_idx)
+        elif ftype in ("combobox", "listbox"):
+            self._show_choice_menu(item, page_idx)
+        elif status is not None:
+            if ftype == "signature":
+                status.showMessage("这是数字签名域（需要证书），本软件不做数字签名；"
+                                   "可以用“签名”在这里放一个手写签名", 6000)
+            else:
+                status.showMessage("按钮类表单域不能在这里使用", 3000)
+
+    def _field_view_rect(self, item: FormFieldItem, page_idx: int) -> QRectF:
+        vx, vy = self._page_origin_view(page_idx)
+        r = item.rect
+        return QRectF(vx + r.x * self._zoom, vy + r.y * self._zoom,
+                      r.width * self._zoom, r.height * self._zoom)
+
+    def _start_fill_edit(self, item: FormFieldItem, page_idx: int):
+        self._close_fill_editor()
+        self._ensure_visible(item, page_idx)
+        vr = self._field_view_rect(item, page_idx)
+        size_pt = float(item.font_size or 0) or max(6.0, min(12.0, item.rect.height * 0.62))
+        font = QFont()
+        font.setPixelSize(max(8, int(round(size_pt * self._zoom))))
+        value = "" if item.default_value is None else str(item.default_value)
+        if item.multiline:
+            editor = FieldTextEdit(self)
+            editor.setPlainText(value)
+            editor.committed.connect(lambda: self._commit_fill(False))
+            editor.cancelled.connect(self._close_fill_editor)
+            editor.resize(max(40, int(vr.width())), max(24, int(vr.height())))
+        else:
+            editor = FieldLineEdit(self)
+            editor.setText(value)
+            editor.committed.connect(self._commit_fill)
+            editor.cancelled.connect(self._close_fill_editor)
+            editor.setGeometry(int(vr.x()), int(vr.y()), max(40, int(vr.width())), max(18, int(vr.height())))
+        editor.setFont(font)
+        editor.setStyleSheet("border:1px solid #2b79d8;background:rgba(255,255,255,0.98);padding:0 2px;")
+        editor.move(int(vr.x()), int(vr.y()))
+        self._fill_editor = editor
+        self._fill_item = item
+        editor.show()
+        editor.setFocus()
+        if isinstance(editor, FieldLineEdit):
+            editor.selectAll()
+        if self.main_window is not None:
+            name = item.field_name or "文本框"
+            self.main_window.statusBar().showMessage(
+                f"填写“{name}”：Enter 确认，Tab 跳到下一个，Esc 取消", 5000)
+
+    def _ensure_visible(self, item: FormFieldItem, page_idx: int):
+        vr = self._field_view_rect(item, page_idx)
+        if vr.top() < 0 or vr.bottom() > self._view_h():
+            self._scroll_y += vr.top() - self._view_h() / 3
+            self.update_view()
+
+    def _close_fill_editor(self):
+        editor = self._fill_editor
+        self._fill_editor = None
+        self._fill_item = None
+        if editor is not None:
+            editor.hide()
+            editor.deleteLater()
+            self.setFocus()
+
+    def _commit_fill(self, go_next: bool = False):
+        editor, item = self._fill_editor, self._fill_item
+        if editor is None or item is None:
+            return
+        text = editor.toPlainText() if isinstance(editor, FieldTextEdit) else editor.text()
+        self._close_fill_editor()
+        if self._document is not None and self._form_editor().fill(item, text):
+            self._after_form_change()
+        if go_next:
+            nxt = self._next_field(item)
+            if nxt is not None:
+                QTimer.singleShot(0, lambda: self.fill_field(*nxt))
+
+    def _next_field(self, item: FormFieldItem):
+        """按页面顺序（从上到下、从左到右）找下一个可以填写的文本 / 选择类表单域。"""
+        if not self._document:
+            return None
+        order = []
+        for pi, page in enumerate(self._document.pages):
+            fields = [it for it in page.content_items if isinstance(it, FormFieldItem)
+                      and it.visible and not it.read_only
+                      and it.field_type in ("text", "combobox", "listbox", "checkbox", "radio")]
+            fields.sort(key=lambda f: (round(f.rect.y / 4), f.rect.x))
+            order.extend((f, pi) for f in fields)
+        for i, (f, _pi) in enumerate(order):
+            if f is item:
+                for f2, pi2 in order[i + 1:]:
+                    if f2.field_type in ("text", "combobox", "listbox"):
+                        return f2, pi2
+                return None
+        return None
+
+    def _show_choice_menu(self, item: FormFieldItem, page_idx: int):
+        options = list(item.options or [])
+        menu = QMenu(self)
+        current = "" if item.default_value is None else str(item.default_value)
+        if not options:
+            act = menu.addAction("（没有选项，请在“编辑表单域”里添加）")
+            act.setEnabled(False)
+        for opt in options:
+            act = menu.addAction(opt)
+            act.setCheckable(True)
+            act.setChecked(opt == current)
+            act.setData(opt)
+        if current:
+            menu.addSeparator()
+            act = menu.addAction("清空")
+            act.setData("")
+        vr = self._field_view_rect(item, page_idx)
+        menu.setMinimumWidth(max(80, int(vr.width())))
+        chosen = menu.exec(self.mapToGlobal(QPointF(vr.left(), vr.bottom()).toPoint()))
+        if chosen is None or chosen.data() is None:
+            return
+        if self._form_editor().fill(item, str(chosen.data())):
+            self._after_form_change()

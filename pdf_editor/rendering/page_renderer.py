@@ -12,6 +12,7 @@ from PyQt6.QtGui import (
     QPainter,
     QColor,
     QFont,
+    QFontDatabase,
     QPen,
     QBrush,
     QPixmap,
@@ -35,8 +36,51 @@ from ..core.content_items import (
 from ..core.page import Page
 from ..utils.geometry import Rect, Point
 from ..io_utils.mupdf_utils import suppress_mupdf_errors
+from ..core import edit_tracking as et
+from ..core.fitz_saver import page_for_display
+from ..core import source_fonts
+from ..core.page_geometry import display_box
+
+# 已注册到 Qt 的原嵌入字体：字体标识 → 字体族名（None 表示 Qt 读不了）
+_qt_families: dict = {}
+
+
+def _qt_family_for(item) -> Tuple[Optional[str], bool]:
+    """改过的原文优先用原字体显示，与保存结果一致。
+    返回 (字体族名, 是否原文件嵌入字体)；嵌入字体自带粗细，不能再叠加粗体。"""
+    choice = source_fonts.usable_font(item)
+    if choice is None:
+        return None, False
+    if choice.qt_family:
+        return choice.qt_family, False
+    if choice.key not in _qt_families:
+        family = None
+        try:
+            fid = QFontDatabase.addApplicationFontFromData(choice.buffer)
+            if fid >= 0:
+                fams = QFontDatabase.applicationFontFamilies(fid)
+                family = fams[0] if fams else None
+        except Exception:
+            family = None
+        _qt_families[choice.key] = family
+    family = _qt_families[choice.key]
+    return family, family is not None
 
 logger = logging.getLogger(__name__)
+
+
+def _item_extent(item) -> Tuple[float, float, float, float]:
+    """内容项在页面上实际占的范围（按 rotation 绕中心旋转后的外接矩形）。"""
+    import math
+    r = item.rect
+    rot = float(getattr(item, "rotation", 0) or 0) % 360
+    if rot < 0.01:
+        return (r.x, r.y, r.x + r.width, r.y + r.height)
+    cx, cy = r.x + r.width / 2, r.y + r.height / 2
+    a = math.radians(rot)
+    hw = (abs(r.width * math.cos(a)) + abs(r.height * math.sin(a))) / 2
+    hh = (abs(r.width * math.sin(a)) + abs(r.height * math.cos(a))) / 2
+    return (cx - hw, cy - hh, cx + hw, cy + hh)
 
 
 class PageRenderer:
@@ -55,8 +99,12 @@ class PageRenderer:
         # 文本覆盖层开启，编辑修改立即可见，背景文字确保WPS一致显示
         self.draw_text_overlay: bool = True
         self.draw_image_overlay: bool = True
+        # 是否给每个可编辑对象画虚线框（WPS 默认不画，只在选中时显示）
+        self.show_item_bounds: bool = False
         # 跟踪渲染原点偏移（当内容项超出 media_box 时）
         self._page_origin: tuple = (0.0, 0.0)
+        # 高亮显示表单域（WPS 式：可填写的区域加浅色底，必填的加红框）
+        self.highlight_form_fields: bool = True
 
     def render_page(self, page: Page, zoom: float = 1.0,
                     mode: Optional[str] = None) -> QImage:
@@ -65,20 +113,53 @@ class PageRenderer:
         确保没有任何内容被裁切。同时将实际渲染尺寸存入 page._render_size。
         """
         actual_mode = mode or self.render_mode
-        if actual_mode == "edit" and self.show_original_bg:
+        # 未改动的原始内容只在 PDF 背景里显示（不再画成覆盖层），
+        # 所以编辑和预览都必须带上背景，否则页面会显示成空白。
+        if actual_mode in ("edit", "preview"):
             actual_mode = "edit_with_bg"
+        img = self._render_unrotated(page, zoom, actual_mode)
+        return self._apply_page_rotation(page, img)
 
-        media_box = page.media_box or (0, 0, 595.28, 841.89)
-        mb_x0, mb_y0 = media_box[0], media_box[1]
-        mb_x1, mb_y1 = media_box[2], media_box[3]
+    @staticmethod
+    def extra_rotation(page: Page) -> int:
+        """用户在编辑器里额外旋转的角度（PDF 原有的 /Rotate 已由 PyMuPDF 渲染处理）。"""
+        fp = getattr(page, "_fitz_page", None)
+        base = 0
+        if fp is not None:
+            try:
+                base = int(fp.rotation)
+            except Exception:
+                base = 0
+        return (int(getattr(page, "rotation", 0) or 0) - base) % 360
 
-        if page.content_items:
-            min_x = min(mb_x0, min(it.rect.x for it in page.content_items if it.visible))
-            min_y = min(mb_y0, min(it.rect.y for it in page.content_items if it.visible))
-            max_x = max(mb_x1, max(it.rect.x + it.rect.width for it in page.content_items if it.visible))
-            max_y = max(mb_y1, max(it.rect.y + it.rect.height for it in page.content_items if it.visible))
-        else:
-            min_x, min_y, max_x, max_y = mb_x0, mb_y0, mb_x1, mb_y1
+    def _apply_page_rotation(self, page: Page, img: QImage) -> QImage:
+        rot = self.extra_rotation(page)
+        if not rot or img is None or img.isNull():
+            return img
+        out = img.transformed(QTransform().rotate(rot), Qt.TransformationMode.SmoothTransformation)
+        w, h = getattr(page, "_render_size", (img.width(), img.height()))
+        if rot in (90, 270):
+            page._render_size = (h, w)
+        return out
+
+    def _render_unrotated(self, page: Page, zoom: float, actual_mode: str) -> QImage:
+
+        # 页面区域：原 PDF 页面按 PyMuPDF 的页面范围（已含原 CropBox 和 /Rotate），
+        # 新建页按 media_box；在编辑器里裁剪过的页面只显示裁剪框内的部分。
+        mb_x0, mb_y0, mb_x1, mb_y1 = display_box(page)
+        cropped = bool(getattr(page, "view_crop", None))
+
+        min_x, min_y, max_x, max_y = mb_x0, mb_y0, mb_x1, mb_y1
+        if not cropped:
+            # 新加的 / 改过的内容拖到页面外时扩大画布，方便拖回来；
+            # 未改动的原始内容超出页面的部分在阅读器里本来就看不到，不扩大画布。
+            # （裁剪过的页面：裁剪框以外的内容保存后也看不到，显示时一并裁掉）
+            for it in page.content_items:
+                if not et.needs_overlay(it):
+                    continue
+                x0, y0, x1, y1 = _item_extent(it)
+                min_x, min_y = min(min_x, x0), min(min_y, y0)
+                max_x, max_y = max(max_x, x1), max(max_y, y1)
 
         self._page_origin = (min_x, min_y)
         width_pt = max_x - min_x
@@ -106,6 +187,8 @@ class PageRenderer:
         try:
             # 将内容绘制偏移到渲染区域内
             self._draw_content_items(painter, page.content_items, zoom)
+            if self.highlight_form_fields:
+                self._draw_form_highlights(painter, page.content_items, zoom)
             # 仅绘制可见覆盖层项的边界（opacity>0.5），透明项不画虚线框
             self._draw_item_bounds(painter, page.content_items, zoom)
         finally:
@@ -127,22 +210,18 @@ class PageRenderer:
         base = QImage(width, height, QImage.Format.Format_ARGB32_Premultiplied)
         base.fill(Qt.GlobalColor.white)
 
-        fitz_page = getattr(page, "_fitz_page", None)
+        # 有被改动的原始内容时，背景使用“已抹掉改动区域”的页面，避免新旧内容重影
+        fitz_page = page_for_display(page)
         if fitz_page is None:
             logger.debug("没有可用的 fitz.Page，将渲染空白背景 + 内容覆盖层")
             return base
 
         try:
+            box = display_box(page)
             with suppress_mupdf_errors():
                 mat = fitz.Matrix(zoom, zoom)
-                # 渲染完整 MediaBox 区域
-                if page.media_box:
-                    clip = fitz.Rect(
-                        page.media_box[0], page.media_box[1],
-                        page.media_box[2], page.media_box[3]
-                    )
-                else:
-                    clip = None
+                # 渲染页面区域（裁剪过的页面只渲染裁剪框）
+                clip = fitz.Rect(*box)
                 pix = fitz_page.get_pixmap(matrix=mat, alpha=False, clip=clip)
 
             # 转换为 QImage
@@ -158,8 +237,7 @@ class PageRenderer:
             # fitz 渲染使用 media_box 原点；扩展画布从 (ox, oy) 开始
             ox, oy = getattr(self, '_page_origin', (0.0, 0.0))
             # 偏移 = media_box原点 - 扩展画布原点；media_box 通常为 (0,0)
-            mb_ox = page.media_box[0] if page.media_box else 0.0
-            mb_oy = page.media_box[1] if page.media_box else 0.0
+            mb_ox, mb_oy = box[0], box[1]
             offset_x = int((mb_ox - ox) * zoom)
             offset_y = int((mb_oy - oy) * zoom)
 
@@ -186,10 +264,10 @@ class PageRenderer:
         painter.setPen(pen)
         painter.setBrush(Qt.BrushStyle.NoBrush)
         ox, oy = getattr(self, '_page_origin', (0.0, 0.0))
+        if not self.show_item_bounds:
+            return
         for item in items:
-            if not item.visible:
-                continue
-            if item.opacity < 0.5:  # 透明项不画边界
+            if not et.needs_overlay(item):
                 continue
             rect = item.rect
             x = (rect.x - ox) * zoom
@@ -216,9 +294,8 @@ class PageRenderer:
         解析项的 opacity=0（由 fitz 背景渲染），跳过不绘制；
         编辑/新增项的 opacity>0，正常绘制覆盖在 PDF 背景之上。"""
         for item in items:
-            if not item.visible:
-                continue
-            if item.opacity < 0.01:  # 近乎透明：由 fitz 背景渲染，跳过绘制
+            # 未修改的原始内容由 PDF 背景显示；改过的和新增的才需要画
+            if not et.needs_overlay(item):
                 continue
             painter.save()
             try:
@@ -263,54 +340,51 @@ class PageRenderer:
         painter.translate(-w / 2, -h / 2)
 
         # 设置透明度
-        if item.opacity < 1.0:
-            painter.setOpacity(item.opacity)
+        opacity = et.effective_opacity(item)
+        if opacity < 1.0:
+            painter.setOpacity(opacity)
 
     def _draw_text_item(
         self, painter: QPainter, item: TextItem, zoom: float
     ) -> None:
-        """绘制文本项 — WPS风格：编辑项先绘制白色底块覆盖原文，再绘新文字。"""
-        w = item.rect.width * zoom
-        h = item.rect.height * zoom
-
-        # 最小可读字号：等效 6pt，确保低缩放也能看清
-        font_size_px = max(6, int(item.font_size * zoom))
-        font = QFont(item.font_name, font_size_px)
-        font.setBold(item.bold)
-        font.setItalic(item.italic)
+        """绘制文本项。原文位置已在背景中抹掉，这里直接画新文字，不再垫白块。
+        字号按 1/10 精度缩放，避免整数像素取整导致的字宽偏差。"""
+        if not item.text:
+            return
+        scale = 10.0
+        family, embedded = _qt_family_for(item)
+        font = QFont(family or item.font_name)
+        font.setPixelSize(max(1, int(round(item.font_size * scale))))
+        if not embedded:
+            # 原嵌入字体自带粗细/斜体，不能再叠加
+            font.setBold(item.bold)
+            font.setItalic(item.italic)
         font.setStyleStrategy(QFont.StyleStrategy.PreferAntialias)
-        painter.setFont(font)
-
-        # 测量实际渲染宽度
-        fm = painter.fontMetrics()
-        qt_w = fm.horizontalAdvance(item.text) + 8
-        qt_h = fm.height() + 4
-        render_w = max(w, qt_w)
-        render_h = max(h, qt_h)
-
-        # ── WPS 风格：先绘白色底块覆盖原文 ──
-        # 当 item.opacity>0.5 说明是用户编辑/新增项，需要盖住 PDF 原文
-        if item.opacity > 0.5:
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(Qt.GlobalColor.white)
-            painter.drawRect(QRectF(-2, -1, render_w + 4, render_h + 2))
 
         r, g, b = item.font_color
+        painter.save()
+        painter.scale(zoom / scale, zoom / scale)
+        painter.setFont(font)
         painter.setPen(QPen(QColor.fromRgbF(r, g, b)))
         painter.setBrush(Qt.BrushStyle.NoBrush)
 
-        # 对齐方式
-        if item.alignment.name == "CENTER":
-            align = Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextSingleLine
-        elif item.alignment.name == "RIGHT":
-            align = (Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
-                    | Qt.TextFlag.TextSingleLine)
+        name = getattr(item.alignment, "name", "LEFT")
+        if name == "CENTER":
+            h_align = Qt.AlignmentFlag.AlignHCenter
+        elif name == "RIGHT":
+            h_align = Qt.AlignmentFlag.AlignRight
+        elif name == "JUSTIFY":
+            h_align = Qt.AlignmentFlag.AlignJustify
         else:
-            align = (Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
-                    | Qt.TextFlag.TextSingleLine)
+            h_align = Qt.AlignmentFlag.AlignLeft
 
-        rectf = QRectF(0, 0, render_w, render_h)
-        painter.drawText(rectf, align, item.text)
+        fm = painter.fontMetrics()
+        lines = item.text.split("\n")
+        text_w = max(fm.horizontalAdvance(ln) for ln in lines)
+        w = max(item.rect.width * scale, text_w)
+        h = max(item.rect.height * scale, fm.height() * len(lines))
+        painter.drawText(QRectF(0, 0, w, h), h_align | Qt.AlignmentFlag.AlignTop, item.text)
+        painter.restore()
 
     def _draw_image_item(
         self, painter: QPainter, item: ImageItem, zoom: float
@@ -412,56 +486,42 @@ class PageRenderer:
     def _draw_annotation_item(
         self, painter: QPainter, item: AnnotationItem, zoom: float
     ) -> None:
-        """绘制注释覆盖。"""
-        w = item.rect.width * zoom
-        h = item.rect.height * zoom
-        rectf = QRectF(0, 0, w, h)
-
-        if item.annotation_type == AnnotationType.HIGHLIGHT:
-            r, g, b = item.color
-            painter.fillRect(rectf, QColor.fromRgbF(r, g, b, item.opacity))
-        elif item.annotation_type == AnnotationType.UNDERLINE:
-            pen = QPen(QColor.fromRgbF(*item.color))
-            pen.setWidthF(2 * zoom)
-            painter.setPen(pen)
-            painter.drawLine(QPointF(0, h), QPointF(w, h))
-        elif item.annotation_type == AnnotationType.STRIKEOUT:
-            pen = QPen(QColor.fromRgbF(*item.color))
-            pen.setWidthF(2 * zoom)
-            painter.setPen(pen)
-            painter.drawLine(QPointF(0, h / 2), QPointF(w, h / 2))
-        elif item.annotation_type == AnnotationType.NOTE:
-            # 便签图标
-            painter.setBrush(QColor.fromRgbF(*item.color, 0.8))
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.drawRect(rectf)
-            if item.note_text:
-                painter.setPen(QPen(Qt.GlobalColor.black))
-                painter.drawText(rectf, Qt.AlignmentFlag.AlignCenter, item.note_text[:20])
-        elif item.annotation_type == AnnotationType.FREEHAND:
-            pen = QPen(QColor.fromRgbF(*item.color))
-            pen.setWidthF(2 * zoom)
-            painter.setPen(pen)
-            pts = [QPointF(p.x * zoom, p.y * zoom) for p in item.freehand_points]
-            if len(pts) >= 2:
-                # 用折线近似
-                for i in range(len(pts) - 1):
-                    painter.drawLine(pts[i], pts[i + 1])
+        """绘制批注（坐标原点已在批注外框左上角）。外观尽量与保存后 PDF 阅读器里一致。"""
+        draw_annotation(painter, item, zoom)
 
     def _draw_form_field_item(
         self, painter: QPainter, item: FormFieldItem, zoom: float
     ) -> None:
-        """绘制表单域占位符。"""
-        w = item.rect.width * zoom
-        h = item.rect.height * zoom
-        rectf = QRectF(0, 0, w, h)
-        pen = QPen(QColor(100, 100, 100))
-        pen.setStyle(Qt.PenStyle.DashLine)
-        painter.setPen(pen)
-        painter.setBrush(QColor(255, 255, 255, 100))
-        painter.drawRect(rectf)
-        painter.setPen(QPen(Qt.GlobalColor.black))
-        painter.drawText(rectf, Qt.AlignmentFlag.AlignCenter, f"[{item.field_type}]")
+        """画新加的或改过的表单域（坐标原点已在域的左上角）。外观接近保存后阅读器里的样子。"""
+        draw_form_field(painter, item, zoom)
+
+    def _draw_form_highlights(
+        self, painter: QPainter, items: List[ContentItem], zoom: float
+    ) -> None:
+        """高亮显示表单域：浅蓝色底；必填的域加红色边框。"""
+        fill = QColor(204, 215, 255, 90)
+        for item in items:
+            if not isinstance(item, FormFieldItem) or not item.visible:
+                continue
+            if item.field_type in ("signature", "button"):
+                continue
+            painter.save()
+            try:
+                self._apply_item_transform(painter, item, zoom)
+                painter.setOpacity(1.0)
+                r = QRectF(0, 0, item.rect.width * zoom, item.rect.height * zoom)
+                if item.field_type == "radio":
+                    painter.setPen(Qt.PenStyle.NoPen)
+                    painter.setBrush(fill)
+                    painter.drawEllipse(r)
+                else:
+                    painter.fillRect(r, fill)
+                if item.required:
+                    painter.setPen(QPen(QColor(220, 40, 40), max(1.0, zoom * 0.8)))
+                    painter.setBrush(Qt.BrushStyle.NoBrush)
+                    painter.drawRect(r.adjusted(0.5, 0.5, -0.5, -0.5))
+            finally:
+                painter.restore()
 
     def _draw_link_item(
         self, painter: QPainter, item: LinkItem, zoom: float
@@ -534,6 +594,37 @@ class PageRenderer:
             path.closeSubpath()
         return path
 
+    def render_item_png(self, item: ContentItem, scale: float = 3.0) -> Optional[bytes]:
+        """把单个内容项画成透明背景的 PNG（不含旋转），供保存时兜底使用。"""
+        w = max(1, int(item.rect.width * scale))
+        h = max(1, int(item.rect.height * scale))
+        img = QImage(w, h, QImage.Format.Format_ARGB32_Premultiplied)
+        img.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(img)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
+        try:
+            opacity = et.effective_opacity(item)
+            if opacity < 1.0:
+                painter.setOpacity(opacity)
+            if isinstance(item, TextItem):
+                self._draw_text_item(painter, item, scale)
+            elif isinstance(item, ImageItem):
+                self._draw_image_item(painter, item, scale)
+            elif isinstance(item, ShapeItem):
+                self._draw_shape_item(painter, item, scale)
+            elif isinstance(item, FormulaItem):
+                self._draw_formula_item(painter, item, scale)
+            elif isinstance(item, AnnotationItem):
+                self._draw_annotation_item(painter, item, scale)
+            elif isinstance(item, TableItem):
+                self._draw_table_item(painter, item, scale)
+            else:
+                return None
+        finally:
+            painter.end()
+        return self._qimage_to_png_bytes(img)
+
     @staticmethod
     def _load_image_pixmap(item: ImageItem) -> QPixmap:
         """从 ImageItem 加载 QPixmap，支持路径或字节。"""
@@ -555,3 +646,194 @@ class PageRenderer:
         buffer.open(QIODevice.OpenModeFlag.WriteOnly)
         qimg.save(buffer, "PNG")
         return buffer.data().data()  # 返回 bytes
+
+# ----------------------------------------------------------------------
+# 批注外观（画布和保存兜底共用）
+# ----------------------------------------------------------------------
+def _qcolor(rgb, alpha: float = 1.0) -> QColor:
+    try:
+        r, g, b = [max(0.0, min(1.0, float(c))) for c in rgb[:3]]
+    except Exception:
+        r, g, b = 1.0, 0.9, 0.2
+    return QColor.fromRgbF(r, g, b, alpha)
+
+
+def draw_annotation(painter: QPainter, item: AnnotationItem, zoom: float) -> None:
+    """在 painter 当前坐标系（原点 = 批注外框左上角，1pt = zoom 像素）里画出批注。"""
+    from PyQt6.QtGui import QPainterPath, QPolygonF
+    t = item.annotation_type
+    color = _qcolor(item.color)
+    width_pt = max(0.3, float(getattr(item, "line_width", 1.5) or 1.5))
+    w = item.rect.width * zoom
+    h = item.rect.height * zoom
+
+    if t == AnnotationType.HIGHLIGHT:
+        # 与 PDF 阅读器一致：正片叠底，不会盖住文字
+        painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Multiply)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(color)
+        for q in item.local_quads():
+            painter.drawRect(QRectF(q.x * zoom, q.y * zoom, q.width * zoom, q.height * zoom))
+        painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
+    elif t in (AnnotationType.UNDERLINE, AnnotationType.STRIKEOUT):
+        for q in item.local_quads():
+            thick = max(0.6, q.height / 14.0) * zoom
+            pen = QPen(color)
+            pen.setWidthF(max(1.0, thick))
+            painter.setPen(pen)
+            if t == AnnotationType.UNDERLINE:
+                y = (q.y + q.height) * zoom - thick
+            else:
+                y = (q.y + q.height * 0.55) * zoom
+            painter.drawLine(QPointF(q.x * zoom, y), QPointF((q.x + q.width) * zoom, y))
+    elif t == AnnotationType.NOTE:
+        # 便签图标：带折角的小方块 + 几道横线
+        size = min(w, h)
+        x0 = (w - size) / 2
+        y0 = (h - size) / 2
+        fold = size * 0.28
+        path = QPainterPath()
+        path.moveTo(x0, y0)
+        path.lineTo(x0 + size - fold, y0)
+        path.lineTo(x0 + size, y0 + fold)
+        path.lineTo(x0 + size, y0 + size)
+        path.lineTo(x0, y0 + size)
+        path.closeSubpath()
+        painter.setBrush(color)
+        painter.setPen(QPen(color.darker(160), max(1.0, 0.8 * zoom)))
+        painter.drawPath(path)
+        painter.setPen(QPen(color.darker(220), max(1.0, 0.8 * zoom)))
+        for i in range(3):
+            ly = y0 + size * (0.38 + i * 0.18)
+            painter.drawLine(QPointF(x0 + size * 0.2, ly), QPointF(x0 + size * 0.8, ly))
+    elif t == AnnotationType.FREEHAND:
+        pen = QPen(QBrush(color), max(1.0, width_pt * zoom), Qt.PenStyle.SolidLine,
+                   Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+        painter.setPen(pen)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        for stroke in item.local_strokes():
+            if len(stroke) >= 2:
+                painter.drawPolyline(QPolygonF([QPointF(p.x * zoom, p.y * zoom) for p in stroke]))
+    elif t in (AnnotationType.RECTANGLE, AnnotationType.ELLIPSE):
+        lw = width_pt * zoom
+        painter.setPen(QPen(QBrush(color), max(1.0, lw)))
+        if item.fill_color:
+            painter.setBrush(_qcolor(item.fill_color))
+        else:
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+        r = QRectF(lw / 2, lw / 2, max(1.0, w - lw), max(1.0, h - lw))
+        if t == AnnotationType.RECTANGLE:
+            painter.drawRect(r)
+        else:
+            painter.drawEllipse(r)
+    elif t in (AnnotationType.LINE, AnnotationType.ARROW):
+        strokes = item.local_strokes()
+        if not strokes or len(strokes[0]) < 2:
+            return
+        p0 = QPointF(strokes[0][0].x * zoom, strokes[0][0].y * zoom)
+        p1 = QPointF(strokes[0][-1].x * zoom, strokes[0][-1].y * zoom)
+        pen = QPen(QBrush(color), max(1.0, width_pt * zoom), Qt.PenStyle.SolidLine,
+                   Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+        painter.setPen(pen)
+        painter.drawLine(p0, p1)
+        if t == AnnotationType.ARROW:
+            draw_arrow_head(painter, p0, p1, max(6.0, width_pt * 4) * zoom)
+
+
+def draw_form_field(painter: QPainter, item: FormFieldItem, zoom: float) -> None:
+    """在 painter 当前坐标系（原点 = 域外框左上角，1pt = zoom 像素）里画表单域。"""
+    from PyQt6.QtGui import QPainterPath
+    from ..core import form_data
+    w = item.rect.width * zoom
+    h = item.rect.height * zoom
+    r = QRectF(0, 0, w, h)
+    border = QPen(QColor(110, 110, 110), max(1.0, zoom * 0.75))
+    ftype = item.field_type
+    if ftype in ("signature", "button"):
+        painter.setPen(QPen(QColor(120, 120, 120), 1, Qt.PenStyle.DashLine))
+        painter.setBrush(QColor(255, 255, 255, 120))
+        painter.drawRect(r)
+        painter.setPen(QColor(90, 90, 90))
+        painter.drawText(r, Qt.AlignmentFlag.AlignCenter,
+                         form_data.TYPE_LABELS.get(ftype, ftype))
+        return
+    if ftype == "radio":
+        side = min(w, h)
+        c = QRectF((w - side) / 2, (h - side) / 2, side, side)
+        painter.setPen(border)
+        painter.setBrush(QColor(255, 255, 255))
+        painter.drawEllipse(c.adjusted(0.5, 0.5, -0.5, -0.5))
+        if form_data.is_checked(item):
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(30, 30, 30))
+            d = side * 0.26
+            painter.drawEllipse(c.adjusted(d, d, -d, -d))
+        return
+    painter.setPen(border)
+    painter.setBrush(QColor(255, 255, 255))
+    painter.drawRect(r.adjusted(0.5, 0.5, -0.5, -0.5))
+    if ftype == "checkbox":
+        if form_data.is_checked(item):
+            path = QPainterPath()
+            path.moveTo(w * 0.2, h * 0.52)
+            path.lineTo(w * 0.42, h * 0.75)
+            path.lineTo(w * 0.8, h * 0.25)
+            pen = QPen(QColor(30, 30, 30), max(1.2, min(w, h) * 0.12),
+                       Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+            painter.setPen(pen)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawPath(path)
+        return
+    size_pt = float(item.font_size or 0) or max(6.0, min(12.0, item.rect.height * 0.62))
+    font = QFont()
+    font.setPixelSize(max(1, int(round(size_pt * zoom))))
+    painter.setFont(font)
+    painter.setPen(QColor(0, 0, 0))
+    pad = 2.0 * zoom
+    value = "" if item.default_value is None else str(item.default_value)
+    if ftype == "listbox":
+        line_h = size_pt * 1.25 * zoom
+        y = pad * 0.5
+        for opt in item.options or []:
+            if y + line_h > h + 0.5:
+                break
+            row = QRectF(0, y, w, line_h)
+            if opt == value:
+                painter.fillRect(row.adjusted(1, 0, -1, 0), QColor(153, 193, 241))
+            painter.drawText(row.adjusted(pad, 0, -pad, 0),
+                             int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft), opt)
+            y += line_h
+        return
+    text_rect = r.adjusted(pad, 0, -pad, 0)
+    if ftype == "combobox":
+        aw = min(h, w * 0.3)
+        text_rect.setRight(w - aw - pad)
+        painter.save()
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(90, 90, 90))
+        cx, cy, a = w - aw / 2, h / 2, aw * 0.18
+        from PyQt6.QtGui import QPolygonF
+        painter.drawPolygon(QPolygonF([QPointF(cx - a, cy - a * 0.5), QPointF(cx + a, cy - a * 0.5),
+                                       QPointF(cx, cy + a * 0.6)]))
+        painter.restore()
+    if not value:
+        return
+    if ftype == "text" and item.multiline:
+        flags = int(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft) | int(Qt.TextFlag.TextWordWrap)
+        painter.drawText(text_rect.adjusted(0, pad * 0.5, 0, 0), flags, value)
+    else:
+        fm = painter.fontMetrics()
+        shown = fm.elidedText(value.replace("\n", " "), Qt.TextElideMode.ElideRight, int(text_rect.width()))
+        painter.drawText(text_rect, int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft), shown)
+
+
+def draw_arrow_head(painter: QPainter, p0: QPointF, p1: QPointF, length: float) -> None:
+    """在 p1 处画一个开口箭头（两条斜线）。"""
+    import math
+    dx, dy = p1.x() - p0.x(), p1.y() - p0.y()
+    if abs(dx) < 1e-6 and abs(dy) < 1e-6:
+        return
+    ang = math.atan2(dy, dx)
+    for da in (math.radians(150), -math.radians(150)):
+        painter.drawLine(p1, QPointF(p1.x() + length * math.cos(ang + da),
+                                     p1.y() + length * math.sin(ang + da)))

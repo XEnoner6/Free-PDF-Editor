@@ -22,9 +22,33 @@ from ..core.content_items import (
     AnnotationType,
 )
 from ..utils.geometry import Rect, Point
-from .mupdf_utils import suppress_mupdf_errors
+from .mupdf_utils import suppress_mupdf_errors, page_text_dict
+from ..core import source_fonts
 
 logger = logging.getLogger(__name__)
+
+
+def _line_rotation(direction) -> int:
+    """文字行方向（页面坐标，y 向下）→ 顺时针旋转角度。只认 0/90/180/270，斜排文字按水平处理。"""
+    import math
+    try:
+        dx, dy = float(direction[0]), float(direction[1])
+    except Exception:
+        return 0
+    ang = math.degrees(math.atan2(dy, dx)) % 360
+    for a in (0, 90, 180, 270, 360):
+        if abs(ang - a) < 2.0:
+            return a % 360
+    return 0
+
+
+def _to_page_rect(fitz_page, r) -> "fitz.Rect":
+    """PyMuPDF 未旋转坐标的矩形 → 页面坐标（已按 /Rotate 转好方向）。"""
+    rect = fitz.Rect(r)
+    if fitz_page.rotation:
+        rect = rect * fitz_page.rotation_matrix
+        rect.normalize()
+    return rect
 
 
 # 字体名称映射：将常见 PDF 基本字体映射为可在系统中使用的名称
@@ -80,9 +104,13 @@ def parse_page_content(
             _extract_shapes(page, fitz_page)
             _extract_links(page, fitz_page)
             _extract_form_fields(page, fitz_page)
+            _extract_annotations(page, fitz_page)
     except Exception as e:
         logger.exception("解析页面内容时出错: %s", e)
 
+    # 记录原始内容：保存时只重写被改过/删除的部分，其余保持原样
+    from ..core.edit_tracking import mark_page_originals
+    mark_page_originals(page)
     return page
 
 
@@ -120,10 +148,13 @@ def _extract_text_blocks(page: Page, fitz_page: fitz.Page) -> None:
     """从 PyMuPDF 页面提取文本块，每个 span 创建独立的 TextItem。
     使用 fitz 原始 bbox 作为精确边界，不做任何扩展。"""
     try:
-        text_dict = fitz_page.get_text("dict")
+        # 页面坐标（已按 /Rotate 转好方向），不含表单域 / 批注外观里的文字
+        text_dict = page_text_dict(fitz_page)
     except Exception as e:
         logger.warning("提取文本失败: %s", e)
         return
+
+    font_index = source_fonts.page_font_index(fitz_page)
 
     for block in text_dict.get("blocks", []):
         if block.get("type") != 0:
@@ -133,6 +164,8 @@ def _extract_text_blocks(page: Page, fitz_page: fitz.Page) -> None:
             spans = line.get("spans", [])
             if not spans:
                 continue
+            # 文字方向：页面带 /Rotate 或竖排的文字，行方向不是水平向右
+            line_rot = _line_rotation(line.get("dir"))
 
             # 每个 span 独立成为一个 TextItem（保持字体/大小/颜色准确）
             for span in spans:
@@ -150,7 +183,13 @@ def _extract_text_blocks(page: Page, fitz_page: fitz.Page) -> None:
 
                 # 使用 fitz 原始 bbox 作为精确边界 — 不扩展！
                 x0, y0, x1, y1 = bbox[0], bbox[1], bbox[2], bbox[3]
-                text_rect = Rect(x0, y0, x1 - x0, y1 - y0)
+                if line_rot in (90, 270):
+                    # 内容项的 rect 是“转正后”的文字框，绕中心旋转 rotation 度后正好盖住原文
+                    cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+                    w, h = y1 - y0, x1 - x0
+                    text_rect = Rect(cx - w / 2, cy - h / 2, w, h)
+                else:
+                    text_rect = Rect(x0, y0, x1 - x0, y1 - y0)
 
                 font_name = _map_font_name(span.get("font", "Arial"))
                 font_size = span.get("size", 12.0)
@@ -172,6 +211,10 @@ def _extract_text_blocks(page: Page, fitz_page: fitz.Page) -> None:
                     italic=italic,
                     opacity=0.0,  # WPS风格：原文由fitZ背景渲染，覆盖层透明仅作命中
                 )
+                if line_rot:
+                    text_item.rotation = float(line_rot)
+                # 记下原文件里嵌入的字体，改字时用同一套字体显示和保存
+                source_fonts.attach(text_item, fitz_page, font_index, span.get("font") or "")
                 page.add_item(text_item)
 
     logger.debug("提取文本块完成，共添加 %d 个 TextItem。",
@@ -327,8 +370,8 @@ def _extract_images(page: Page, fitz_page: fitz.Page,
             if not rects:
                 continue
 
-            # 取所有显示矩形（图像可能在页面上出现多次）
-            for image_rect in rects:
+            # 取所有显示矩形（图像可能在页面上出现多次）；换成页面坐标（已按 /Rotate 转好方向）
+            for image_rect in (_to_page_rect(fitz_page, r) for r in rects):
                 # 提取图像字节流
                 base_image = fitz_page.parent.extract_image(xref)
                 if base_image is None:
@@ -378,6 +421,8 @@ def _extract_shapes(page: Page, fitz_page: fitz.Page) -> None:
             rect = drawing.get("rect")
             if rect is None:
                 continue
+            # get_drawings 是未旋转坐标，换成页面坐标
+            rect = _to_page_rect(fitz_page, rect)
 
             # 转换 rect (fitz.Rect) 为我们的 Rect
             width = rect.x1 - rect.x0
@@ -477,51 +522,271 @@ def _extract_links(page: Page, fitz_page: fitz.Page) -> None:
 # ----------------------------------------------------------------------
 # 表单域提取
 # ----------------------------------------------------------------------
+def widget_signature(widget) -> tuple:
+    """用来在复制出来的页面上找回同一个原表单域：(类型编号, 域名, 外框)。
+    外框用 widget.rect 原值（未旋转坐标，与保存时比对用的是同一套坐标）。"""
+    r = widget.rect
+    return (int(widget.field_type), widget.field_name or "",
+            (round(r.x0, 2), round(r.y0, 2), round(r.x1, 2), round(r.y1, 2)))
+
+
+_WIDGET_KINDS = {
+    getattr(fitz, "PDF_WIDGET_TYPE_BUTTON", 1): "button",
+    getattr(fitz, "PDF_WIDGET_TYPE_CHECKBOX", 2): "checkbox",
+    getattr(fitz, "PDF_WIDGET_TYPE_COMBOBOX", 3): "combobox",
+    getattr(fitz, "PDF_WIDGET_TYPE_LISTBOX", 4): "listbox",
+    getattr(fitz, "PDF_WIDGET_TYPE_RADIOBUTTON", 5): "radio",
+    getattr(fitz, "PDF_WIDGET_TYPE_SIGNATURE", 6): "signature",
+    getattr(fitz, "PDF_WIDGET_TYPE_TEXT", 7): "text",
+}
+_FIELD_READ_ONLY = getattr(fitz, "PDF_FIELD_IS_READ_ONLY", 1)
+_FIELD_REQUIRED = getattr(fitz, "PDF_FIELD_IS_REQUIRED", 2)
+_TX_MULTILINE = getattr(fitz, "PDF_TX_FIELD_IS_MULTILINE", 4096)
+
+
+def _choice_options(widget) -> List[str]:
+    """下拉列表 / 列表框的选项。choice_values 可能是字符串，也可能是 [导出值, 显示文字]。"""
+    out = []
+    for v in (getattr(widget, "choice_values", None) or []):
+        if isinstance(v, (list, tuple)):
+            v = v[-1] if v else ""
+        s = str(v)
+        if s and s not in out:
+            out.append(s)
+    return out
+
+
 def _extract_form_fields(page: Page, fitz_page: fitz.Page) -> None:
-    """提取页面上的表单域（widget），创建 FormFieldItem。"""
+    """把页面上的表单域（widget）读成 FormFieldItem，记下原 widget 的位置以便保存时就地修改。
+
+    与批注一样，坐标换算成按页面旋转后的坐标（页面上其它内容都是这套坐标）。
+    """
+    from ..core import form_data
     try:
-        widgets = fitz_page.widgets()
+        widgets = list(fitz_page.widgets())
     except Exception as e:
         logger.warning("提取表单域失败: %s", e)
         return
+    to_page = fitz_page.rotation_matrix if fitz_page.rotation else None
 
     for widget in widgets:
         try:
-            rect = widget.rect
-            width = rect.x1 - rect.x0
-            height = rect.y1 - rect.y0
-            field_rect = Rect(rect.x0, rect.y0, width, height)
+            frect = fitz.Rect(widget.rect)
+            if to_page is not None:
+                frect = frect * to_page
+            frect.normalize()
+            field_rect = Rect(frect.x0, frect.y0, frect.width, frect.height)
 
-            # 映射 field_type
-            w_type = widget.field_type
-            field_type_str = "text"
-            if w_type == fitz.PDF_WIDGET_TYPE_TEXT:
-                field_type_str = "text"
-            elif w_type == fitz.PDF_WIDGET_TYPE_CHECKBOX:
-                field_type_str = "checkbox"
-            elif w_type == fitz.PDF_WIDGET_TYPE_RADIOBUTTON:
-                field_type_str = "radio"
-            elif w_type == fitz.PDF_WIDGET_TYPE_COMBOBOX:
-                field_type_str = "combobox"
-            elif w_type == fitz.PDF_WIDGET_TYPE_LISTBOX:
-                field_type_str = "listbox"
-            elif w_type == fitz.PDF_WIDGET_TYPE_SIGNATURE:
-                field_type_str = "signature"
+            field_type_str = _WIDGET_KINDS.get(int(widget.field_type), "button")
+            flags = int(getattr(widget, "field_flags", 0) or 0)
+            raw_value = widget.field_value
+            on_state = "Yes"
+            options: List[str] = []
+            if field_type_str in ("checkbox", "radio"):
+                try:
+                    on_state = str(widget.on_state() or "Yes").lstrip("/")
+                except Exception:
+                    on_state = "Yes"
+                if on_state in ("", "Off", "True"):
+                    on_state = "Yes"
+                checked = form_data.read_check_state(raw_value, on_state, field_type_str)
+                value = on_state if checked else form_data.OFF
             else:
-                field_type_str = "text"
-
-            field_name = widget.field_name or ""
-            field_value = widget.field_value or ""
+                if isinstance(raw_value, (list, tuple)):
+                    raw_value = raw_value[0] if raw_value else ""
+                value = "" if raw_value is None else str(raw_value)
+                if field_type_str in ("combobox", "listbox"):
+                    options = _choice_options(widget)
+            try:
+                font_size = float(getattr(widget, "text_fontsize", 0) or 0)
+            except Exception:
+                font_size = 0.0
 
             form_item = FormFieldItem(
                 field_type=field_type_str,
                 rect=field_rect,
-                field_name=field_name,
-                default_value=field_value,
+                field_name=widget.field_name or "",
+                default_value=value,
+                options=options,
+                on_state=on_state,
+                required=bool(flags & _FIELD_REQUIRED),
+                read_only=bool(flags & _FIELD_READ_ONLY),
+                multiline=field_type_str == "text" and bool(flags & _TX_MULTILINE),
+                font_size=font_size,
+                tooltip=str(getattr(widget, "field_label", "") or ""),
+                name=form_data.TYPE_LABELS.get(field_type_str, "表单域"),
             )
+            form_item._src_widget = widget_signature(widget)
             page.add_item(form_item)
         except Exception as e:
             logger.debug("处理表单域时出错: %s", e)
 
     logger.debug("提取表单域完成，共添加 %d 个 FormFieldItem。",
                  len(page.get_items_of_type(FormFieldItem)))
+
+# ----------------------------------------------------------------------
+# 批注提取
+# ----------------------------------------------------------------------
+# PDF 注释类型编号（与 PyMuPDF 的 PDF_ANNOT_* 常量一致）
+_ANNOT_TEXT = getattr(fitz, "PDF_ANNOT_TEXT", 0)
+_ANNOT_LINE = getattr(fitz, "PDF_ANNOT_LINE", 3)
+_ANNOT_SQUARE = getattr(fitz, "PDF_ANNOT_SQUARE", 4)
+_ANNOT_CIRCLE = getattr(fitz, "PDF_ANNOT_CIRCLE", 5)
+_ANNOT_HIGHLIGHT = getattr(fitz, "PDF_ANNOT_HIGHLIGHT", 8)
+_ANNOT_UNDERLINE = getattr(fitz, "PDF_ANNOT_UNDERLINE", 9)
+_ANNOT_STRIKEOUT = getattr(fitz, "PDF_ANNOT_STRIKE_OUT", 11)
+_ANNOT_INK = getattr(fitz, "PDF_ANNOT_INK", 15)
+_ANNOT_HIDDEN = getattr(fitz, "PDF_ANNOT_IS_HIDDEN", 2)
+_ANNOT_LOCKED = getattr(fitz, "PDF_ANNOT_IS_LOCKED", 128)
+_LE_NONE = getattr(fitz, "PDF_ANNOT_LE_NONE", 0)
+
+_ANNOT_KINDS = {
+    _ANNOT_HIGHLIGHT: AnnotationType.HIGHLIGHT,
+    _ANNOT_UNDERLINE: AnnotationType.UNDERLINE,
+    _ANNOT_STRIKEOUT: AnnotationType.STRIKEOUT,
+    _ANNOT_TEXT: AnnotationType.NOTE,
+    _ANNOT_INK: AnnotationType.FREEHAND,
+    _ANNOT_SQUARE: AnnotationType.RECTANGLE,
+    _ANNOT_CIRCLE: AnnotationType.ELLIPSE,
+    _ANNOT_LINE: AnnotationType.LINE,
+}
+
+
+def annot_signature(annot) -> tuple:
+    """用来在复制出来的页面上重新找到同一条原批注：(类型编号, 外框, /NM 名称)。
+    外框用 annot.rect 原值（与保存时比对用的是同一套坐标）。"""
+    r = annot.rect
+    try:
+        name = (annot.info or {}).get("id", "") or ""
+    except Exception:
+        name = ""
+    return (annot.type[0], (round(r.x0, 2), round(r.y0, 2), round(r.x1, 2), round(r.y1, 2)), name)
+
+
+def _annot_rgb(values) -> Optional[Tuple[float, float, float]]:
+    """PDF 颜色数组（灰度 / RGB / CMYK）→ RGB 0~1。"""
+    if not values:
+        return None
+    v = [float(c) for c in values]
+    if len(v) == 1:
+        return (v[0], v[0], v[0])
+    if len(v) == 3:
+        return (v[0], v[1], v[2])
+    if len(v) == 4:
+        c, m, y, k = v
+        return ((1 - c) * (1 - k), (1 - m) * (1 - k), (1 - y) * (1 - k))
+    return None
+
+
+def _extract_annotations(page: Page, fitz_page: fitz.Page) -> None:
+    """把原文件里已有的高亮、下划线、删除线、便签、墨迹和图形批注读成 AnnotationItem。
+
+    读进来的批注与其它原始内容一样标记为“原始内容”：没改动时保存会原样保留
+    原文件里的那条批注（不会重复写入）；改过或删除时，保存会删掉原来那条，
+    再按新内容写一条（见 fitz_saver.apply_erasures）。
+    """
+    try:
+        annots = list(fitz_page.annots())
+    except Exception as e:
+        logger.warning("读取批注失败: %s", e)
+        return
+    # PyMuPDF 的批注坐标是未旋转页面坐标；页面上其它内容（get_text 等）
+    # 是按页面旋转后的坐标，这里统一换算过去
+    to_page = fitz_page.rotation_matrix if fitz_page.rotation else None
+
+    def conv_point(pt) -> Point:
+        p = fitz.Point(pt)
+        if to_page is not None:
+            p = p * to_page
+        return Point(p.x, p.y)
+
+    count = 0
+    for annot in annots:
+        try:
+            code = annot.type[0]
+            kind = _ANNOT_KINDS.get(code)
+            if kind is None:
+                continue
+            flags = int(getattr(annot, "flags", 0) or 0)
+            if flags & _ANNOT_HIDDEN:
+                continue
+            frect = fitz.Rect(annot.rect)
+            if to_page is not None:
+                frect = frect * to_page
+            frect.normalize()
+            rect = Rect(frect.x0, frect.y0, frect.width, frect.height)
+
+            colors = annot.colors or {}
+            color = _annot_rgb(colors.get("stroke")) or (1.0, 0.9, 0.2)
+            fill = _annot_rgb(colors.get("fill"))
+            try:
+                opacity = float(annot.opacity)
+            except Exception:
+                opacity = 1.0
+            if opacity < 0 or opacity > 1:
+                opacity = 1.0
+            border = getattr(annot, "border", None) or {}
+            width = float(border.get("width", 1.0) or 1.0)
+            if width <= 0:
+                width = 1.0
+            info = annot.info or {}
+
+            item = AnnotationItem(
+                kind,
+                rect=rect,
+                color=color,
+                fill_color=fill if kind in (AnnotationType.RECTANGLE, AnnotationType.ELLIPSE) else None,
+                note_text=info.get("content", "") or "",
+                author=info.get("title", "") or "",
+                opacity=opacity,
+                line_width=width,
+                base_size=(rect.width, rect.height),
+                locked=bool(flags & _ANNOT_LOCKED),
+            )
+
+            vertices = annot.vertices or []
+            if kind in (AnnotationType.HIGHLIGHT, AnnotationType.UNDERLINE, AnnotationType.STRIKEOUT):
+                # QuadPoints：每 4 个点一个四边形
+                pts = [conv_point(v) for v in vertices]
+                quads = []
+                for i in range(0, len(pts) - 3, 4):
+                    group = pts[i:i + 4]
+                    xs = [p.x for p in group]
+                    ys = [p.y for p in group]
+                    quads.append(Rect(min(xs) - rect.x, min(ys) - rect.y,
+                                      max(xs) - min(xs), max(ys) - min(ys)))
+                item.quads = quads
+            elif kind == AnnotationType.FREEHAND:
+                strokes = []
+                for stroke in vertices:
+                    pts = [conv_point(v) for v in stroke]
+                    strokes.append([Point(p.x - rect.x, p.y - rect.y) for p in pts])
+                strokes = [s for s in strokes if s]
+                if not strokes:
+                    continue
+                item.freehand_points = strokes[0]
+                item.strokes = strokes[1:]
+            elif kind == AnnotationType.LINE:
+                pts = [conv_point(v) for v in vertices][:2]
+                if len(pts) < 2:
+                    continue
+                item.freehand_points = [Point(p.x - rect.x, p.y - rect.y) for p in pts]
+                try:
+                    ends = annot.line_ends or (_LE_NONE, _LE_NONE)
+                    start_le, end_le = int(ends[0]), int(ends[1])
+                    if start_le != _LE_NONE or end_le != _LE_NONE:
+                        item.annotation_type = AnnotationType.ARROW
+                        if end_le == _LE_NONE:
+                            # 只有起点带箭头：调换方向，箭头统一画在终点
+                            item.freehand_points.reverse()
+                except Exception:
+                    pass
+
+            item._src_annot = annot_signature(annot)
+            page.add_item(item)
+            count += 1
+        except Exception as e:
+            logger.debug("处理批注时出错: %s", e)
+
+    if count:
+        logger.debug("提取批注完成，共添加 %d 个 AnnotationItem。", count)

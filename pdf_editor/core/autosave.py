@@ -79,8 +79,8 @@ class AutoSaver:
             return
         recovery_path = self._get_recovery_path()
         try:
-            # 使用全量保存以生成完整 PDF，避免增量保存依赖原始文件
-            self.document.save(recovery_path, incremental=False)
+            # 只写一份副本，不改变文档当前路径、页面和“已修改”状态
+            self.document.write_copy(recovery_path)
             logger.info(f"自动保存成功: {recovery_path}")
             if self.on_saved:
                 self.on_saved()
@@ -102,10 +102,9 @@ class AutoSaver:
         """启动自动保存后台线程。"""
         if self._running:
             return
+        # 不再开后台线程：PDF 渲染库不能跨线程同时使用，定时由主窗口的 QTimer 负责
         self._running = True
-        self._thread = threading.Thread(target=self._run_loop, daemon=True)
-        self._thread.start()
-        logger.info("自动保存已启动，间隔 %.1f 秒", self.interval)
+        logger.info("自动保存已启动，间隔 %.1f 秒（由界面定时器触发）", self.interval)
 
     def stop(self):
         """停止自动保存后台线程。"""

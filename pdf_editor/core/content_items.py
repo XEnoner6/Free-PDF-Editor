@@ -40,6 +40,15 @@ class AnnotationType(Enum):
     STRIKEOUT = "strikeout"
     NOTE = "note"
     FREEHAND = "freehand"
+    # 图形批注（对应 PDF 的 Square / Circle / Line 注释）
+    RECTANGLE = "rectangle"
+    ELLIPSE = "ellipse"
+    LINE = "line"
+    ARROW = "arrow"
+
+
+# 文字标记类批注（按文字行分段，每段一个四边形）
+TEXT_MARKUP_TYPES = (AnnotationType.HIGHLIGHT, AnnotationType.UNDERLINE, AnnotationType.STRIKEOUT)
 
 
 # ----------------------------------------------------------------------
@@ -112,6 +121,14 @@ class ContentItem(ABC):
     # ------------------------------------------------------------------
     # 通用方法
     # ------------------------------------------------------------------
+    def __getstate__(self):
+        # 复制 / 粘贴出来的对象是新内容，不继承“原始内容”标记，
+        # 否则保存时会把原位置的内容误抹掉。
+        state = self.__dict__.copy()
+        state.pop("_orig_state", None)
+        state.pop("_orig_rect", None)
+        return state
+
     def copy(self) -> "ContentItem":
         """深拷贝本对象，便于页面复制等操作。"""
         # 注意：子类如果有复杂对象（如路径列表）需要重写此方法
@@ -193,6 +210,10 @@ class TextItem(ContentItem):
         self.font_subtype: Optional[str] = kwargs.get("font_subtype", None)
         # 字体编码: "Identity-H" / "WinAnsiEncoding" / "GBK-EUC-H"
         self.font_encoding: Optional[str] = kwargs.get("font_encoding", None)
+        # 原 PDF 嵌入字体（打开文件时记录；格式刷可以把它刷到别的文字上）
+        self.source_font = kwargs.get("source_font", None)
+        # 记录原字体时的 (字体名, 粗体, 斜体)；用户改了这些就不再沿用原字体
+        self.source_style = kwargs.get("source_style", None)
 
     def to_operators(self) -> List[str]:
         """
@@ -280,6 +301,9 @@ class ImageItem(ContentItem):
         d.update({
             "image_path": self.image_data if isinstance(self.image_data, str) else "",
             "image_bytes_len": len(self.image_data) if isinstance(self.image_data, bytes) else 0,
+            # 图片字节（截图、签名等）一并带上，复制粘贴后图片不会丢
+            "image_b64": (__import__("base64").b64encode(self.image_data).decode("ascii")
+                          if isinstance(self.image_data, bytes) and len(self.image_data) < 8_000_000 else ""),
             "keep_aspect_ratio": self.keep_aspect_ratio,
             "clip_rect": self.clip_rect.to_tuple() if self.clip_rect else None,
             "original_size": self.original_size,
@@ -289,7 +313,15 @@ class ImageItem(ContentItem):
     @classmethod
     def from_dict(cls, data: dict) -> "ImageItem":
         image_data = data.get("image_path", "") or data.get("image_data", b"")
+        if not image_data and data.get("image_b64"):
+            try:
+                image_data = __import__("base64").b64decode(data["image_b64"])
+            except Exception:
+                image_data = b""
         item = cls(image_data=image_data)
+        item.name = data.get("name", "") or ""
+        if isinstance(data.get("custom_data"), dict):
+            item.custom_data = dict(data["custom_data"])
         item._rect = Rect.from_tuple(data.get("rect", (0, 0, 100, 100)))
         item.rotation = data.get("rotation", 0)
         item.opacity = data.get("opacity", 1.0)
@@ -417,16 +449,64 @@ class FormulaItem(ContentItem):
 # 注释项（高亮、下划线等）
 # ----------------------------------------------------------------------
 class AnnotationItem(ContentItem):
-    """代表文本标记注释（高亮、下划线、删除线）和便签笔记。"""
+    """代表文本标记注释（高亮、下划线、删除线）、便签、画笔和图形批注。
+
+    几何数据都相对 rect 左上角记录（单位 pt）：
+    - quads：文字标记每一行的矩形；
+    - freehand_points：画笔第一笔，或直线 / 箭头的起点和终点；
+    - strokes：画笔的其余笔画（从 PDF 读入的多笔墨迹）。
+    base_size 记录这些坐标对应的 rect 大小，拖动控制点改变大小后按比例缩放。
+    """
 
     def __init__(self, ann_type: AnnotationType = AnnotationType.HIGHLIGHT, **kwargs):
+        ann_type = kwargs.pop("annotation_type", ann_type)
         super().__init__(**kwargs)
         self.annotation_type: AnnotationType = ann_type
         self.color: Tuple[float, float, float] = kwargs.get("color", (1, 1, 0))  # 默认黄色高亮
-        # 如果是便签，存储文本内容
+        # 便签文本，或其它批注附带的说明文字
         self.note_text: str = kwargs.get("note_text", "")
         # 如果是自由画笔，存储路径点
         self.freehand_points: List[Point] = kwargs.get("freehand_points", [])
+        self.strokes: List[List[Point]] = kwargs.get("strokes", [])
+        self.quads: List[Rect] = kwargs.get("quads", [])
+        self.line_width: float = kwargs.get("line_width", 1.5)
+        self.fill_color: Optional[Tuple[float, float, float]] = kwargs.get("fill_color", None)
+        self.author: str = kwargs.get("author", "")
+        self.base_size: Optional[Tuple[float, float]] = kwargs.get("base_size", None)
+
+    # ── 几何换算 ──
+    def _scale(self) -> Tuple[float, float]:
+        if not self.base_size:
+            return 1.0, 1.0
+        bw, bh = self.base_size
+        sx = self._rect.width / bw if bw > 1e-6 else 1.0
+        sy = self._rect.height / bh if bh > 1e-6 else 1.0
+        return sx, sy
+
+    def local_strokes(self) -> List[List[Point]]:
+        """所有笔画（相对 rect 左上角、已按当前大小缩放）。"""
+        sx, sy = self._scale()
+        result = []
+        for stroke in [self.freehand_points] + list(self.strokes or []):
+            if stroke:
+                result.append([Point(p.x * sx, p.y * sy) for p in stroke])
+        return result
+
+    def page_strokes(self) -> List[List[Point]]:
+        """所有笔画（页面坐标）。"""
+        ox, oy = self._rect.x, self._rect.y
+        return [[Point(ox + p.x, oy + p.y) for p in s] for s in self.local_strokes()]
+
+    def local_quads(self) -> List[Rect]:
+        """文字标记的各行矩形（相对 rect 左上角）。没有分行数据时用整个 rect。"""
+        if not self.quads:
+            return [Rect(0, 0, self._rect.width, self._rect.height)]
+        sx, sy = self._scale()
+        return [Rect(q.x * sx, q.y * sy, q.width * sx, q.height * sy) for q in self.quads]
+
+    def page_quads(self) -> List[Rect]:
+        ox, oy = self._rect.x, self._rect.y
+        return [Rect(ox + q.x, oy + q.y, q.width, q.height) for q in self.local_quads()]
 
     def to_operators(self) -> List[str]:
         return []
@@ -440,16 +520,53 @@ class AnnotationItem(ContentItem):
 
 
 # ----------------------------------------------------------------------
-# 表单域项（简化）
+# 表单域项
 # ----------------------------------------------------------------------
+# 可以填写 / 设计的表单域类型
+FORM_FIELD_TYPES = ("text", "checkbox", "radio", "combobox", "listbox")
+
+
 class FormFieldItem(ContentItem):
-    """表示 PDF 表单域（文本框、复选框等），简化为占位符。"""
+    """PDF 表单域（AcroForm widget）：文本框、复选框、单选按钮、下拉列表、列表框。
+
+    - default_value：域的当前值（保存时写进 PDF 的值）。文本框 / 列表是文字；
+      复选框 / 单选按钮是选中时的导出值（on_state，如 "Yes"）或 "Off"。
+    - options：下拉列表 / 列表框的选项。
+    - 从原文件读入的域带有 _src_widget（类型编号, 原名称, 原外框），保存时按它找回
+      原来的 widget 并就地修改，名称和类型保持不变，不会重复写入。
+    """
 
     def __init__(self, field_type: str = "text", **kwargs):
         super().__init__(**kwargs)
-        self.field_type: str = field_type  # text, checkbox, radio, signature
+        self.field_type: str = field_type  # text, checkbox, radio, combobox, listbox, signature, button
         self.field_name: str = kwargs.get("field_name", "")
         self.default_value: str = kwargs.get("default_value", "")
+        self.options: List[str] = list(kwargs.get("options", None) or [])
+        self.required: bool = bool(kwargs.get("required", False))
+        self.read_only: bool = bool(kwargs.get("read_only", False))
+        self.multiline: bool = bool(kwargs.get("multiline", False))
+        self.on_state: str = kwargs.get("on_state", "Yes") or "Yes"
+        self.font_size: float = float(kwargs.get("font_size", 0.0) or 0.0)  # 0 = 自动
+        self.tooltip: str = kwargs.get("tooltip", "")
+
+    @property
+    def value(self) -> str:
+        return self.default_value
+
+    @value.setter
+    def value(self, v: str):
+        self.default_value = v
+
+    @property
+    def is_check(self) -> bool:
+        return self.field_type in ("checkbox", "radio")
+
+    @property
+    def checked(self) -> bool:
+        v = self.default_value
+        if isinstance(v, bool):
+            return v
+        return bool(v) and str(v) not in ("Off", "off", "False", "false", "0")
 
     def to_operators(self) -> List[str]:
         return []
@@ -457,6 +574,20 @@ class FormFieldItem(ContentItem):
     def contains_point(self, point: Point) -> bool:
         bbox = self.get_transformed_rect()
         return bbox.contains(point)
+
+    def to_dict(self) -> dict:
+        d = super().to_dict()
+        d.update({
+            "field_type": self.field_type,
+            "field_name": self.field_name,
+            "value": self.default_value,
+            "options": list(self.options),
+            "required": self.required,
+            "read_only": self.read_only,
+            "multiline": self.multiline,
+            "on_state": self.on_state,
+        })
+        return d
 
 
 # ----------------------------------------------------------------------

@@ -1,5 +1,6 @@
 """
-注释工具栏：提供高亮、下划线、删除线、便签和自由画笔的快捷选择。
+注释工具栏：提供高亮、下划线、删除线、注释、画笔和图形批注的快捷选择。
+模式名与画布的批注模式一致（annot_*），主窗口功能区“批注”页用的是同一套模式。
 """
 
 from PyQt6.QtCore import pyqtSignal, Qt
@@ -28,11 +29,15 @@ class AnnotationToolBar(QToolBar):
 
     def _create_actions(self):
         """创建各注释类型动作。"""
-        self.highlight_action = self._add_annotation_action("高亮", "highlight")
-        self.underline_action = self._add_annotation_action("下划线", "underline")
-        self.strikeout_action = self._add_annotation_action("删除线", "strikeout")
-        self.note_action = self._add_annotation_action("便签", "note")
-        self.freehand_action = self._add_annotation_action("画笔", "freehand")
+        self.highlight_action = self._add_annotation_action("高亮", "annot_highlight")
+        self.underline_action = self._add_annotation_action("下划线", "annot_underline")
+        self.strikeout_action = self._add_annotation_action("删除线", "annot_strikeout")
+        self.note_action = self._add_annotation_action("注释", "annot_note")
+        self.freehand_action = self._add_annotation_action("画笔", "annot_pen")
+        self.rect_action = self._add_annotation_action("矩形", "annot_rect")
+        self.ellipse_action = self._add_annotation_action("椭圆", "annot_ellipse")
+        self.arrow_action = self._add_annotation_action("箭头", "annot_arrow")
+        self.line_action = self._add_annotation_action("直线", "annot_line")
 
         self.addSeparator()
         # 退出注释模式按钮
@@ -49,8 +54,7 @@ class AnnotationToolBar(QToolBar):
         return action
 
     def _connect_signals(self):
-        for action in [self.highlight_action, self.underline_action,
-                       self.strikeout_action, self.note_action, self.freehand_action]:
+        for action in self._action_group.actions():
             action.triggered.connect(self._on_action_triggered)
         self.exit_action.triggered.connect(self._on_exit)
 
