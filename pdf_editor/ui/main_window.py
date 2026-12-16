@@ -1399,6 +1399,9 @@ class MainWindow(QMainWindow):
                 return
             self._leave_other_modes(keep="translate")
             self.canvas.activate_translate_mode()
+            # 框选的这段时间里在后台加载翻译模型，松开鼠标后很快出结果
+            from .translate_ui import warm_up_async
+            warm_up_async()
             self.status.showMessage("框选翻译：在页面上拖出要翻译的区域，Esc 退出")
         else:
             self.canvas._current_mode = "select"
@@ -1432,7 +1435,9 @@ class MainWindow(QMainWindow):
 
     def _manage_translate_models(self):
         from ..core import offline_translate as ot
-        state = lambda pair: "已就绪" if ot.is_installed(pair) else "未安装"
+        from .translate_ui import downloads
+        state = lambda pair: ("正在下载…" if downloads().is_running(pair)
+                              else "已就绪" if ot.is_installed(pair) else "未安装")
         box = QMessageBox(self)
         box.setWindowTitle("离线翻译模型")
         box.setText(f"英文→中文：{state(('en', 'zh'))}\n中文→英文：{state(('zh', 'en'))}")

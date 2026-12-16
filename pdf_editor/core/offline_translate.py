@@ -56,33 +56,105 @@ def detect_lang(text: str) -> str:
     return "zh" if cjk and cjk * 4 >= latin else "en"
 
 
+_INVISIBLE = dict.fromkeys(map(ord, "­​‌‍⁠﻿"), None)
+_SPACES = re.compile(r"[   -   ]")
+
+
+def normalize_text(text: str) -> str:
+    """整理 PDF / 识字得到的文字：去掉软连字符、零宽字符，各种特殊空格换成普通空格，
+    全角字母数字换成半角，ﬁ ﬂ 之类的连字拆开。中文标点保持不变。"""
+    import unicodedata
+    text = _SPACES.sub(" ", text.translate(_INVISIBLE))
+
+    def fold(m):
+        return unicodedata.normalize("NFKC", m.group(0))
+    # 全角 0-9 A-Z a-z（U+FF10–FF5A 中的字母数字）、拉丁连字（U+FB00–FB06）
+    return re.sub(r"[０-９Ａ-Ｚａ-ｚﬀ-ﬆ]", fold, text)
+
+
+_SENT_END = "。！？!?.:：；;"
+
+
 def tidy_lines(text: str, lang: str) -> str:
-    """把识字或 PDF 里按行断开的文字拼回段落（空行保留为分段）。"""
-    paras = re.split(r"\n\s*\n", text.replace("\r", ""))
+    """把识字或 PDF 里按行断开的文字拼回段落（空行保留为分段）。
+
+    明显比其他行短、又没有接着往下写的行（标题、条款编号行、列表项）单独成段，
+    不和下一行拼在一起，免得“第一章 总则”和下一条连成一句话。"""
+    paras = re.split(r"\n\s*\n", normalize_text(text).replace("\r", ""))
     out = []
     for p in paras:
-        lines = [ln.strip() for ln in p.split("\n") if ln.strip()]
+        lines = [" ".join(ln.split()) for ln in p.split("\n") if ln.strip()]
         if not lines:
             continue
-        if lang == "zh":
-            out.append("".join(lines))
-        else:
-            joined = ""
-            for ln in lines:
-                if joined.endswith("-") and ln[:1].islower():
-                    joined = joined[:-1] + ln       # 行尾连字符断词
-                else:
-                    joined = (joined + " " + ln).strip()
-            out.append(joined)
+        longest = max(len(ln) for ln in lines)
+        cur = ""
+        for i, ln in enumerate(lines):
+            if not cur:
+                cur = ln
+            elif lang == "zh":
+                cur += ln
+            elif cur.endswith("-") and ln[:1].islower():
+                cur = cur[:-1] + ln       # 行尾连字符断词
+            else:
+                cur += " " + ln
+            last = i == len(lines) - 1
+            short = len(ln) < longest * 0.6 and len(lines) > 1
+            continues = ln.endswith(("-", ",", "，", "、")) or (
+                not last and lang != "zh" and lines[i + 1][:1].islower())
+            if last or (short and not continues):
+                out.append(cur)
+                cur = ""
     return "\n".join(out)
 
 
+# 句点后面不算句子结束的常见缩写
+_ABBREV = re.compile(
+    r"(?:\b(?:e\.g|i\.e|etc|vs|cf|al|fig|figs|eq|eqs|no|nos|vol|pp|p|ch|sec|ref|refs|approx|"
+    r"dept|est|inc|ltd|co|corp|jr|sr|mr|mrs|ms|dr|prof|st|jan|feb|mar|apr|jun|jul|aug|sep|sept|"
+    r"oct|nov|dec)|\b[A-Z])\.$", re.IGNORECASE)
+
+
 def split_sentences(text: str, lang: str) -> List[str]:
+    """按句子切开（逐句翻译更准）。英文不在分号、缩写（Fig. e.g. Dr.）和数字前切开；
+    特别长的句子才在分号处再切。"""
     if lang == "zh":
-        parts = re.split(r"(?<=[。！？；!?;])", text)
+        parts = [p for p in re.split(r"(?<=[。！？!?])", text) if p.strip()]
+        limit, soft = 150, r"(?<=[；;])"
     else:
-        parts = re.split(r"(?<=[.!?;])\s+(?=[A-Z0-9\"'(])", text)
-    return [p.strip() for p in parts if p.strip()]
+        raw = [p for p in re.split(r"(?<=[.!?])\s+(?=[\"'“‘(\[]?[A-Z])", text) if p.strip()]
+        parts = []
+        for p in raw:
+            if parts and _ABBREV.search(parts[-1].rstrip()):
+                parts[-1] = parts[-1] + " " + p
+            else:
+                parts.append(p)
+        limit, soft = 400, r"(?<=;)\s+"
+    out = []
+    for p in parts:
+        if len(p) > limit:
+            out.extend(s for s in re.split(soft, p) if s.strip())
+        else:
+            out.append(p)
+    return [p.strip() for p in out if p.strip()]
+
+
+_CJK_CHAR = r"[㐀-鿿豈-﫿　-〿＀-￯]"
+_HALF_TO_FULL = {",": "，", ":": "：", ";": "；", "!": "！", "?": "？"}
+
+
+def polish_zh(text: str) -> str:
+    """整理译成中文的结果：汉字旁的半角标点换成全角，去掉汉字之间多余的空格。"""
+    # 汉字之间、汉字与全角标点之间的空格
+    text = re.sub(rf"(?<={_CJK_CHAR})\s+(?={_CJK_CHAR})", "", text)
+    # 汉字后面的半角 , : ; ! ?（后面接的空格一起去掉）
+    text = re.sub(rf"(?<={_CJK_CHAR})\s*([,:;!?])\s*",
+                  lambda m: _HALF_TO_FULL[m.group(1)], text)
+    # 汉字后面的句点 → 句号（3.5、v1.2 这类数字里的点不动）
+    text = re.sub(rf"(?<={_CJK_CHAR})\s*\.(?!\d)\s*", "。", text)
+    # 括号里是中文时用全角括号
+    text = re.sub(r"\(\s*([^()]*[㐀-鿿][^()]*?)\s*\)", r"（\1）", text)
+    text = re.sub(r"。{2,}", "。", text)
+    return text.strip()
 
 
 # ----------------------------------------------------------------------
@@ -224,7 +296,8 @@ class _Engine:
         tokens = [self.sp.encode(s, out_type=str) for s in sentences]
         with self.lock:
             results = self.translator.translate_batch(
-                tokens, beam_size=4, max_decoding_length=512, replace_unknowns=True)
+                tokens, beam_size=4, max_batch_size=16, max_decoding_length=512,
+                replace_unknowns=True, no_repeat_ngram_size=4)
         out = []
         for r in results:
             text = self.sp.decode(r.hypotheses[0]) if r.hypotheses else ""
@@ -258,13 +331,27 @@ def translate(text: str, target: Optional[str] = None) -> Tuple[str, str, str]:
     if not clean.strip():
         return clean, "", f"{src}→{tgt}"
     eng = _engine(pair)
+    # 所有段落的句子一次送进模型（成批翻译比一句一句快得多），再按段落拼回去
+    paras = [split_sentences(para, src) for para in clean.split("\n")]
+    flat = [s for sents in paras for s in sents]
+    outs = iter(eng.translate(flat))
+    joiner = "" if tgt == "zh" else " "
     out_paras = []
-    for para in clean.split("\n"):
-        sents = split_sentences(para, src)
-        outs = eng.translate(sents)
-        joiner = "" if tgt == "zh" else " "
-        out_paras.append(joiner.join(outs))
+    for sents in paras:
+        done = [next(outs) for _ in sents]
+        para = joiner.join(done)
+        out_paras.append(polish_zh(para) if tgt == "zh" else para)
     return clean, "\n".join(out_paras), f"{src}→{tgt}"
+
+
+def warm_up(pairs=None) -> None:
+    """后台预先加载已装好的翻译模型，第一次翻译时不用再等模型加载。"""
+    for pair in pairs or list(MODEL_LINKS):
+        if is_installed(pair):
+            try:
+                _engine(pair)
+            except Exception:
+                logger.debug("预加载翻译模型失败 %s", pair, exc_info=True)
 
 
 # ----------------------------------------------------------------------
