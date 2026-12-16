@@ -39,6 +39,47 @@ def test_columns_and_headings_are_separate_blocks():
     assert texts == sorted(["Big heading", "left column text\ncontinues here", "right column text"])
 
 
+def test_list_items_are_separate_blocks():
+    lines = [
+        (10, 10, 200, 22, "• Selectable Response Times:"),
+        (24, 24, 120, 36, "– 10 µs, 50 µs"),
+        (10, 38, 200, 50, "• Programmable Threshold:"),
+        (24, 52, 220, 64, "– Adjust Using Single Resistor"),
+    ]
+    assert [b.text for b in group_lines(lines)] == [l[4] for l in lines]
+
+
+def test_wrapped_list_item_stays_one_block():
+    lines = [
+        (24, 10, 240, 22, "– Disabled Input Bias Current: 500 nA"),
+        (24, 24, 80, 36, "(Maximum)"),
+        (10, 38, 200, 50, "• Open-Drain Output"),
+    ]
+    assert [b.text for b in group_lines(lines)] == [
+        "– Disabled Input Bias Current: 500 nA\n(Maximum)", "• Open-Drain Output"]
+
+
+def test_font_size_or_bold_change_starts_a_new_block():
+    lines = [
+        (10, 10, 120, 22, "Section Title", 11.0, True),
+        (10, 24, 300, 34, "Body text that goes on and", 8.0, False),
+        (10, 36, 300, 46, "continues on this line", 8.0, False),
+    ]
+    blocks = group_lines(lines)
+    assert [b.text for b in blocks] == ["Section Title", "Body text that goes on and\ncontinues on this line"]
+    assert blocks[0].bold and not blocks[1].bold
+
+
+def test_split_marker_keeps_bullets_and_section_numbers_apart():
+    assert ot.split_marker("• Servers") == ("• ", "Servers")
+    assert ot.split_marker("– 10 µs, 50 µs") == ("– ", "10 µs, 50 µs")
+    assert ot.split_marker("2 Applications") == ("2 ", "Applications")
+    assert ot.split_marker("7.3 Recommended Operating Conditions")[0] == "7.3 "
+    # 数值不是编号
+    for t in ("2 mV, 4 mV, 8 mV", "5 V supply", "3.3 V rail", "Plain text"):
+        assert ot.split_marker(t) == ("", t)
+
+
 def test_ocr_pieces_on_one_row_are_joined():
     lines = [(10, 10, 60, 22, "Hello"), (66, 10, 120, 22, "world"), (10, 30, 40, 42, "中文"),
              (44, 30, 80, 42, "句子")]

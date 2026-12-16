@@ -33,7 +33,9 @@ TARGETS = [None, "zh", "en"]
 TARGET_LABELS = {None: "自动", "zh": "译成中文", "en": "译成英文"}
 
 _WRAP = Qt.TextFlag.TextWordWrap
-_DRAW_FLAGS = Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter | _WRAP
+_DRAW_FLAGS = Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop | _WRAP
+# 原文只有一行的块：译文在这一行里上下居中（和原文同一条基线附近）
+_ONE_LINE_FLAGS = Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter | _WRAP
 
 
 # ----------------------------------------------------------------------
@@ -50,10 +52,12 @@ def ui_families(lang: str) -> List[str]:
 
 class BlockLayout:
     """一个段落块译文的排版结果（坐标已乘以参考倍数 scale）。"""
-    __slots__ = ("rect", "cover", "font", "text", "bg", "fg")
+    __slots__ = ("rect", "cover", "font", "text", "bg", "fg", "flags")
 
-    def __init__(self, rect: QRectF, cover: QRectF, font: QFont, text: str, bg: QColor, fg: QColor):
+    def __init__(self, rect: QRectF, cover: QRectF, font: QFont, text: str, bg: QColor, fg: QColor,
+                 flags=_DRAW_FLAGS):
         self.rect, self.cover, self.font, self.text, self.bg, self.fg = rect, cover, font, text, bg, fg
+        self.flags = flags
 
 
 def _text_height(font: QFont, width: float, text: str) -> Tuple[float, float]:
@@ -84,9 +88,22 @@ def fit_font(text: str, width: float, height: float, start_px: float,
     return font, _text_height(font, width, text)[0]
 
 
+def _room_right(b: TextBlock, blocks: Sequence[TextBlock], max_right: Optional[float]) -> float:
+    """单行的块，译文最多能往右写到哪里：同一行右边下一块的左边（表格的下一格），或者框的右边。"""
+    limit = max_right if max_right is not None else b.x1
+    for o in blocks:
+        if o is b or o.x0 < b.x1 - 1:
+            continue
+        if min(b.y1, o.y1) - max(b.y0, o.y0) > 0.3 * min(b.height, o.height):
+            limit = min(limit, o.x0 - 0.3 * (b.line_height or b.height))
+    return max(b.x1, limit)
+
+
 def layout_blocks(blocks: Sequence[TextBlock], lang: str, scale: float = 1.0,
-                  min_px: float = 8.0) -> List[BlockLayout]:
-    """把各块译文排进原文所在的框（坐标、字号都乘以 scale）。"""
+                  min_px: float = 8.0, max_right: Optional[float] = None) -> List[BlockLayout]:
+    """把各块译文排进原文所在的框（坐标、字号都乘以 scale）。
+    原文只有一行的块，译文比原文长时先往右边的空白处写（不缩小字号），
+    max_right 是框的右边（与块同一坐标）。"""
     fams = ui_families(lang)
     out = []
     for b in blocks:
@@ -94,7 +111,10 @@ def layout_blocks(blocks: Sequence[TextBlock], lang: str, scale: float = 1.0,
         if not text:
             continue
         lh = max(1.0, b.line_height or b.height)
-        r = QRectF(b.x0 * scale, b.y0 * scale, max(1.0, b.width) * scale, max(1.0, b.height) * scale)
+        width = b.width
+        if len(b.lines) <= 1:
+            width = _room_right(b, blocks, max_right) - b.x0
+        r = QRectF(b.x0 * scale, b.y0 * scale, max(1.0, width) * scale, max(1.0, b.height) * scale)
         # 单行的块允许略宽一点（译文常比原文长），多行的按原段落宽度折行
         start = lh * 0.86 * scale
         font, need = fit_font(text, r.width(), r.height(), start, min_px * scale, fams)
@@ -102,7 +122,8 @@ def layout_blocks(blocks: Sequence[TextBlock], lang: str, scale: float = 1.0,
             r.setHeight(need)
         pad = max(1.0, lh * 0.12) * scale
         cover = r.adjusted(-pad, -pad * 0.6, pad, pad * 0.6)
-        out.append(BlockLayout(r, cover, font, text, QColor(*b.bg), QColor(*b.fg)))
+        flags = _ONE_LINE_FLAGS if len(b.lines) <= 1 else _DRAW_FLAGS
+        out.append(BlockLayout(r, cover, font, text, QColor(*b.bg), QColor(*b.fg), flags))
     return out
 
 
@@ -117,7 +138,7 @@ def paint_layouts(painter: QPainter, layouts: Sequence[BlockLayout]) -> None:
         painter.drawRect(lay.cover)
         painter.setPen(lay.fg)
         painter.setFont(lay.font)
-        painter.drawText(lay.rect, int(_DRAW_FLAGS), lay.text)
+        painter.drawText(lay.rect, int(lay.flags), lay.text)
     painter.restore()
 
 
@@ -125,12 +146,14 @@ def paint_layouts(painter: QPainter, layouts: Sequence[BlockLayout]) -> None:
 # 后台：识字 → 合段 → 取色 → 翻译
 # ----------------------------------------------------------------------
 class BlockJob(QThread):
-    done = pyqtSignal(int, object, str)       # 序号, [TextBlock], 方向（没有文字时为空串）
-    failed = pyqtSignal(int, str, object)     # 序号, 提示, 缺的模型语言对(或 None)
+    progress = pyqtSignal(int, object, int)        # 序号, [TextBlock]（已译完的块带译文）, 已译完几块
+    done = pyqtSignal(int, object, str, str)       # 序号, [TextBlock], 方向（没有文字时为空串）, 引擎
+    failed = pyqtSignal(int, str, object)          # 序号, 提示, 缺的模型语言对(或 None)
 
     def __init__(self, gen: int, target: Optional[str], *, lines: Optional[List[Line]] = None,
                  blocks: Optional[List[TextBlock]] = None, image=None, ocr: bool = False,
-                 origin: Tuple[float, float] = (0.0, 0.0), scale: float = 1.0, parent=None):
+                 origin: Tuple[float, float] = (0.0, 0.0), scale: float = 1.0,
+                 should_stop=None, parent=None):
         super().__init__(parent)
         self.gen = gen
         self._target = target
@@ -140,6 +163,7 @@ class BlockJob(QThread):
         self._ocr = ocr
         self._origin = origin
         self._scale = scale or 1.0
+        self._should_stop = should_stop or (lambda: False)
 
     def run(self):
         try:
@@ -156,11 +180,26 @@ class BlockJob(QThread):
                     for b in blocks:
                         b.bg, b.fg = estimate_colors(
                             self._image, ((b.x0 - ox) * s, (b.y0 - oy) * s, (b.x1 - ox) * s, (b.y1 - oy) * s))
-            if not blocks:
-                self.done.emit(self.gen, [], "")
+            if self._should_stop():
                 return
-            outs, direction = ot.translate_many([b.text for b in blocks], self._target)
-            self.done.emit(self.gen, [replace(b, translated=t) for b, t in zip(blocks, outs)], direction)
+            if not blocks:
+                self.done.emit(self.gen, [], "", "")
+                return
+            got: Dict[int, str] = {}
+
+            def on_block(i: int, text: str):
+                # 每译完一块就交给界面显示（AI 引擎一块要一两秒，不用等全部译完）
+                got[i] = text
+                if len(got) < len(blocks):
+                    self.progress.emit(self.gen, [replace(b, translated=got.get(k, ""))
+                                                  for k, b in enumerate(blocks)], len(got))
+
+            outs, direction, engine = ot.translate_blocks(
+                [b.text for b in blocks], self._target, should_stop=self._should_stop, on_block=on_block)
+            self.done.emit(self.gen, [replace(b, translated=t) for b, t in zip(blocks, outs)],
+                           direction, engine)
+        except ot.Cancelled:
+            return
         except ot.ModelMissing as e:
             self.failed.emit(self.gen, str(e), e.pair)
         except ot.TranslateError as e:
@@ -181,10 +220,12 @@ class TranslateSession(QObject):
         self.target: Optional[str] = None
         self.blocks: List[TextBlock] = []
         self.direction = ""
+        self.engine = ""               # 这次译文用的引擎：ai / fast
         self.state = "idle"            # idle / busy / done / empty / error / model
         self.message = ""
         self.show_original = False
         self.missing_pair: Optional[Tuple[str, str]] = None
+        self._fresh = False            # blocks 里的译文属于当前这次翻译（换了内容、方向后先不显示旧的）
         self._gen = 0
         self._job: Optional[BlockJob] = None
         self._pending: Optional[dict] = None
@@ -193,6 +234,26 @@ class TranslateSession(QObject):
         downloads().installed.connect(self._on_model_installed)
 
     # -- 外部 --
+    @property
+    def translation_ready(self) -> bool:
+        """有可以盖在原文上的译文（翻译中先译完的几块也算）。"""
+        return (self._fresh and self.state in ("busy", "done")
+                and any(b.translated for b in self.blocks))
+
+    def cancel_current(self, message: str = ""):
+        """内容已经变了：正在进行的翻译作废（后台任务会尽快停下），旧译文先不显示。"""
+        self._gen += 1
+        self._pending = None
+        self._fresh = False
+        if message:
+            self.message = message
+
+    def hide_translation(self):
+        """内容要变了（移动、改大小）：先不显示旧译文，免得盖到别的文字上。"""
+        if self._fresh:
+            self._fresh = False
+            self.changed.emit()
+
     @property
     def translated_text(self) -> str:
         return "\n".join(b.translated for b in self.blocks if b.translated.strip())
@@ -207,12 +268,25 @@ class TranslateSession(QObject):
             return self.direction.split("→")[-1]
         return self.target or "zh"
 
+    def direction_pair(self) -> Optional[Tuple[str, str]]:
+        a, _, b = self.direction.partition("→")
+        return (a, b) if a and b else None
+
+    @property
+    def fell_back_to_fast(self) -> bool:
+        """选了 AI 翻译但 AI 模型没下载，这次用快速模型译的。"""
+        return self.state == "done" and self.engine == ot.ENGINE_FAST and ot.ai_wanted_but_missing()
+
     def status_text(self) -> str:
         if self.state == "busy":
             return self.message or "翻译中…"
         if self.state == "done":
             a, _, b = self.direction.partition("→")
-            return f"{ot.LANG_NAMES.get(a, a)}→{ot.LANG_NAMES.get(b, b)}" if b else ""
+            if not b:
+                return ""
+            label = ot.ENGINE_LABELS.get(self.engine, "")
+            text = f"{ot.LANG_NAMES.get(a, a)}→{ot.LANG_NAMES.get(b, b)}"
+            return f"{label} · {text}" if label else text
         if self.state == "empty":
             return "框里没有文字"
         return self.message
@@ -231,17 +305,21 @@ class TranslateSession(QObject):
     def refresh(self):  # pragma: no cover - 由子类实现
         """重新读出框里的文字并翻译。"""
 
+    def layout_right(self) -> Optional[float]:
+        """框的右边（与块同一坐标），单行译文最多写到这里。"""
+        return None
+
     def layouts(self, scale: float = 1.0, min_px: float = 8.0) -> List[BlockLayout]:
         key = (scale, min_px)
         lays = self._layout_cache.get(key)
         if lays is None:
-            lays = layout_blocks(self.blocks, self.target_lang, scale, min_px)
+            lays = layout_blocks(self.blocks, self.target_lang, scale, min_px, self.layout_right())
             self._layout_cache = {key: lays}
         return lays
 
     def shutdown(self):
         self._pending = None
-        self._gen += 1
+        self._gen += 1          # 正在跑的任务看到序号变了会马上停下
         job = self._job
         if job is not None and job.isRunning():
             job.wait(3000)
@@ -251,11 +329,15 @@ class TranslateSession(QObject):
         self._gen += 1
         self.state = "busy"
         self.message = message
+        self._fresh = False
         if self._job is not None and self._job.isRunning():
+            # 正在跑的任务会因为序号变了而尽快停下，停下后再跑这个最新的请求
             self._pending = dict(job_args, message=message)
             self.changed.emit()
             return
-        job = BlockJob(self._gen, self.target, parent=self, **job_args)
+        gen = self._gen
+        job = BlockJob(gen, self.target, parent=self, should_stop=lambda: self._gen != gen, **job_args)
+        job.progress.connect(self._on_progress)
         job.done.connect(self._on_done)
         job.failed.connect(self._on_failed)
         job.finished.connect(lambda j=job: self._job_finished(j))
@@ -282,12 +364,23 @@ class TranslateSession(QObject):
             message = args.pop("message", "翻译中…")
             self.run(message, **args)
 
-    def _on_done(self, gen: int, blocks, direction: str):
+    def _on_progress(self, gen: int, blocks, n_done: int):
+        if gen != self._gen:
+            return
+        self.blocks = list(blocks)
+        self._layout_cache = {}
+        self._fresh = True
+        self.message = f"翻译中… {n_done}/{len(self.blocks)}"
+        self.changed.emit()
+
+    def _on_done(self, gen: int, blocks, direction: str, engine: str = ""):
         if gen != self._gen:
             return
         self.blocks = list(blocks)
         self.direction = direction
+        self.engine = engine
         self._layout_cache = {}
+        self._fresh = True
         self.missing_pair = None
         self.state = "done" if blocks else "empty"
         self.message = ""
@@ -300,7 +393,8 @@ class TranslateSession(QObject):
             self.state = "model"
             self.missing_pair = tuple(pair)
             from .translate_ui import pair_name
-            self.message = f"缺少{pair_name(self.missing_pair)}离线模型"
+            self.message = ("缺少 AI 翻译模型" if ot.ai_wanted_but_missing()
+                            else f"缺少{pair_name(self.missing_pair)}离线模型")
             self.changed.emit()
             self.model_missing.emit(self.missing_pair)
             return
@@ -308,8 +402,17 @@ class TranslateSession(QObject):
         self.message = msg
         self.changed.emit()
 
-    def _on_model_installed(self, _pair):
-        if self.state == "model":
+    def _on_model_installed(self, key):
+        # 缺模型时装好了就翻；先用快速模型顶着的，装好 AI 模型后换成 AI 译文
+        if self.state == "model" or (key == ot.ENGINE_AI and self.engine == ot.ENGINE_FAST
+                                     and ot.preferred_engine() == ot.ENGINE_AI):
+            self.retranslate()
+
+    def engine_changed(self):
+        """用户换了翻译引擎：已经有译文的框用新引擎重新翻译。"""
+        if self.state in ("model", "error"):
+            self.retranslate()
+        elif self.state == "done" and self.engine != ot.preferred_engine() and not ot.ai_wanted_but_missing():
             self.retranslate()
 
 
@@ -341,11 +444,16 @@ def _page_lines_with_chars(fpage) -> List[List[Tuple[float, float, float, float,
             for line in block.get("lines", []):
                 chars = []
                 for span in line.get("spans", []):
+                    size = float(span.get("size") or 0.0)
+                    # 粗体：字体标志第 4 位，或字体名里带 Bold / Black / Heavy
+                    font = str(span.get("font") or "").lower()
+                    bold = bool(int(span.get("flags") or 0) & 16) or any(
+                        k in font for k in ("bold", "black", "heavy", "semibold"))
                     for ch in span.get("chars", []):
                         c = ch.get("c", "")
                         bb = ch.get("bbox")
                         if c and bb:
-                            chars.append((bb[0], bb[1], bb[2], bb[3], c))
+                            chars.append((bb[0], bb[1], bb[2], bb[3], c, size, bold))
                 if chars:
                     lines.append(chars)
     except Exception:
@@ -371,7 +479,10 @@ class PageTranslateBox(TranslateSession):
 
     @property
     def showing_translation(self) -> bool:
-        return self.state == "done" and not self.show_original and not self.peek
+        return self.translation_ready and not self.show_original and not self.peek
+
+    def layout_right(self) -> Optional[float]:
+        return self.rect[2] - 1.0
 
     def schedule_refresh(self, delay_ms: int = 120):
         self._timer.start(delay_ms)
@@ -379,6 +490,7 @@ class PageTranslateBox(TranslateSession):
     def move_to(self, rect: Tuple[float, float, float, float]):
         self.rect = tuple(rect)
         # 移动中先不显示旧译文（会盖到别的文字上），新译文很快就来
+        self._fresh = False
         if self.state == "done":
             self.state = "busy"
             self.message = "翻译中…"

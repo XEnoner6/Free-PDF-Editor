@@ -2228,6 +2228,7 @@ class CanvasWidget(QWidget):
         from .translate_overlay import PageTranslateBox
         box = PageTranslateBox(self._document, page_idx, rect, self)
         box.changed.connect(self.update)
+        box.changed.connect(lambda b=box: self._tr_check_fallback(b))
         box.model_missing.connect(lambda pair, b=box: self._tr_model_missing(b, pair))
         self._tr_boxes.append(box)
         box.refresh()
@@ -2237,6 +2238,11 @@ class CanvasWidget(QWidget):
     def refresh_translate_boxes(self):
         for box in self._tr_boxes:
             box.retranslate()
+
+    def translate_engine_changed(self):
+        """换了翻译引擎：已有的翻译框用新引擎重新翻译。"""
+        for box in self._tr_boxes:
+            box.engine_changed()
 
     def translate_items(self, items) -> bool:
         """把选中的文字就地翻译：在它们外面放一个翻译框。返回是否放好了。"""
@@ -2253,10 +2259,19 @@ class CanvasWidget(QWidget):
         self.add_translate_box(idx, (x0, y0, x1, y1))
         return True
 
-    def _tr_model_missing(self, box, pair):
+    def _tr_global_rect(self, box) -> QRect:
         r = box.view_rect(self._page_origin_view(box.page_index), self._zoom)
         tl = self.mapToGlobal(r.topLeft().toPoint())
-        self.translate_model_missing.emit(pair, QRect(tl.x(), tl.y(), int(r.width()), int(r.height())))
+        return QRect(tl.x(), tl.y(), int(r.width()), int(r.height()))
+
+    def _tr_model_missing(self, box, pair):
+        self.translate_model_missing.emit(pair, self._tr_global_rect(box))
+
+    def _tr_check_fallback(self, box):
+        # 选了 AI 翻译但还没下载 AI 模型，先用快速模型译了：提示下载（每次运行最多一次）
+        if box in self._tr_boxes and box.fell_back_to_fast:
+            from .translate_ui import offer_ai
+            offer_ai(box.direction_pair(), self._tr_global_rect(box))
 
     def _tr_hit(self, pos):
         if self._current_mode != "translate" or not self._tr_boxes:

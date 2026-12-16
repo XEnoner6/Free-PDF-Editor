@@ -9,6 +9,8 @@ pillow>=9.0
 matplotlib>=3.5
 
 # 离线截图翻译 / 框选翻译（不装也能正常编辑 PDF，只是翻译功能用不了）
+# “快速”引擎用 ctranslate2；“AI”引擎（默认）不需要 Python 包：第一次用时在程序里下载
+# 翻译模型（腾讯混元 HY-MT1.5-1.8B，约 1.1 GB）和 llama.cpp 的 llama-server（约 27 MB）
 rapidocr_onnxruntime>=1.3
 ctranslate2>=4.0
 sentencepiece>=0.1.99

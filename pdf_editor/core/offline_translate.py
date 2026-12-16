@@ -2,8 +2,11 @@
 离线翻译与离线识字（OCR）。
 
 - 识字：RapidOCR（ONNX 模型随 pip 包一起装好，中英文都能认，不联网）。
-- 翻译：Argos Translate 的开源模型（.argosmodel），用 CTranslate2 + SentencePiece
-  直接推理，不需要装 PyTorch。模型第一次用时下载（或从文件导入），之后完全离线。
+- 翻译有两种引擎，都在本机运行、不联网：
+  - AI（默认，准确）：翻译专用大模型，见 llm_translate.py；
+  - 快速：Argos Translate 的开源小模型（.argosmodel），用 CTranslate2 + SentencePiece
+    直接推理，速度快但专业术语常译错。选了 AI 但还没下载 AI 模型时，用快速模型顶上。
+  模型第一次用时下载（或从文件导入），之后完全离线。
 
 需要的包（写在 requirements.txt 里）：rapidocr_onnxruntime、ctranslate2、sentencepiece。
 """
@@ -21,9 +24,30 @@ import urllib.request
 import zipfile
 from collections import OrderedDict
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
+
+from . import llm_translate as llm
+from .llm_translate import Cancelled
 
 logger = logging.getLogger(__name__)
+
+ENGINE_AI, ENGINE_FAST = "ai", "fast"
+ENGINE_LABELS = {ENGINE_AI: "AI", ENGINE_FAST: "快速"}
+_preferred_engine = ENGINE_AI
+
+
+def set_preferred_engine(name: str) -> None:
+    global _preferred_engine
+    _preferred_engine = ENGINE_FAST if name == ENGINE_FAST else ENGINE_AI
+
+
+def preferred_engine() -> str:
+    return _preferred_engine
+
+
+def ai_wanted_but_missing() -> bool:
+    """选的是 AI 翻译，但 AI 模型还没装好（这台电脑支持的话）。"""
+    return _preferred_engine == ENGINE_AI and llm.supported() and not llm.is_installed()
 
 # Argos 官方模型索引（argospm-index）中的下载地址
 MODEL_LINKS: Dict[Tuple[str, str], str] = {
@@ -38,9 +62,13 @@ class TranslateError(Exception):
 
 
 class ModelMissing(TranslateError):
-    def __init__(self, pair: Tuple[str, str]):
+    def __init__(self, pair: Tuple[str, str], engine: str = ENGINE_FAST):
         self.pair = pair
-        super().__init__(f"还没有{LANG_NAMES[pair[0]]}→{LANG_NAMES[pair[1]]}离线翻译模型")
+        self.engine = engine
+        if engine == ENGINE_AI:
+            super().__init__("还没有下载 AI 翻译模型")
+        else:
+            super().__init__(f"还没有{LANG_NAMES[pair[0]]}→{LANG_NAMES[pair[1]]}离线翻译模型")
 
 
 # ----------------------------------------------------------------------
@@ -391,18 +419,86 @@ def translate(text: str, target: Optional[str] = None) -> Tuple[str, str, str]:
     return clean, _translate_clean([clean], (src, tgt))[0], f"{src}→{tgt}"
 
 
-def translate_many(texts: List[str], target: Optional[str] = None) -> Tuple[List[str], str]:
-    """翻译若干块文字（框选区域里的各个段落），返回 (各块译文, 语言方向)。
-    语言方向按全部文字一起判断，各块译文与原文一一对应。"""
+# 行首的项目符号、编号不送去翻译，译完原样放回（小模型常把“1 Features”译成“1个特征”）
+_BULLET = re.compile(r"^\s*(?:[•●○◦▪▫■□◆◇►▶▸‣⁃∙·\-–—*✓✔➢➤]\s*"
+                     r"|[（(]?\d{1,3}[.)）](?=\s)\s*|[（(]\d{1,3}[)）]\s*"
+                     r"|[（(]?[a-zA-Z][.)）](?=\s)\s*)")
+_SECTION_NO = re.compile(r"^\s*\d{1,3}(?:\.\d{1,3}){0,3}\s+(?=[A-Z][a-z])")
+
+
+def split_marker(text: str, numbers: bool = True) -> Tuple[str, str]:
+    """把行首的项目符号 / 编号（如 “• ”、“– ”、“1. ”、“(a) ”、“3 Description” 里的 “3 ”）
+    与正文分开，返回 (符号, 正文)。numbers=False 时不拆章节号（AI 模型自己能处理好）。"""
+    m = _BULLET.match(text) or (_SECTION_NO.match(text) if numbers else None)
+    if not m or not text[m.end():].strip():
+        return "", text
+    return m.group(0).strip() + " ", text[m.end():]
+
+
+def translate_blocks(texts: Sequence[str], target: Optional[str] = None, *,
+                     should_stop: Optional[Callable[[], bool]] = None,
+                     on_block: Optional[Callable[[int, str], None]] = None,
+                     engine: Optional[str] = None) -> Tuple[List[str], str, str]:
+    """翻译框选区域里的各个段落块，返回 (各块译文, 语言方向如 "en→zh", 实际用的引擎)。
+
+    语言方向按全部文字一起判断，译文与原文一一对应。AI 引擎每译完一块就调用
+    on_block(序号, 译文)，几块同时翻；should_stop() 为真时抛出 Cancelled。
+    选了 AI 但没装 AI 模型时用快速模型，两种都没有时抛出 ModelMissing。"""
+    texts = list(texts)
     src, tgt = _pair_for("\n".join(texts), target)
-    cleans = [tidy_lines(t, src) if t.strip() else "" for t in texts]
+    direction = f"{src}→{tgt}"
+    want = engine or _preferred_engine
+    use_ai = want == ENGINE_AI and llm.is_installed()
+    prefixes, cleans = [], []
+    for t in texts:
+        pre, body = split_marker(t) if t.strip() else ("", t)
+        prefixes.append(pre)
+        cleans.append(tidy_lines(body, src) if body.strip() else "")
     if not any(c.strip() for c in cleans):
-        return ["" for _ in texts], f"{src}→{tgt}"
-    return _translate_clean(cleans, (src, tgt)), f"{src}→{tgt}"
+        return ["" for _ in texts], direction, ENGINE_AI if use_ai else ENGINE_FAST
+    if want == ENGINE_AI and not use_ai and not is_installed((src, tgt)):
+        raise ModelMissing((src, tgt), ENGINE_AI if llm.supported() else ENGINE_FAST)
+
+    def finish(i: int, out: str) -> str:
+        if not out:
+            return ""
+        out = polish_zh(out) if tgt == "zh" else out
+        return prefixes[i] + out
+
+    if use_ai:
+        try:
+            cb = (lambda i, o: on_block(i, finish(i, o))) if on_block is not None else None
+            outs = llm.translate(cleans, src, tgt, should_stop, cb)
+            return [finish(i, o) for i, o in enumerate(outs)], direction, ENGINE_AI
+        except Cancelled:
+            raise
+        except llm.LlmError as e:
+            if not is_installed((src, tgt)):
+                raise TranslateError(str(e)) from e
+            logger.warning("AI 翻译失败，改用快速模型：%s", e)
+    if should_stop is not None and should_stop():
+        raise Cancelled()
+    outs = [(prefixes[i] + o) if o else "" for i, o in enumerate(_translate_clean(cleans, (src, tgt)))]
+    if on_block is not None:
+        for i, o in enumerate(outs):
+            on_block(i, o)
+    return outs, direction, ENGINE_FAST
+
+
+def translate_many(texts: List[str], target: Optional[str] = None) -> Tuple[List[str], str]:
+    """翻译若干块文字，返回 (各块译文, 语言方向)。见 translate_blocks。"""
+    outs, direction, _engine_used = translate_blocks(texts, target)
+    return outs, direction
 
 
 def warm_up(pairs=None) -> None:
-    """后台预先加载已装好的翻译模型，第一次翻译时不用再等模型加载。"""
+    """后台预先加载要用的翻译模型（AI 引擎就先把后台进程启动好），第一次翻译时不用干等。"""
+    if _preferred_engine == ENGINE_AI and llm.is_installed():
+        try:
+            llm.warm_up()
+            return
+        except Exception:
+            logger.debug("预先启动 AI 翻译失败", exc_info=True)
     for pair in pairs or list(MODEL_LINKS):
         if is_installed(pair):
             try:

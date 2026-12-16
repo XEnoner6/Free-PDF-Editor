@@ -373,8 +373,30 @@ class MainWindow(QMainWindow):
         self.translate_selection_action = QAction("翻译所选", self)
         self.translate_selection_action.setToolTip("把选中的文字就地翻译（译文显示在原文位置上）")
         self.translate_selection_action.triggered.connect(self._translate_selection)
-        self.translate_models_action = QAction("离线模型", self)
-        self.translate_models_action.setToolTip("下载或导入离线翻译模型")
+        self.screen_minimize_action = QAction("截图时最小化编辑器", self, checkable=True)
+        self.screen_minimize_action.setToolTip(
+            "截图翻译时，如果编辑器在最前面，先把它最小化再截屏（方便翻译它后面的网页、软件），"
+            "关掉翻译框后自动还原；不勾选则编辑器保持打开，可以框选编辑器自己里面的内容")
+        self.screen_minimize_action.setChecked(bool(self.config.get("screen_translate_minimize", True)))
+        self.screen_minimize_action.toggled.connect(self._set_screen_minimize)
+        # 翻译引擎：AI（准确，默认）/ 快速
+        from PyQt6.QtGui import QActionGroup
+        from ..core import offline_translate as _ot
+        _ot.set_preferred_engine(self.config.get("translate_engine", _ot.ENGINE_AI))
+        self.engine_ai_action = QAction("AI 翻译", self, checkable=True)
+        self.engine_ai_action.setToolTip(
+            "用本机的 AI 翻译模型（腾讯混元 HY-MT1.5，约 1.1 GB，离线运行）：专业术语、长句译得准，"
+            "一段约 1～3 秒，译完一段先显示一段")
+        self.engine_fast_action = QAction("快速翻译", self, checkable=True)
+        self.engine_fast_action.setToolTip("用小型离线翻译模型（约 70 MB）：几乎立即出结果，但专业术语常译错")
+        engines = QActionGroup(self)
+        engines.setExclusive(True)
+        for act, name in ((self.engine_ai_action, _ot.ENGINE_AI), (self.engine_fast_action, _ot.ENGINE_FAST)):
+            engines.addAction(act)
+            act.setChecked(_ot.preferred_engine() == name)
+            act.triggered.connect(lambda _c=False, n=name: self._set_translate_engine(n))
+        self.translate_models_action = QAction("翻译模型", self)
+        self.translate_models_action.setToolTip("下载、导入或删除翻译模型（AI 模型和快速模型）")
         self.translate_models_action.triggered.connect(self._manage_translate_models)
 
         # 工具
@@ -592,7 +614,10 @@ class MainWindow(QMainWindow):
         g.add_large(self.screen_translate_action, "translate_screen")
         g.add_large(self.box_translate_action, "translate_box")
         g.add_large(self.translate_selection_action, "translate")
-        g = tr.add_group("离线")
+        g.add_small(self.screen_minimize_action, "window_minimize")
+        g = tr.add_group("翻译引擎（离线）")
+        g.add_large(self.engine_ai_action, "translate_ai")
+        g.add_large(self.engine_fast_action, "translate_fast")
         g.add_large(self.translate_models_action, "model_download")
 
         tools = r.add_page("工具")
@@ -778,6 +803,7 @@ class MainWindow(QMainWindow):
             self.canvas.addAction(act)
         # ── 翻译、格式刷 ──
         self.screen_translator = ScreenTranslator(self)
+        self.screen_translator.minimize_editor = self.screen_minimize_action.isChecked()
         self.canvas.translate_model_missing.connect(self._on_translate_model_missing)
         self.canvas.format_painter_finished.connect(lambda: self.format_painter_action.setChecked(False))
         # ── 裁剪页面：框出区域后确认边距和范围 ──
@@ -1056,6 +1082,8 @@ class MainWindow(QMainWindow):
             if st is not None:
                 st.shutdown()
             self.canvas.clear_translate_boxes()
+            from ..core import llm_translate
+            llm_translate.stop()          # 关掉后台的 AI 翻译进程
             if self.autosaver:
                 self.autosaver.stop()
                 self.autosaver.cleanup()
@@ -1429,27 +1457,69 @@ class MainWindow(QMainWindow):
         self.canvas.translate_items(items)
         self.status.showMessage("译文已显示在原文位置上；点翻译框上的 ✕ 或按 Esc 恢复原样", 5000)
 
+    def _set_screen_minimize(self, on: bool):
+        self.screen_translator.minimize_editor = bool(on)
+        self.config.set("screen_translate_minimize", bool(on))
+        self.config.save()
+        self.status.showMessage("截图翻译时会先最小化编辑器，关掉翻译框后自动还原" if on
+                                else "截图翻译时编辑器保持打开", 4000)
+
+    def _set_translate_engine(self, name: str):
+        from ..core import offline_translate as ot
+        ot.set_preferred_engine(name)
+        self.config.set("translate_engine", ot.preferred_engine())
+        self.config.save()
+        if ot.ai_wanted_but_missing():
+            from .translate_ui import model_prompt
+            g = self.frameGeometry()
+            model_prompt().show_for(None, near=g.adjusted(g.width() // 2, 120, 0, 0))
+            self.status.showMessage("AI 翻译需要先下载模型；下好之前先用快速模型翻译", 6000)
+        else:
+            self.status.showMessage("已改用" + ("AI 翻译" if name == ot.ENGINE_AI else "快速翻译"), 3000)
+        # 已经打开的翻译框用新引擎重新翻译
+        self.canvas.translate_engine_changed()
+        self.screen_translator.engine_changed()
+
     def _manage_translate_models(self):
         from ..core import offline_translate as ot
-        from .translate_ui import downloads
-        state = lambda pair: ("正在下载…" if downloads().is_running(pair)
-                              else "已就绪" if ot.is_installed(pair) else "未安装")
+        from ..core import llm_translate as llm
+        from .translate_ui import AI, downloads, fmt_size
+        state = lambda key: ("正在下载…" if downloads().is_running(key)
+                             else "已就绪" if (llm.is_installed() if key == AI else ot.is_installed(key))
+                             else "未安装")
         box = QMessageBox(self)
-        box.setWindowTitle("离线翻译模型")
-        box.setText(f"英文→中文：{state(('en', 'zh'))}\n中文→英文：{state(('zh', 'en'))}")
-        box.setInformativeText(f"模型保存在：{ot.models_dir()}")
-        b1 = box.addButton("下载英→中", QMessageBox.ButtonRole.ActionRole)
-        b2 = box.addButton("下载中→英", QMessageBox.ButtonRole.ActionRole)
+        box.setWindowTitle("翻译模型")
+        ai_line = (f"AI 翻译模型（腾讯混元 HY-MT1.5，约 1.1 GB）：{state(AI)}" if llm.supported()
+                   else "AI 翻译模型：这台电脑暂不支持（需要 64 位 Windows）")
+        box.setText(f"{ai_line}\n快速模型 英文→中文：{state(('en', 'zh'))}\n"
+                    f"快速模型 中文→英文：{state(('zh', 'en'))}")
+        box.setInformativeText(f"{llm.LICENSE_NOTE}\n模型保存在：{ot.models_dir()}")
+        b_ai = b_rm = None
+        if llm.supported() and not llm.is_installed():
+            b_ai = box.addButton(f"下载 AI 模型（{fmt_size(llm.remaining_download_bytes())}）",
+                                 QMessageBox.ButtonRole.ActionRole)
+        b1 = box.addButton("下载英→中快速模型", QMessageBox.ButtonRole.ActionRole)
+        b2 = box.addButton("下载中→英快速模型", QMessageBox.ButtonRole.ActionRole)
         b3 = box.addButton("从文件导入…", QMessageBox.ButtonRole.ActionRole)
+        if llm.is_installed() or llm.model_installed():
+            b_rm = box.addButton("删除 AI 模型", QMessageBox.ButtonRole.DestructiveRole)
         box.addButton("关闭", QMessageBox.ButtonRole.RejectRole)
         box.exec()
         clicked = box.clickedButton()
-        if clicked is b1:
+        if clicked is b_ai and b_ai is not None:
+            download_model(self, AI)
+        elif clicked is b1:
             download_model(self, ("en", "zh"))
         elif clicked is b2:
             download_model(self, ("zh", "en"))
         elif clicked is b3:
             import_model(self)
+        elif clicked is b_rm and b_rm is not None:
+            if QMessageBox.question(self, "删除 AI 模型",
+                                    "删除 AI 翻译模型和运行库（释放约 1.1 GB）？以后要用时需要重新下载。"
+                                    ) == QMessageBox.StandardButton.Yes:
+                llm.remove()
+                self.status.showMessage("已删除 AI 翻译模型", 4000)
 
     def _toggle_main_toolbar(self, checked):
         self.ribbon.setVisible(checked)

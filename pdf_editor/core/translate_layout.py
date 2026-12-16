@@ -11,7 +11,8 @@ import re
 from dataclasses import dataclass, field
 from typing import List, Optional, Sequence, Tuple
 
-Line = Tuple[float, float, float, float, str]     # x0, y0, x1, y1, 文字
+# x0, y0, x1, y1, 文字；PDF 里读出的行后面还带 (字号, 是否粗体)，识字得到的行没有
+Line = Tuple
 RGB = Tuple[int, int, int]
 
 _CJK = re.compile(r"[㐀-鿿豈-﫿　-〿＀-￯]")
@@ -29,6 +30,10 @@ class TextBlock:
     translated: str = ""
     bg: RGB = (255, 255, 255)
     fg: RGB = (0, 0, 0)
+    size: float = 0.0              # 字号（PDF 才有）
+    bold: bool = False
+    last_x1: float = 0.0           # 最后一行的右端
+    gaps: List[float] = field(default_factory=list)    # 行与行之间的空隙
 
     @property
     def text(self) -> str:
@@ -53,9 +58,13 @@ def _joiner(a: str, b: str) -> str:
 
 
 def _merge_rows(lines: Sequence[Line]) -> List[list]:
-    """识字常把一行切成几段：同一行上挨得近的段先接成一行。"""
+    """识字常把一行切成几段：同一行上挨得近的段先接成一行。
+    每行是 [x0, y0, x1, y1, 文字, 字号或 None, 粗体或 None]。"""
     rows: List[list] = []
-    for x0, y0, x1, y1, txt in sorted(lines, key=lambda l: (l[1], l[0])):
+    for ln in sorted(lines, key=lambda l: (l[1], l[0])):
+        x0, y0, x1, y1, txt = ln[:5]
+        size = ln[5] if len(ln) > 5 else None
+        bold = ln[6] if len(ln) > 6 else None
         h = y1 - y0
         cy = (y0 + y1) / 2
         hit = None
@@ -67,8 +76,10 @@ def _merge_rows(lines: Sequence[Line]) -> List[list]:
                     hit = r
                     break
         if hit is None:
-            rows.append([x0, y0, x1, y1, txt])
+            rows.append([x0, y0, x1, y1, txt, size, bold])
         else:
+            if len(txt) > len(hit[4]):          # 字号、粗细以文字多的那段为准
+                hit[5], hit[6] = size, bold
             hit[4] = hit[4] + _joiner(hit[4], txt) + txt
             hit[0], hit[1] = min(hit[0], x0), min(hit[1], y0)
             hit[2], hit[3] = max(hit[2], x1), max(hit[3], y1)
@@ -76,6 +87,19 @@ def _merge_rows(lines: Sequence[Line]) -> List[list]:
 
 
 _SENTENCE_END = tuple(".!?。！？;；:：…\"”'’)）")
+_CONTINUES = tuple("-‐,，、(（/&")
+
+# 行首像列表项、编号、章节标题的，一定另起一块
+_ITEM_START = re.compile(
+    r"^\s*(?:[•●○◦▪▫■□◆◇►▶▸‣⁃∙·–—*✓✔➢➤]"
+    r"|-\s"
+    r"|[（(]?\d{1,3}[.)）、](?=\s|[^\d\s])"
+    r"|[（(][一二三四五六七八九十\d]{1,3}[)）]"
+    r"|[一二三四五六七八九十]{1,3}、"
+    r"|第[一二三四五六七八九十百零〇\d]+[章节条款部分篇]"
+    r"|[（(]?[a-zA-Z][.)](?=\s)"
+    r"|\d{1,3}(?:\.\d{1,3}){0,3}\s+[A-Z][a-z]"
+    r"|(?:Chapter|Section|Article|Part|Appendix|Table|Figure|Fig\.)\s+[\dIVXA-Z])")
 
 
 def _ends_sentence(text: str) -> bool:
@@ -83,34 +107,79 @@ def _ends_sentence(text: str) -> bool:
     return bool(t) and t.endswith(_SENTENCE_END)
 
 
+def starts_item(text: str) -> bool:
+    return bool(_ITEM_START.match(text))
+
+
+def _style_differs(b: TextBlock, size, bold) -> bool:
+    """PDF 行的字号或粗细和这一块不同（标题、正文分开）。"""
+    if size is None or not b.size:
+        return False
+    if abs(size / b.size - 1.0) > 0.08:
+        return True
+    return bold is not None and bool(bold) != b.bold
+
+
+def _continues(b: TextBlock, x0, y0, x1, y1, txt, size, bold) -> bool:
+    """这一行能不能接在块 b 的后面（同一段落）。"""
+    h = y1 - y0
+    bh = b.line_height or h
+    gap = y0 - b.y1
+    if not (-0.35 * h < gap < 0.9 * max(h, bh)):
+        return False
+    if min(b.x1, x1) - max(b.x0, x0) <= 0.3 * min(x1 - x0, b.width):
+        return False
+    exact = size is not None and b.size
+    lo, hi = (0.8, 1.25) if exact else (0.72, 1.38)
+    if not (lo < h / bh < hi):
+        return False
+    prev = b.lines[-1].rstrip()
+    if _ends_sentence(prev) or starts_item(txt) or _style_differs(b, size, bold):
+        return False
+    # 行距比这一段前面的行距明显大：新的一段
+    if b.gaps:
+        typical = sorted(b.gaps)[len(b.gaps) // 2]
+        if gap > typical + max(1.5, 0.35 * h):
+            return False
+    # 上一行很短（没写到头就换行了）：那是标题或上一段的最后一行
+    width = max(b.width, x1 - x0)
+    if not prev.endswith(_CONTINUES) and b.last_x1 < max(b.x1, x1) - max(2.5 * h, 0.4 * width):
+        return False
+    return True
+
+
 def group_lines(lines: Sequence[Line]) -> List[TextBlock]:
     """把文字行合成段落块：上下相邻、左右对得上、字号相近的行算同一段。
-    表格的不同列、离得远的标题等各自成块；上一行已经是完整的一句（以句号等结尾）时，
-    下一行另起一块——列表、字幕、菜单这类逐行的文字，译文也逐行对齐在原来的位置上。"""
+
+    另起一块的情况：表格的不同列；离得远的行；上一行已是完整的一句（以句号等结尾）；
+    行首是项目符号、编号、章节号；字号或粗细变了（PDF 的标题和正文）；行距突然变大；
+    上一行明显没写到头（标题、段落最后一行）。这样列表、字幕、菜单这类逐行的文字，
+    译文也逐项对齐在原来的位置上，不会几项挤成一段。"""
     good = [l for l in lines if str(l[4]).strip() and l[2] > l[0] and l[3] > l[1]]
     rows = sorted(_merge_rows(good), key=lambda r: (r[1], r[0]))
     blocks: List[TextBlock] = []
-    for x0, y0, x1, y1, txt in rows:
+    for x0, y0, x1, y1, txt, size, bold in rows:
         h = y1 - y0
         target = None
         for b in reversed(blocks[-8:]):
-            bh = b.line_height or h
             gap = y0 - b.y1
             overlap = min(b.x1, x1) - max(b.x0, x0)
-            if (-0.35 * h < gap < 0.9 * max(h, bh)
-                    and overlap > 0.3 * min(x1 - x0, b.width)
-                    and 0.65 < h / bh < 1.55):
-                if not _ends_sentence(b.lines[-1]):
+            if -0.35 * h < gap < 0.9 * max(h, b.line_height or h) and overlap > 0.3 * min(x1 - x0, b.width):
+                # 紧挨着的上一块：要么接上，要么另起，不再往更早的块找
+                if _continues(b, x0, y0, x1, y1, txt, size, bold):
                     target = b
                 break
         if target is None:
-            blocks.append(TextBlock(x0, y0, x1, y1, [txt.strip()], h))
+            blocks.append(TextBlock(x0, y0, x1, y1, [txt.strip()], h, size=size or 0.0,
+                                    bold=bool(bold), last_x1=x1))
         else:
             n = len(target.lines)
+            target.gaps.append(y0 - target.y1)
             target.lines.append(txt.strip())
             target.line_height = (target.line_height * n + h) / (n + 1)
             target.x0, target.y0 = min(target.x0, x0), min(target.y0, y0)
             target.x1, target.y1 = max(target.x1, x1), max(target.y1, y1)
+            target.last_x1 = x1
     blocks.sort(key=lambda b: (b.y0, b.x0))
     return blocks
 
@@ -150,9 +219,9 @@ def estimate_colors(img, box: Tuple[float, float, float, float]) -> Tuple[RGB, R
     return to_rgb(bg), to_rgb(fg)
 
 
-def clip_line_from_chars(chars: Sequence[Tuple[float, float, float, float, str]],
-                         clip: Tuple[float, float, float, float]) -> Optional[Line]:
-    """一行文字里落在 clip 内的字（以字的中心为准）拼成一行，返回这部分的外框和文字。"""
+def clip_line_from_chars(chars: Sequence[Tuple], clip: Tuple[float, float, float, float]) -> Optional[Line]:
+    """一行文字里落在 clip 内的字（以字的中心为准）拼成一行，返回这部分的外框和文字。
+    字带着 (字号, 粗体) 时，结果也带上这一行多数字的字号和粗细。"""
     cx0, cy0, cx1, cy1 = clip
     keep = [c for c in chars
             if cx0 <= (c[0] + c[2]) / 2 <= cx1 and cy0 <= (c[1] + c[3]) / 2 <= cy1]
@@ -161,8 +230,14 @@ def clip_line_from_chars(chars: Sequence[Tuple[float, float, float, float, str]]
     text = "".join(c[4] for c in keep).strip()
     if not text:
         return None
-    return (min(c[0] for c in keep), min(c[1] for c in keep),
-            max(c[2] for c in keep), max(c[3] for c in keep), text)
+    box = (min(c[0] for c in keep), min(c[1] for c in keep),
+           max(c[2] for c in keep), max(c[3] for c in keep), text)
+    styled = [c for c in keep if len(c) > 6 and c[4].strip()]
+    if not styled:
+        return box
+    sizes = sorted(round(c[5], 1) for c in styled)
+    bold = sum(1 for c in styled if c[6]) * 2 > len(styled)
+    return box + (sizes[len(sizes) // 2], bold)
 
 
-__all__ = ["TextBlock", "Line", "group_lines", "estimate_colors", "clip_line_from_chars"]
+__all__ = ["TextBlock", "Line", "group_lines", "estimate_colors", "clip_line_from_chars", "starts_item"]

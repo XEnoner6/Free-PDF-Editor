@@ -27,19 +27,31 @@ from PyQt6.QtWidgets import (
     QProgressBar, QProgressDialog, QPushButton, QToolButton, QVBoxLayout, QWidget,
 )
 
+from ..core import llm_translate as llm
 from ..core import offline_translate as ot
 from .translate_overlay import ACCENT, TARGET_LABELS, TranslateSession, paint_layouts
 
 logger = logging.getLogger(__name__)
 
 SCREEN_HOTKEY = "Ctrl+Alt+D"
+AI = ot.ENGINE_AI          # 下载 / 安装 AI 模型时用的键（快速模型用语言对）
 
 
 # ----------------------------------------------------------------------
 # 模型下载 / 导入（后台进行，不弹出会挡住界面的模态对话框）
 # ----------------------------------------------------------------------
-def pair_name(pair: Tuple[str, str]) -> str:
+def pair_name(pair) -> str:
+    if pair == AI:
+        return "AI 翻译"
     return f"{ot.LANG_NAMES[pair[0]]}→{ot.LANG_NAMES[pair[1]]}"
+
+
+def model_name(key) -> str:
+    return "AI 翻译模型" if key == AI else f"{pair_name(key)}离线翻译模型"
+
+
+def fmt_size(n: int) -> str:
+    return f"{n / 1073741824:.1f} GB" if n >= 1 << 30 else f"{max(1, round(n / 1048576))} MB"
 
 
 def warm_up_async(ocr: bool = False):
@@ -58,69 +70,88 @@ class ModelDownloads(QObject):
     """下载 / 导入离线翻译模型。在后台线程里做（守护线程，退出程序时不会卡住），
     通过信号回到界面线程。翻译小窗和“离线翻译模型”菜单共用同一份下载。"""
 
-    progress = pyqtSignal(object, int, int)     # 语言对, 已下载字节, 总字节(未知为 0)
-    finished = pyqtSignal(object, str)          # 语言对, 空串=成功，否则是错误提示
-    installed = pyqtSignal(object)              # 某个语言对的模型装好了（下载或导入）
+    progress = pyqtSignal(object, int, int)     # 键（语言对或 "ai"）, 已下载字节, 总字节(未知为 0)
+    finished = pyqtSignal(object, str)          # 键, 空串=成功，否则是错误提示
+    installed = pyqtSignal(object)              # 某个模型装好了（下载或导入）
 
     def __init__(self):
         super().__init__()
-        self._running: dict = {}                # 语言对 → 取消标记（threading.Event）
-        # 先于其他接收者处理：它们收到“完成”时，这个语言对已经不算在下载中了
+        self._running: dict = {}                # 键 → 取消标记（threading.Event）
+        # 先于其他接收者处理：它们收到“完成”时，这个模型已经不算在下载中了
         self.finished.connect(self._forget)
 
-    def is_running(self, pair) -> bool:
-        return tuple(pair) in self._running
+    @staticmethod
+    def _key(key):
+        return AI if key == AI else tuple(key)
 
-    def start(self, pair: Tuple[str, str]):
-        pair = tuple(pair)
-        if pair in self._running:
+    def is_running(self, key) -> bool:
+        return self._key(key) in self._running
+
+    def start(self, key):
+        key = self._key(key)
+        if key in self._running:
             return
         cancel = threading.Event()
-        self._running[pair] = cancel
+        self._running[key] = cancel
 
         def cb(done, total):
-            self.progress.emit(pair, int(done), int(total))
+            self.progress.emit(key, int(done), int(total))
             return not cancel.is_set()
 
         def run():
             msg = ""
             try:
-                ot.download_package(pair, cb)
-            except ot.TranslateError as e:
+                if key == AI:
+                    llm.download(cb)
+                else:
+                    ot.download_package(key, cb)
+            except (ot.TranslateError, llm.LlmError) as e:
                 msg = str(e)
             except Exception as e:  # pragma: no cover - 兜底
                 msg = f"下载失败：{e}"
-            self.finished.emit(pair, msg)
+            self.finished.emit(key, msg)
 
-        threading.Thread(target=run, name=f"ModelDownload-{pair[0]}_{pair[1]}", daemon=True).start()
+        threading.Thread(target=run, name=f"ModelDownload-{key}", daemon=True).start()
 
-    def cancel(self, pair):
-        ev = self._running.get(tuple(pair))
+    def cancel(self, key):
+        ev = self._running.get(self._key(key))
         if ev is not None:
             ev.set()
 
-    def _forget(self, pair, msg):
-        self._running.pop(tuple(pair), None)
+    def _forget(self, key, msg):
+        self._running.pop(self._key(key), None)
         if not msg:
             warm_up_async()
-            self.installed.emit(tuple(pair))
+            self.installed.emit(self._key(key))
 
-    def import_file(self, path: str, done: Callable[[Optional[Tuple[str, str]], str], None]):
-        """在后台解压安装模型文件，装完在界面线程调用 done(语言对或 None, 错误提示)。"""
+    def import_file(self, path: str, done: Callable[[object, str], None]):
+        """在后台安装模型文件（快速模型 .argosmodel，或 AI 模型 .gguf / 运行库 .zip），
+        装完在界面线程调用 done(键或 None, 提示)。键不为 None 时提示只是补充说明。"""
         relay = _Relay(self)
 
-        def finish(pair, msg):
-            done(pair, msg)
-            if pair is not None and not msg:
-                self.installed.emit(tuple(pair))
+        def finish(key, msg):
+            done(key, msg)
+            if key is not None and (key != AI or llm.is_installed()):
+                self.installed.emit(key)
             relay.deleteLater()
         relay.done.connect(finish)
 
         def run():
             try:
+                kind = llm.import_file(path)
+                if kind is not None:
+                    note = "" if llm.is_installed() else (
+                        "已导入 AI 模型，还缺运行库（约 27 MB），点“下载 AI 模型”只会下载缺的部分"
+                        if kind == "model" else "已导入 AI 运行库，还缺模型文件")
+                    relay.done.emit(AI, note)
+                    return
+                if not str(path).lower().endswith(".argosmodel"):
+                    raise ot.TranslateError(
+                        f"不认识这个文件。支持：AI 模型 {llm.MODEL.name}、AI 运行库 {llm.RUNTIME.name}，"
+                        "或快速模型 .argosmodel")
                 pair = ot.install_package(Path(path))
-                relay.done.emit(pair, "")
-            except ot.TranslateError as e:
+                relay.done.emit(tuple(pair), "")
+            except (ot.TranslateError, llm.LlmError) as e:
                 relay.done.emit(None, str(e))
             except Exception as e:  # pragma: no cover
                 relay.done.emit(None, f"导入失败：{e}")
@@ -142,53 +173,59 @@ def downloads() -> ModelDownloads:
 
 
 def choose_model_file(parent: QWidget) -> str:
-    path, _ = QFileDialog.getOpenFileName(parent, "导入离线翻译模型", "",
-                                          "Argos 模型 (*.argosmodel *.zip);;所有文件 (*)")
+    path, _ = QFileDialog.getOpenFileName(
+        parent, "导入翻译模型", "",
+        "翻译模型 (*.gguf *.argosmodel *.zip);;AI 翻译模型 (*.gguf);;快速翻译模型 (*.argosmodel *.zip);;所有文件 (*)")
     return path
 
 
 def import_model(parent: QWidget) -> bool:
-    """选择模型文件并导入（“离线翻译模型”菜单用）。"""
+    """选择模型文件并导入（“翻译模型”管理里用）。"""
     path = choose_model_file(parent)
     if not path:
         return False
     QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
     try:
-        pair = ot.install_package(Path(path))
-    except ot.TranslateError as e:
+        kind = llm.import_file(path)
+        key = AI if kind is not None else tuple(ot.install_package(Path(path)))
+    except (ot.TranslateError, llm.LlmError) as e:
         QApplication.restoreOverrideCursor()
         QMessageBox.warning(parent, "导入失败", str(e))
         return False
     QApplication.restoreOverrideCursor()
+    if key == AI and not llm.is_installed():
+        QMessageBox.information(parent, "导入完成", "已导入。AI 翻译还缺" + (
+            "运行库（约 27 MB），点“下载 AI 模型”只会下载缺的部分。" if kind == "model" else "模型文件。"))
+        return True
     warm_up_async()
-    downloads().installed.emit(tuple(pair))
-    QMessageBox.information(parent, "导入完成", f"已导入{pair_name(pair)}离线翻译模型。")
+    downloads().installed.emit(key)
+    QMessageBox.information(parent, "导入完成", f"已导入{model_name(key)}。")
     return True
 
 
-def download_model(parent: QWidget, pair: Tuple[str, str]) -> bool:
+def download_model(parent: QWidget, key) -> bool:
     """在主窗口里下载模型（带进度的对话框，可取消）。成功返回 True。"""
-    pair = tuple(pair)
-    name = pair_name(pair)
     mgr = downloads()
-    dlg = QProgressDialog(f"正在下载{name}离线翻译模型…", "取消", 0, 0, parent)
+    key = mgr._key(key)
+    name = model_name(key)
+    dlg = QProgressDialog(f"正在下载{name}…", "取消", 0, 0, parent)
     dlg.setWindowTitle("下载模型")
     dlg.setWindowModality(Qt.WindowModality.WindowModal)
     dlg.setMinimumDuration(0)
     outcome = {"msg": None}
 
     def on_progress(p, done, total):
-        if p != pair:
+        if p != key:
             return
         if total > 0:
             dlg.setMaximum(1000)
             dlg.setValue(int(done * 1000 / total))
-            dlg.setLabelText(f"正在下载{name}离线翻译模型… {done / 1048576:.1f} / {total / 1048576:.1f} MB")
+            dlg.setLabelText(f"正在下载{name}… {done / 1048576:.1f} / {total / 1048576:.1f} MB")
         else:
-            dlg.setLabelText(f"正在下载{name}离线翻译模型… {done / 1048576:.1f} MB")
+            dlg.setLabelText(f"正在下载{name}… {done / 1048576:.1f} MB")
 
     def on_finished(p, msg):
-        if p != pair:
+        if p != key:
             return
         outcome["msg"] = msg
         dlg.reset()
@@ -196,8 +233,8 @@ def download_model(parent: QWidget, pair: Tuple[str, str]) -> bool:
 
     mgr.progress.connect(on_progress)
     mgr.finished.connect(on_finished)
-    dlg.canceled.connect(lambda: mgr.cancel(pair))
-    mgr.start(pair)
+    dlg.canceled.connect(lambda: mgr.cancel(key))
+    mgr.start(key)
     if outcome["msg"] is None:
         dlg.exec()
     mgr.progress.disconnect(on_progress)
@@ -205,28 +242,37 @@ def download_model(parent: QWidget, pair: Tuple[str, str]) -> bool:
     if outcome["msg"] is None:
         outcome["msg"] = "已取消下载"
     if outcome["msg"]:
-        QMessageBox.warning(parent, "没有装好模型",
-                            outcome["msg"] + "\n\n网络不通时，可以在别处下载 .argosmodel 文件后用“从文件导入”。")
+        hint = ("网络不通时，可以在别处下载 " + llm.MODEL.name + " 后用“从文件导入”。" if key == AI
+                else "网络不通时，可以在别处下载 .argosmodel 文件后用“从文件导入”。")
+        QMessageBox.warning(parent, "没有装好模型", outcome["msg"] + "\n\n" + hint)
         return False
     return True
 
 
 class _ModelPanel(QFrame):
-    """翻译小窗里的“缺少模型”提示条：直接在小窗里下载或导入，带进度条和取消按钮。"""
+    """“缺少模型”提示条：直接下载或导入，带进度条和取消按钮。
+    选的是 AI 翻译时主推 AI 模型，另给一个“先用快速模型”的小下载。"""
 
-    installed = pyqtSignal(object)      # 装好了某个语言对
+    installed = pyqtSignal(object)      # 装好了某个模型（键）
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setObjectName("modelPanel")
-        self.setStyleSheet("#modelPanel{background:#fff8e1;border:1px solid #f0d58c;border-radius:4px;}")
-        self._pair: Optional[Tuple[str, str]] = None
+        self.setStyleSheet("#modelPanel{background:#fff8e1;border:1px solid #f0d58c;border-radius:4px;}"
+                           "#modelNote{color:#7a6a3a;font-size:11px;}")
+        self._pair: Optional[Tuple[str, str]] = None     # 要翻译的语言对（快速模型按语言对下载）
+        self._key = None                                 # 主推下载的模型：AI 或语言对
+        self._active = None                              # 正在下载 / 导入的模型
         lay = QVBoxLayout(self)
         lay.setContentsMargins(8, 6, 8, 6)
         lay.setSpacing(4)
         self._msg = QLabel()
         self._msg.setWordWrap(True)
         lay.addWidget(self._msg)
+        self._note = QLabel()
+        self._note.setObjectName("modelNote")
+        self._note.setWordWrap(True)
+        lay.addWidget(self._note)
         self._bar = QProgressBar()
         self._bar.setTextVisible(True)
         self._bar.hide()
@@ -235,14 +281,15 @@ class _ModelPanel(QFrame):
         self.download_btn = QPushButton("下载模型")
         self.download_btn.setDefault(True)
         self.download_btn.clicked.connect(self._download)
+        self.fast_btn = QPushButton("先用快速模型")
+        self.fast_btn.clicked.connect(self._download_fast)
         self.import_btn = QPushButton("从文件导入…")
         self.import_btn.clicked.connect(self._import)
         self.cancel_btn = QPushButton("取消下载")
         self.cancel_btn.clicked.connect(self._cancel)
         self.cancel_btn.hide()
-        row.addWidget(self.download_btn)
-        row.addWidget(self.import_btn)
-        row.addWidget(self.cancel_btn)
+        for b in (self.download_btn, self.fast_btn, self.import_btn, self.cancel_btn):
+            row.addWidget(b)
         row.addStretch(1)
         lay.addLayout(row)
         mgr = downloads()
@@ -254,18 +301,40 @@ class _ModelPanel(QFrame):
     def pair(self):
         return self._pair
 
-    def show_for(self, pair: Tuple[str, str], note: str = ""):
-        self._pair = tuple(pair)
-        busy = downloads().is_running(self._pair)
-        self._set_busy(busy)
-        if not busy:
+    def show_for(self, pair: Optional[Tuple[str, str]], note: str = ""):
+        self._pair = tuple(pair) if pair else None
+        self._key = AI if ot.ai_wanted_but_missing() or self._pair is None else self._pair
+        mgr = downloads()
+        self._active = next((k for k in (self._key, self._pair) if k is not None and mgr.is_running(k)), None)
+        self._set_busy(self._active is not None)
+        if self._active is None:
+            self._describe(note)
+        self.show()
+
+    def _describe(self, note: str = ""):
+        fast_ok = self._pair is not None and ot.is_installed(self._pair)
+        if self._key == AI:
+            need = llm.remaining_download_bytes()
+            self._msg.setText(note or (
+                f"AI 翻译需要先下载翻译模型和运行库（约 {fmt_size(need)}），只下载一次，"
+                "以后不联网也能翻译；专业术语、长句都译得准。"))
+            self._note.setText(llm.LICENSE_NOTE + "下载中断了下次会接着下。")
+            self._note.show()
+            self.download_btn.setText(f"下载 AI 模型（{fmt_size(need)}）")
+            self.fast_btn.setVisible(self._pair is not None and not fast_ok)
+            self.fast_btn.setToolTip(f"先下载约 70 MB 的{pair_name(self._pair)}快速模型马上能用；"
+                                     "AI 模型下好后自动换成 AI 译文" if self._pair else "")
+        else:
             self._msg.setText(note or (
                 f"第一次使用{pair_name(self._pair)}翻译，需要先下载离线翻译模型（约 70 MB）。"
                 "只需下载一次，以后不联网也能翻译。"))
-        self.show()
+            self._note.hide()
+            self.download_btn.setText("下载模型")
+            self.fast_btn.hide()
 
     def _set_busy(self, busy: bool, text: str = ""):
         self.download_btn.setEnabled(not busy)
+        self.fast_btn.setEnabled(not busy)
         self.import_btn.setEnabled(not busy)
         self.cancel_btn.setVisible(busy)
         self.cancel_btn.setEnabled(True)
@@ -273,17 +342,24 @@ class _ModelPanel(QFrame):
         self._bar.setVisible(busy)
         if busy:
             self._bar.setRange(0, 0)
-            self._msg.setText(text or f"正在下载{pair_name(self._pair)}离线翻译模型…")
+            self._msg.setText(text or f"正在下载{model_name(self._active)}…")
+
+    def _start(self, key):
+        if key is None:
+            return
+        self._active = key
+        self._set_busy(True)
+        downloads().start(key)
 
     def _download(self):
-        if self._pair is None:
-            return
-        self._set_busy(True)
-        downloads().start(self._pair)
+        self._start(self._key)
+
+    def _download_fast(self):
+        self._start(self._pair)
 
     def _cancel(self):
-        if self._pair is not None:
-            downloads().cancel(self._pair)
+        if self._active is not None:
+            downloads().cancel(self._active)
             self.cancel_btn.setEnabled(False)
             self.cancel_btn.setText("正在取消…")
 
@@ -291,20 +367,26 @@ class _ModelPanel(QFrame):
         path = choose_model_file(self.window())
         if not path:
             return
-        self._set_busy(True, "正在导入模型文件…")
+        self._active = "import"
+        self._set_busy(True, "正在导入模型文件（AI 模型要先校验，约十几秒）…")
         self.cancel_btn.hide()
         downloads().import_file(path, self._on_imported)
 
-    def _on_imported(self, pair, msg):
-        if msg:
+    def _on_imported(self, key, msg):
+        self._active = None
+        if key is None:
             self._set_busy(False)
             self._msg.setText(f"导入没有成功：{msg}")
             return
+        if key == AI and not llm.is_installed():
+            self._set_busy(False)
+            self._describe(msg)
+            return
         warm_up_async()
-        self._done(tuple(pair))
+        self._done(key)
 
-    def _on_progress(self, pair, done, total):
-        if pair != self._pair:
+    def _on_progress(self, key, done, total):
+        if key != self._active:
             return
         if total > 0:
             self._bar.setRange(0, 1000)
@@ -313,21 +395,26 @@ class _ModelPanel(QFrame):
         else:
             self._bar.setFormat(f"{done / 1048576:.1f} MB")
 
-    def _on_finished(self, pair, msg):
-        if pair != self._pair:
+    def _on_finished(self, key, msg):
+        if key != self._active:
             return
+        self._active = None
         if msg:
             self._set_busy(False)
-            self._msg.setText(f"下载没有完成：{msg}\n可以再试一次；网络不通时，可以在别处下载"
-                              " .argosmodel 文件后点“从文件导入”。")
+            self._describe()
+            if msg.startswith("已取消"):
+                self._msg.setText(msg if key == AI else "已取消下载。")
+                return
+            hint = (f"在别处下载 {llm.MODEL.name} 后点“从文件导入”" if key == AI
+                    else "在别处下载 .argosmodel 文件后点“从文件导入”")
+            self._msg.setText(f"下载没有完成：{msg}\n可以再试一次；网络不通时，可以{hint}。")
             return
-        self._done(pair)
+        self._done(key)
 
-    def _done(self, pair):
+    def _done(self, key):
         self._set_busy(False)
-        if self._pair == pair or self._pair is None:
-            self.hide()
-        self.installed.emit(pair)
+        self.hide()
+        self.installed.emit(key)
 
 
 # ----------------------------------------------------------------------
@@ -362,10 +449,10 @@ class ModelPrompt(QWidget):
         self.panel = _ModelPanel(self)
         self.panel.installed.connect(lambda _p: self.hide())
         lay.addWidget(self.panel)
-        self.setMinimumWidth(380)
+        self.setMinimumWidth(420)
 
-    def show_for(self, pair: Tuple[str, str], near: Optional[QRect] = None):
-        self.panel.show_for(tuple(pair))
+    def show_for(self, pair: Optional[Tuple[str, str]], near: Optional[QRect] = None, note: str = ""):
+        self.panel.show_for(pair, note)
         self.adjustSize()
         if near is not None:
             place_near(self, near)
@@ -374,6 +461,7 @@ class ModelPrompt(QWidget):
 
 
 _prompt: Optional[ModelPrompt] = None
+_ai_offered = False
 
 
 def model_prompt() -> ModelPrompt:
@@ -381,6 +469,20 @@ def model_prompt() -> ModelPrompt:
     if _prompt is None:
         _prompt = ModelPrompt()
     return _prompt
+
+
+def offer_ai(pair, near: Optional[QRect] = None):
+    """选了 AI 翻译但还没下载 AI 模型、先用快速模型译出来时：提示一次（每次运行最多一次）。"""
+    global _ai_offered
+    if _ai_offered or not ot.ai_wanted_but_missing() or downloads().is_running(AI):
+        return
+    _ai_offered = True
+    if _prompt is not None and _prompt.isVisible():
+        return
+    model_prompt().show_for(pair, near, note=(
+        f"现在先用快速模型翻译，专业术语和长句可能译得不准。下载 AI 翻译模型（约 "
+        f"{fmt_size(llm.remaining_download_bytes())}）后会自动换成 AI 译文，以后不联网也能用。\n"
+        "不想用 AI 翻译，可以在“翻译引擎”里选“快速”。"))
 
 
 # ----------------------------------------------------------------------
@@ -721,6 +823,7 @@ class LiveScreenBox(TranslateSession):
         self._waiting = False        # 等内容停下来再识字（滚动中不识）
         self._sig = None
         self._closed = False
+        self._prompted = False
         self.excluded = False
         self.layer = _LayerWindow(self)
         self.frame = _FrameWindow(self)
@@ -751,8 +854,11 @@ class LiveScreenBox(TranslateSession):
     # -- 状态 --
     @property
     def showing_translation(self) -> bool:
-        return (self.state == "done" and not self.show_original and not self.adjusting
+        return (self.translation_ready and not self.show_original and not self.adjusting
                 and not self._stale)
+
+    def layout_right(self) -> Optional[float]:
+        return float(self.region.width() - 1)
 
     def set_show_original(self, on: bool):
         self.show_original = bool(on)
@@ -771,7 +877,7 @@ class LiveScreenBox(TranslateSession):
         if text:
             QApplication.clipboard().setText(text)
             self.frame.set_status("已复制译文", "#1f7a3a")
-            QTimer.singleShot(1500, self._sync)
+            QTimer.singleShot(1500, self._update_ui)
 
     def refresh(self):
         self.capture_now()
@@ -839,16 +945,18 @@ class LiveScreenBox(TranslateSession):
         self.run(message="识字中…", image=qimage_rgb(img), ocr=True, origin=(0.0, 0.0), scale=scale)
 
     def _poll(self):
-        if self._closed or not self.live or self.adjusting or self.state == "busy":
+        if self._closed or not self.live or self.adjusting:
             return
         img = self._grab_now()
         sig = _signature(img)
         if sig is None:
             return
         if _differs(sig, self._sig):
-            # 内容在变：先把旧译文拿掉（免得盖在别的文字上），等它停下来再识字
+            # 内容在变：先把旧译文拿掉（免得盖在别的文字上），正在翻的也作废，等它停下来再识字
             self._sig = sig
             self._waiting = True
+            if self.state == "busy":
+                self.cancel_current("内容有变化…")
             if not self._stale:
                 self._stale = True
                 self.layer.update()
@@ -858,16 +966,28 @@ class LiveScreenBox(TranslateSession):
             self._translate_image(img)
 
     def _sync(self):
+        """翻译状态变了（开始、译完一块、全部译完、出错）。"""
         if self._closed:
             return
-        if self.state in ("done", "empty", "error", "model"):
+        # 新内容的译文（哪怕只译完一块）来了，或者确定没有译文：不再藏着
+        if self._fresh or self.state in ("empty", "error", "model"):
             self._stale = False
+        self._update_ui()
+
+    def _update_ui(self):
+        if self._closed:
+            return
         colors = {"error": "#b3261e", "model": "#9a6200", "done": "#1f5fbf"}
         self.frame.set_status(self.status_text(), colors.get(self.state, "#666"))
         self.frame.dir_btn.setText(TARGET_LABELS[self.target])
         self.layer.update()
-        if self.state == "model" and self.missing_pair:
+        if self.state == "model" and self.missing_pair and not self._prompted:
+            self._prompted = True          # 每次缺模型只弹一次，不在每次状态刷新时都弹
             model_prompt().show_for(self.missing_pair, near=self.region)
+        elif self.state != "model":
+            self._prompted = False
+        if self.fell_back_to_fast:
+            offer_ai(self.direction_pair(), self.region)
 
     # -- 关闭 --
     def suspend(self):
@@ -898,24 +1018,52 @@ class LiveScreenBox(TranslateSession):
 
 
 class ScreenTranslator(QObject):
-    """截图翻译：框选屏幕任意区域 → 在原位显示译文的实时翻译框。"""
+    """截图翻译：框选屏幕任意区域 → 在原位显示译文的实时翻译框。
+
+    minimize_editor 为真时，编辑器在最前面的话先把它最小化再截屏（方便翻译它后面的网页、
+    软件），关掉翻译框或取消框选后自动还原。编辑器本来就在后面时不动它。"""
+
+    MINIMIZE_WAIT_MS = 400      # 等最小化动画结束再截屏
 
     def __init__(self, parent_widget: QWidget):
         super().__init__(parent_widget)
         self._parent = parent_widget
         self._overlays: List[_ScreenOverlay] = []
         self._shots = {}
+        self._starting = False
         self.box: Optional[LiveScreenBox] = None
+        self.minimize_editor = True
+        self._minimized: Optional[QWidget] = None
+        self._restore_state = Qt.WindowState.WindowNoState
 
     def start(self):
-        if self._overlays:
+        if self._overlays or self._starting:
             return
+        self._starting = True
         if self.box is not None:
             self.box.suspend()
-        # 等翻译框真正消失再截屏
-        QTimer.singleShot(120, self._grab_and_show)
+        delay = 120             # 等翻译框真正消失再截屏
+        win = self._parent.window() if self._parent is not None else None
+        if (self.minimize_editor and win is not None and win.isVisible() and not win.isMinimized()
+                and win.isActiveWindow()):
+            self._minimized = win
+            self._restore_state = win.windowState()
+            win.showMinimized()
+            delay = self.MINIMIZE_WAIT_MS
+        QTimer.singleShot(delay, self._grab_and_show)
+
+    def _restore_editor(self):
+        win, self._minimized = self._minimized, None
+        if win is None or not win.isMinimized():
+            return          # 用户已经自己把它切回来了
+        state = (self._restore_state & ~Qt.WindowState.WindowMinimized) | Qt.WindowState.WindowActive
+        win.setWindowState(state)
+        win.show()
+        win.raise_()
+        win.activateWindow()
 
     def _grab_and_show(self):
+        self._starting = False
         # 用户框选的这一两秒里先把识字、翻译模型加载好
         warm_up_async(ocr=True)
         for screen in QGuiApplication.screens():
@@ -943,19 +1091,23 @@ class ScreenTranslator(QObject):
         self._close_overlays()
         if self.box is not None:
             self.box.resume()
+        else:
+            self._restore_editor()
 
     def _on_selected(self, screen: QScreen, r: QRect):
         shot = self._shots.get(id(screen))
         self._close_overlays()
         if shot is None:
+            self._restore_editor()
             return
         first = _crop(shot, r).toImage()
         self.open_box(r.translated(screen.geometry().topLeft()), first)
 
     def open_box(self, global_rect: QRect, first_shot: Optional[QImage] = None) -> LiveScreenBox:
         """在屏幕区域 global_rect（逻辑坐标）上打开实时翻译框（同时只有一个）。"""
-        if self.box is not None:
-            self.box.close()
+        old, self.box = self.box, None          # 换框不算“关掉翻译框”，编辑器不还原
+        if old is not None:
+            old.close()
         box = LiveScreenBox(global_rect, first_shot)
         box.closed.connect(lambda b=box: self._on_box_closed(b))
         self.box = box
@@ -964,10 +1116,16 @@ class ScreenTranslator(QObject):
     def _on_box_closed(self, box):
         if self.box is box:
             self.box = None
+            self._restore_editor()
+
+    def engine_changed(self):
+        if self.box is not None:
+            self.box.engine_changed()
 
     def shutdown(self):
         """退出程序前调用：关掉翻译框，等后台线程结束。"""
         self._close_overlays()
+        self._minimized = None
         if self.box is not None:
             self.box.close()
 
