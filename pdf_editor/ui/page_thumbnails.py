@@ -10,8 +10,10 @@
 import logging
 from typing import Optional, Dict, List
 
-from PyQt6.QtCore import pyqtSignal, Qt, QSize
-from PyQt6.QtGui import QPixmap, QIcon
+import time
+
+from PyQt6.QtCore import pyqtSignal, Qt, QSize, QTimer
+from PyQt6.QtGui import QPixmap, QIcon, QColor, QPainter
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QListWidget, QListWidgetItem,
     QAbstractItemView, QMenu,
@@ -72,6 +74,12 @@ class PageThumbnailsWidget(QWidget):
         self._current_index: int = -1
         # 缩略图缓存 page_index -> QPixmap
         self._thumb_cache: Dict[int, QPixmap] = {}
+        # 只渲染滚动到眼前的缩略图：打开几百页的文件也不用先把每页都画一遍
+        self._fill_timer = QTimer(self)
+        self._fill_timer.setSingleShot(True)
+        self._fill_timer.setInterval(15)
+        self._fill_timer.timeout.connect(self._fill_visible)
+        self._needs_layout = False
 
         self._init_ui()
 
@@ -98,8 +106,17 @@ class PageThumbnailsWidget(QWidget):
         self._list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self._list.customContextMenuRequested.connect(self._show_menu)
         self._list.page_dropped.connect(lambda a, b: self.page_action_requested.emit("move", [a, b]))
+        self._list.verticalScrollBar().valueChanged.connect(lambda _v: self._fill_timer.start())
 
         layout.addWidget(self._list)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._fill_timer.start()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._fill_timer.start()
 
     # ------------------------------------------------------------------
     def set_document(self, document: Optional[Document], renderer: Optional[PageRenderer]):
@@ -118,9 +135,9 @@ class PageThumbnailsWidget(QWidget):
             self._list.setCurrentRow(self._current_index)
 
     def refresh_page(self, index: int):
-        """只刷新一页的缩略图（编辑内容后调用）。"""
+        """只刷新一页的缩略图（编辑内容后调用）。看不到的那页等滚动到时再画。"""
         self._thumb_cache.pop(index, None)
-        if 0 <= index < self._list.count():
+        if 0 <= index < self._list.count() and self._item_in_view(self._list.item(index)):
             pix = self._get_thumbnail(index)
             if pix:
                 self._list.item(index).setIcon(QIcon(pix))
@@ -188,15 +205,74 @@ class PageThumbnailsWidget(QWidget):
         self._list.clear()
         if not self._document or not self._renderer:
             return
+        # 先放同样大小的白色占位图，真正的缩略图滚动到眼前时再渲染
+        placeholders: Dict[tuple, QIcon] = {}
+        dpr = max(1.0, float(self._list.devicePixelRatioF()))
         for i, page in enumerate(self._document.pages):
             item = QListWidgetItem()
             item.setData(Qt.ItemDataRole.UserRole, i)
             item.setText(str(i + 1))
             item.setTextAlignment(Qt.AlignmentFlag.AlignHCenter)
-            thumb = self._get_thumbnail(i)
-            if thumb:
-                item.setIcon(QIcon(thumb))
+            size = self._thumb_size(page)
+            icon = placeholders.get(size)
+            if icon is None:
+                icon = placeholders[size] = QIcon(self._placeholder(size, dpr))
+            item.setIcon(icon)
             self._list.addItem(item)
+        self._needs_layout = True
+        self._fill_timer.start()
+
+    def _thumb_size(self, page) -> tuple:
+        """缩略图大小（逻辑像素），与 _get_thumbnail 渲染出来的一致。"""
+        try:
+            from ..core.page_geometry import display_box, box_size
+            page_w, page_h = box_size(display_box(page))
+            if self._renderer.extra_rotation(page) in (90, 270):
+                page_w, page_h = page_h, page_w
+        except Exception:
+            page_w, page_h = 595.0, 842.0
+        zoom = min(THUMB_WIDTH / max(page_w, 1), MAX_THUMB_HEIGHT / max(page_h, 1))
+        return (max(1, int(page_w * zoom)), max(1, int(page_h * zoom)))
+
+    @staticmethod
+    def _placeholder(size: tuple, dpr: float) -> QPixmap:
+        pix = QPixmap(max(1, int(size[0] * dpr)), max(1, int(size[1] * dpr)))
+        pix.fill(QColor(255, 255, 255))
+        p = QPainter(pix)
+        p.setPen(QColor(220, 220, 220))
+        p.drawRect(0, 0, pix.width() - 1, pix.height() - 1)
+        p.end()
+        pix.setDevicePixelRatio(dpr)
+        return pix
+
+    def _item_in_view(self, item, margin: int = 0) -> bool:
+        vp = self._list.viewport().rect().adjusted(0, -margin, 0, margin)
+        return self._list.visualItemRect(item).intersects(vp)
+
+    def _fill_visible(self):
+        """给看得到的（和上下各一屏内的）缩略图换上真正的页面图。每次最多占用约 40 毫秒。"""
+        if not self._document or not self._renderer or not self.isVisible():
+            return
+        if self._needs_layout:
+            self._needs_layout = False
+            self._list.doItemsLayout()
+        margin = self._list.viewport().height()
+        deadline = time.perf_counter() + 0.04
+        pending = False
+        for row in range(self._list.count()):
+            if row in self._thumb_cache:
+                continue
+            item = self._list.item(row)
+            if not self._item_in_view(item, margin):
+                continue
+            if time.perf_counter() > deadline:
+                pending = True
+                break
+            pix = self._get_thumbnail(row)
+            if pix:
+                item.setIcon(QIcon(pix))
+        if pending:
+            self._fill_timer.start()
 
     def _get_thumbnail(self, page_index: int) -> Optional[QPixmap]:
         """获取指定页的缩略图，利用缓存。"""

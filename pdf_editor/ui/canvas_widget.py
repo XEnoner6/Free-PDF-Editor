@@ -4,13 +4,15 @@
 """
 
 import logging
+import math
+from collections import OrderedDict
 from typing import Optional, Tuple, Dict, Any, List
 
 import fitz  # PyMuPDF (用于截图捕获模式)
 from PyQt6.QtCore import Qt, QPointF, QRect, QRectF, QTimer, pyqtSignal
 from PyQt6.QtGui import (
     QKeySequence,
-    QPainter, QPixmap, QImage, QPen, QBrush, QColor, QFont,
+    QPainter, QPixmap, QImage, QPen, QBrush, QColor, QFont, QLinearGradient,
     QCursor, QMouseEvent, QWheelEvent, QKeyEvent, QPaintEvent,
     QResizeEvent, QAction
 )
@@ -53,6 +55,14 @@ ACTUAL_SIZE_ZOOM = 96.0 / 72.0
 
 
 SCROLLBAR_SIZE = 14
+
+# 页面位图缓存上限（字节）。超出时先丢最久没看的页，屏幕上正显示的页不丢。
+PAGE_CACHE_BUDGET = 320 * 1024 * 1024
+# 缩放停下多久后再按新倍数重新渲染（毫秒）；缩放过程中先拉伸旧图显示
+ZOOM_SETTLE_MS = 150
+# 空闲多久后开始预先渲染前后几页（毫秒），以及预渲染前后各几页
+PREFETCH_IDLE_MS = 180
+PREFETCH_PAGES = 2
 
 # 批注工具：画布模式名 → 批注类型
 ANNOT_MODES = {
@@ -220,8 +230,22 @@ class CanvasWidget(QWidget):
         # 渲染与选择
         self._renderer: Optional[PageRenderer] = None
         self._selection: SelectionManager = SelectionManager()
+        self._dims_cache: Optional[tuple] = None
         self._page_images_dirty: bool = True
-        self._cached_images: Dict[tuple, QImage] = {}  # (page_index, zoom_rounded) → rendered image
+        # (id(page), 缩放, 像素比, 着色) → (page, 渲染好的图像)；按最近使用排序，总大小有上限
+        self._cached_images: "OrderedDict[tuple, Tuple[Page, Optional[QImage]]]" = OrderedDict()
+        # 缩放过程中暂时拉伸显示的旧图：id(page) → 图像
+        self._zoom_fallback: Dict[int, QImage] = {}
+        self._zoom_settle = QTimer(self)
+        self._zoom_settle.setSingleShot(True)
+        self._zoom_settle.setInterval(ZOOM_SETTLE_MS)
+        self._zoom_settle.timeout.connect(self.update)
+        self._prefetch_timer = QTimer(self)
+        self._prefetch_timer.setSingleShot(True)
+        self._prefetch_timer.setInterval(PREFETCH_IDLE_MS)
+        self._prefetch_timer.timeout.connect(self._prefetch_step)
+        # 拖动对象时的预览：[(对象, 原位置截图, 原外接框（页面坐标）, 原 rect, 原角度)]
+        self._drag_ghosts: Optional[list] = None
 
         # 编辑器引用
         self.text_editor: Optional[TextEditor] = None
@@ -436,11 +460,13 @@ class CanvasWidget(QWidget):
         self._document = document
         self._page_images_dirty = True
         self._cached_images.clear()
+        self._zoom_fallback.clear()
         self._layout_cache = None
         self._selection.clear_selection()
         self._drag_active = False
         self._drag_item = None
         self._drag_group = []
+        self._drag_ghosts = None
         if keep_view and document and document.pages:
             self._current_page_index = min(self._current_page_index, len(document.pages) - 1)
             self.update_view()
@@ -616,6 +642,10 @@ class CanvasWidget(QWidget):
         # 记住锚点落在哪一页的哪个位置，缩放后让它停在屏幕同一处
         # （页间距按像素固定，不能简单地按文档坐标等比换算）
         idx, ppos = self._to_page_coord(QPointF(ax, ay))
+        # 连续缩放（Ctrl+滚轮）时先把现有页面图拉伸显示，停下来后再渲染清晰的，
+        # 不必每转一格滚轮就把可见页全部重新渲染一遍
+        self._remember_zoom_fallback()
+        self._zoom_settle.start()
         self._zoom = zoom
         layout = self._layout()
         rect = layout.rect(idx) if idx >= 0 else None
@@ -626,9 +656,6 @@ class CanvasWidget(QWidget):
         else:
             self._scroll_y = 0.0
             self._scroll_x = 0.0
-        old_keys = [k for k in self._cached_images if abs(k[1] - old_zoom) < 0.01]
-        for k in old_keys:
-            del self._cached_images[k]
         self._clamp_scroll()
         self.update_view()
         self.zoom_changed.emit(self._zoom)
@@ -645,7 +672,7 @@ class CanvasWidget(QWidget):
         self._flip_acc = 0
         if old != index:
             self.page_changed.emit(index)
-        self._page_images_dirty = True
+        # 翻页不改变页面内容，已渲染好的页面图像继续使用
         self.update_view()
 
     def next_page(self):
@@ -707,6 +734,7 @@ class CanvasWidget(QWidget):
             return
         self._tint = mode
         self._cached_images.clear()
+        self._zoom_fallback.clear()
         self.update()
 
     def _apply_tint(self, img: Optional[QImage]) -> Optional[QImage]:
@@ -737,10 +765,36 @@ class CanvasWidget(QWidget):
         w, h = pgeo.box_size(pgeo.display_box(page))
         return pgeo.rotated_size(w, h, pgeo.extra_rotation(page))
 
+    @property
+    def _page_images_dirty(self) -> bool:
+        return self._images_dirty_flag
+
+    @_page_images_dirty.setter
+    def _page_images_dirty(self, value: bool):
+        # 页面内容变了，大小也可能变：下次排版重新量
+        self._images_dirty_flag = value
+        if value:
+            self._dims_cache = None
+
+    def _all_page_dims(self) -> tuple:
+        """所有页面的显示尺寸。一次事件处理里会排版几十次，几百页的文件逐页去量很慢，
+        所以量一次后留到这一轮事件处理结束（页面重新渲染或标记改动时立即作废）。"""
+        pages = self._document.pages if self._document else []
+        cached = self._dims_cache
+        if cached is not None and cached[0] is pages and len(cached[1]) == len(pages):
+            return cached[1]
+        dims = tuple(self._page_dims(p) for p in pages)
+        if cached is None:
+            QTimer.singleShot(0, self._drop_dims_cache)
+        self._dims_cache = (pages, dims)
+        return dims
+
+    def _drop_dims_cache(self):
+        self._dims_cache = None
+
     def _layout(self) -> ViewLayout:
         """当前缩放和阅读方式下所有页面的位置（内容像素）。结果按输入缓存。"""
-        pages = self._document.pages if self._document else []
-        dims = tuple(self._page_dims(p) for p in pages)
+        dims = self._all_page_dims()
         group = -1 if self._continuous else group_of(self._current_page_index, self._columns)
         key = (round(self._zoom, 6), self._columns, self._continuous, group, dims)
         if self._layout_cache is not None and self._layout_cache[0] == key:
@@ -873,6 +927,172 @@ class CanvasWidget(QWidget):
         # 强制重绘以确保居中
         self.update()
 
+    # ── 页面图像缓存 ──
+    def _cache_key(self, page) -> tuple:
+        # 按屏幕真实像素渲染：Windows 显示缩放 125%/150% 时，
+        # 直接以 zoom×缩放倍数 解码原 PDF，不让 Qt 再放大位图（放大会发糊）。
+        dpr = max(1.0, float(self.devicePixelRatioF()))
+        return (id(page), round(self._zoom, 3), round(dpr, 3), self._tint)
+
+    def _pages_in_view(self, layout: ViewLayout):
+        """当前视口里（含上下 50 像素余量）能看到的页面索引。"""
+        top, bottom = self._scroll_y - 50, self._scroll_y + self._view_h() + 50
+        for i in layout.visible:
+            r = layout.rects[i]
+            if r[1] + r[3] >= top and r[1] <= bottom:
+                yield i
+
+    def _render_to_cache(self, page, key: tuple, keep=()) -> Optional[QImage]:
+        """渲染一页并放进缓存（缓存里存 page 本身，保证 id(page) 不会被别的页重复使用）。"""
+        try:
+            pw, ph = self._page_dims(page)
+            # 单页位图上限约 6000 万像素，超大放大倍数时避免内存暴涨
+            scale = self._zoom * key[2]
+            max_scale = (60e6 / max(1.0, pw * ph)) ** 0.5
+            scale = min(scale, max(max_scale, self._zoom))
+            rendered = self._renderer.render_page(page, scale, mode=self._renderer.render_mode)
+            self._dims_cache = None  # 渲染会更新这页的实际大小
+            # 护眼 / 夜间只改屏幕上的图像，保存的文件不受影响
+            rendered = self._apply_tint(rendered)
+            if rendered is not None and not rendered.isNull():
+                rendered.setDevicePixelRatio(scale / self._zoom)
+        except Exception as e:
+            logger.error("渲染页面失败: %s", e)
+            rendered = None
+        self._cached_images[key] = (page, rendered)
+        self._cached_images.move_to_end(key)
+        return rendered
+
+    @staticmethod
+    def _image_bytes(img: Optional[QImage]) -> int:
+        return img.sizeInBytes() if img is not None and not img.isNull() else 0
+
+    def _trim_cache(self, keep=()):
+        """缓存超过上限时丢掉最久没显示的页面图像（keep 里的不丢）。"""
+        total = sum(self._image_bytes(e[1]) for e in self._cached_images.values())
+        if total <= PAGE_CACHE_BUDGET:
+            return
+        keep = set(keep)
+        for k in list(self._cached_images.keys()):
+            if total <= PAGE_CACHE_BUDGET:
+                break
+            if k not in keep:
+                total -= self._image_bytes(self._cached_images.pop(k)[1])
+
+    def _remember_zoom_fallback(self):
+        """缩放前记下当前倍数的页面图，缩放过程中拉伸显示。"""
+        zoom_key = round(self._zoom, 3)
+        for key, (page, img) in self._cached_images.items():
+            if key[1] == zoom_key and key[3] == self._tint and img is not None and not img.isNull():
+                self._zoom_fallback[key[0]] = img
+
+    def _prefetch_step(self):
+        """空闲时渲染一页前后的页面（每次一页，不长时间占住界面）。"""
+        if (not self._document or not self._renderer or not self.isVisible()
+                or self._drag_active or self._zoom_settle.isActive() or self._page_images_dirty
+                or self._inline_editor is not None):
+            return
+        pages = self._document.pages
+        layout = self._layout()
+        shown = list(self._pages_in_view(layout))
+        if not shown:
+            return
+        keep = [self._cache_key(pages[i]) for i in shown]
+        lo, hi = min(shown), max(shown)
+        order = []
+        for d in range(1, PREFETCH_PAGES * self._columns + 1):
+            order += [hi + d, lo - d]
+        for i in order:
+            if not 0 <= i < len(pages):
+                continue
+            key = self._cache_key(pages[i])
+            keep.append(key)
+            if key in self._cached_images:
+                continue
+            self._render_to_cache(pages[i], key)
+            self._trim_cache(keep)
+            if self._layout() is not layout:
+                self.update_view()  # 这一页实际大小与估计的不同
+            # 还有没渲染的就接着来，但每页之间让出界面处理输入
+            self._prefetch_timer.start(30)
+            return
+
+    # ── 拖动预览 ──
+    def _capture_drag_ghosts(self):
+        """开始拖动时从已渲染的页面图上截下被拖对象，拖动中只移动这张截图，
+        松开鼠标后才重新渲染页面（不用每动一下就重画整页）。"""
+        self._drag_ghosts = None
+        if not self._document or not self._drag_group:
+            return
+        page = self._document.pages[self._drag_page_index]
+        if self._renderer is None or self._renderer.extra_rotation(page):
+            return
+        entry = self._cached_images.get(self._cache_key(page))
+        img = entry[1] if entry is not None else None
+        if img is None or img.isNull():
+            return
+        from ..rendering.page_renderer import _item_extent
+        ox, oy = getattr(page, "_render_origin", (0.0, 0.0))
+        s = img.width() / max(1e-6, self._page_dims(page)[0])  # 每磅几个图像像素
+        ghosts = []
+        for it, r0, rot0 in self._drag_group:
+            x0, y0, x1, y1 = _item_extent(it)
+            if isinstance(it, (LinkItem, AnnotationItem)):
+                # 链接本身看不见，批注常盖在文字上：截图会把底下的文字一起“拖走”，只画虚线框
+                ghosts.append((it, None, QRectF(x0, y0, x1 - x0, y1 - y0),
+                               Rect(r0.x, r0.y, r0.width, r0.height), rot0))
+                continue
+            pad = 1.5
+            src = QRect(int(math.floor((x0 - pad - ox) * s)), int(math.floor((y0 - pad - oy) * s)),
+                        int(math.ceil((x1 - x0 + 2 * pad) * s)) + 1,
+                        int(math.ceil((y1 - y0 + 2 * pad) * s)) + 1).intersected(img.rect())
+            if src.isEmpty():
+                continue
+            crop = img.copy(src)
+            crop.setDevicePixelRatio(1.0)
+            box = QRectF(ox + src.x() / s, oy + src.y() / s, src.width() / s, src.height() / s)
+            ghosts.append((it, crop, box, Rect(r0.x, r0.y, r0.width, r0.height), rot0))
+        self._drag_ghosts = ghosts or None
+
+    def _draw_drag_ghosts(self, painter: QPainter):
+        if not self._drag_active or not self._drag_ghosts or not self._document:
+            return
+        origin = self._page_origin_view(self._drag_page_index)
+        moved = [g for g in self._drag_ghosts
+                 if (g[0].rect.x, g[0].rect.y, g[0].rect.width, g[0].rect.height, g[0].rotation)
+                 != (g[3].x, g[3].y, g[3].width, g[3].height, g[4])]
+        if not moved:
+            return
+        painter.save()
+        painter.translate(*origin)
+        painter.scale(self._zoom, self._zoom)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+        # 原位置淡化，表示对象已被“拿起”
+        veil = QColor(30, 30, 32, 170) if self._tint == "night" else QColor(255, 255, 255, 170)
+        for _it, crop, box, _r0, _rot0 in moved:
+            if crop is not None:
+                painter.fillRect(box, veil)
+        painter.setOpacity(0.85)
+        outline = QPen(QColor(0, 120, 215), 1.2 / max(self._zoom, 1e-3), Qt.PenStyle.DashLine)
+        for it, crop, box, r0, rot0 in moved:
+            r1 = it.rect
+            painter.save()
+            painter.translate(r1.x + r1.width / 2, r1.y + r1.height / 2)
+            painter.rotate(it.rotation)
+            if crop is None:
+                painter.setPen(outline)
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.drawRect(QRectF(-r1.width / 2, -r1.height / 2, r1.width, r1.height))
+            else:
+                c0x, c0y = r0.x + r0.width / 2, r0.y + r0.height / 2
+                sx = r1.width / r0.width if r0.width else 1.0
+                sy = r1.height / r0.height if r0.height else 1.0
+                painter.scale(sx, sy)
+                painter.rotate(-rot0)
+                painter.drawImage(QRectF(box.x() - c0x, box.y() - c0y, box.width(), box.height()), crop)
+            painter.restore()
+        painter.restore()
+
     # ── 绘制 ──
     def paintEvent(self, event: QPaintEvent):
         painter = QPainter(self)
@@ -888,80 +1108,74 @@ class CanvasWidget(QWidget):
 
         if self._page_images_dirty:
             self._cached_images.clear()
+            self._zoom_fallback.clear()
             self._page_images_dirty = False
 
         # 按当前阅读方式（单页 / 双页 / 连续）排好的页面位置
-        # 按屏幕真实像素渲染：Windows 显示缩放 125%/150% 时，
-        # 直接以 zoom×缩放倍数 解码原 PDF，不让 Qt 再放大位图（放大会发糊）。
-        dpr = max(1.0, float(self.devicePixelRatioF()))
-        zoom_key = round(self._zoom, 3)
+        settling = self._zoom_settle.isActive()
         layout = self._layout()
         offset_x = self._content_offset_x(layout)
         view_h = self._view_h()
+        view_w = self._view_w()
         single_column = self._columns == 1
-        for i in layout.visible:
+        shown = []
+        for i in self._pages_in_view(layout):
             page = self._document.pages[i]
             rx, ry, rw, rh = layout.rects[i]
             page_top = ry - self._scroll_y
             page_bottom = page_top + rh
-            if page_bottom < -50 or page_top > view_h + 50:
-                continue
-            pw, ph = self._page_dims(page)
-
-            # 缓存/渲染页面图像 — key 包含 zoom 确保缩放后重渲染
-            cache_key = (i, zoom_key, round(dpr, 3), self._tint)
-            if cache_key not in self._cached_images:
-                try:
-                    # 单页位图上限约 6000 万像素，超大放大倍数时避免内存暴涨
-                    scale = self._zoom * dpr
-                    max_scale = (60e6 / max(1.0, pw * ph)) ** 0.5
-                    scale = min(scale, max(max_scale, self._zoom))
-                    rendered = self._renderer.render_page(
-                        page, scale,
-                        mode=self._renderer.render_mode
-                    )
-                    # 护眼 / 夜间只改屏幕上的图像，保存的文件不受影响
-                    rendered = self._apply_tint(rendered)
-                    if rendered is not None and not rendered.isNull():
-                        rendered.setDevicePixelRatio(scale / self._zoom)
-                    self._cached_images[cache_key] = rendered
-                except Exception as e:
-                    logger.error("渲染页面 %d 失败: %s", i, e)
-                    self._cached_images[cache_key] = None
-
-            img = self._cached_images.get(cache_key)
             x = offset_x + rx
-            if img and not img.isNull():
-                painter.save()
+            key = self._cache_key(page)
+            shown.append(key)
+            target = None
+            entry = self._cached_images.get(key)
+            if entry is not None:
+                self._cached_images.move_to_end(key)
+                img = entry[1]
+            elif settling:
+                # 缩放还没停：先把旧倍数的图拉伸到新大小，停下来再渲染清晰的
+                img = self._zoom_fallback.get(id(page))
+                target = QRectF(x, page_top, rw, rh)
+            else:
+                img = self._render_to_cache(page, key, keep=shown)
+
+            shadow_offset = max(2, int(3 * self._zoom))
+            if target is not None:
+                painter.fillRect(target.translated(shadow_offset, shadow_offset), QColor(0, 0, 0, 30))
+                if img is not None and not img.isNull():
+                    painter.drawImage(target, img)
+                else:
+                    painter.fillRect(target, QColor(30, 30, 32) if self._tint == "night" else Qt.GlobalColor.white)
+            elif img is not None and not img.isNull():
                 # 图像按物理像素渲染，排版用逻辑尺寸
                 img_dpr = img.devicePixelRatio() or 1.0
-                pw_px_img = img.width() / img_dpr
-                ph_px_img = img.height() / img_dpr
-
                 # ── WPS风格页面阴影（右下偏移） ──
-                shadow_offset = max(2, int(3 * self._zoom))
-                shadow_rect = QRectF(x + shadow_offset, page_top + shadow_offset,
-                                     pw_px_img, ph_px_img)
-                painter.fillRect(shadow_rect, QColor(0, 0, 0, 30))
-
+                painter.fillRect(QRectF(x + shadow_offset, page_top + shadow_offset,
+                                        img.width() / img_dpr, img.height() / img_dpr),
+                                 QColor(0, 0, 0, 30))
                 # ── 绘制页面图像 ──
                 painter.drawImage(QPointF(x, page_top), img)
-                painter.restore()
 
             # ── WPS风格页面间距阴影（渐变效果，单列时） ──
             if single_column and self._tint != "night":
-                gap_y = page_bottom
-                for gy in range(int(gap_y), int(gap_y + PAGE_GAP)):
-                    alpha = int(60 * (1 - (gy - gap_y) / PAGE_GAP))
-                    painter.fillRect(
-                        QRectF(0, gy, self._view_w(), 1),
-                        QColor(160, 160, 165, max(0, alpha))
-                    )
+                grad = QLinearGradient(0, page_bottom, 0, page_bottom + PAGE_GAP)
+                grad.setColorAt(0.0, QColor(160, 160, 165, 60))
+                grad.setColorAt(1.0, QColor(160, 160, 165, 0))
+                painter.fillRect(QRectF(0, page_bottom, view_w, PAGE_GAP), QBrush(grad))
+
+        if not settling:
+            self._zoom_fallback.clear()
+        self._trim_cache(keep=shown)
 
         # 渲染后页面尺寸可能变了（第一次渲染、内容超出页面等）：按新尺寸再排一次
         if self._layout() is not layout:
             QTimer.singleShot(0, self.update_view)
+        elif not settling and not self._drag_active:
+            # 空闲时预先渲染前后几页，翻页、滚动到下一页时不用等
+            self._prefetch_timer.start(PREFETCH_IDLE_MS)
 
+        # 拖动对象时的预览（松开鼠标后才真正重新渲染页面）
+        self._draw_drag_ghosts(painter)
         # 绘制选择覆盖层
         self._draw_selection_overlay(painter)
         self._draw_box_selection(painter)
@@ -1689,6 +1903,7 @@ class CanvasWidget(QWidget):
             movers = [it for it in self._selection.selected_items if not it.locked] or [item]
         self._drag_group = [(it, Rect(it.rect.x, it.rect.y, it.rect.width, it.rect.height), it.rotation)
                             for it in movers]
+        self._capture_drag_ghosts()
         if handle == HandleRole.ROTATE:
             c = item.rect.center
             self._drag_rotate_center = QPointF(c.x, c.y)
@@ -1773,7 +1988,9 @@ class CanvasWidget(QWidget):
                 angle = round(angle / 15.0) * 15.0 % 360
             self._drag_item.rotation = angle
         self._refresh_selection_handles()
-        self._page_images_dirty = True
+        if not self._drag_ghosts:
+            # 没有可用的截图预览（页面还没渲染等）时才每次重画整页
+            self._page_images_dirty = True
 
     def _resize_item(self, dx, dy, keep_ratio: bool = False):
         rect = self._drag_start_rect
@@ -1822,6 +2039,7 @@ class CanvasWidget(QWidget):
             r1 = Rect(it.rect.x, it.rect.y, it.rect.width, it.rect.height)
             changes.append((it, r0, r1, rot0, it.rotation))
         names = {HandleRole.MOVE: "移动", HandleRole.ROTATE: "旋转"}
+        self._drag_ghosts = None
         self._commit_geometry(changes, names.get(self._drag_handle, "调整大小"))
         self._drag_item = None
         self._drag_handle = None
