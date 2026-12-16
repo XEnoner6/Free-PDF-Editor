@@ -278,11 +278,53 @@ class ImageItem(ContentItem):
             image_data: 图像文件路径（str）或图像数据字节（bytes）。
         """
         super().__init__(**kwargs)
-        self.image_data: Union[str, bytes] = image_data  # 路径或原始字节
+        self._image_loader = None      # 从原 PDF 读入的图片：用到时才取字节
+        self._image_token = None       # 未被替换前代表这张原图的标记（判断是否改过用）
+        self.image_data = image_data   # 路径或原始字节
         self.keep_aspect_ratio: bool = kwargs.get("keep_aspect_ratio", True)
         self.clip_rect: Optional[Rect] = kwargs.get("clip_rect", None)  # 裁剪矩形（相对本对象）
         # 原始图像尺寸（在加载时设置）
         self.original_size: Tuple[int, int] = kwargs.get("original_size", (100, 100))
+
+    # 原 PDF 里的图片很多（扫描件每页一张大图），打开文件时只记下怎么取，
+    # 真正要画、要改、要保存时才解码，打开大文件不会卡住。
+    @property
+    def image_data(self) -> Union[str, bytes]:
+        if self._image_data is None and self._image_loader is not None:
+            loader, self._image_loader = self._image_loader, None
+            try:
+                self._image_data = loader() or b""
+            except Exception:
+                self._image_data = b""
+        return self._image_data
+
+    @image_data.setter
+    def image_data(self, value: Union[str, bytes]) -> None:
+        self._image_data = value
+        self._image_loader = None
+        self._image_token = None
+
+    def set_lazy_source(self, loader, token) -> None:
+        """图片字节等到用时再由 loader() 取出；token 标识这张原图（没换过图时保持不变）。"""
+        self._image_data = None
+        self._image_loader = loader
+        self._image_token = token
+
+    def __getstate__(self):
+        # 复制出来的图片自带字节：原文件之后关闭、另存后重新载入，粘贴出来的图也不会变空
+        state = super().__getstate__()
+        if state.get("_image_loader") is not None or state.get("_image_token") is not None:
+            state["_image_data"] = self.image_data
+            state["_image_loader"] = None
+            state["_image_token"] = None
+        return state
+
+    def image_state(self) -> tuple:
+        """代表当前图片内容的标记，不会为此去解码图片。"""
+        if self._image_token is not None:
+            return ("src",) + tuple(self._image_token)
+        data = self._image_data
+        return (id(data), len(data) if data is not None else 0)
 
     def to_operators(self) -> List[str]:
         # 由 pdf_writer 处理图像嵌入和 Do 操作符

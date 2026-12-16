@@ -98,9 +98,9 @@ def parse_page_content(
 
     try:
         with suppress_mupdf_errors():
-            # 提取各类内容项
-            _extract_text_blocks(page, fitz_page)
+            # 提取各类内容项。图片先加，叠放次序在文字下面：点文字时不会选中背后的图
             _extract_images(page, fitz_page, pike_page)
+            _extract_text_blocks(page, fitz_page)
             _extract_shapes(page, fitz_page)
             _extract_links(page, fitz_page)
             _extract_form_fields(page, fitz_page)
@@ -340,65 +340,119 @@ def annotate_text_with_fonts(page: Page, pike_page) -> None:
 # ----------------------------------------------------------------------
 # 图像提取
 # ----------------------------------------------------------------------
+def _image_bytes_loader(doc: "fitz.Document", xref: int, smask: int):
+    """返回一个函数：调用时才从 PDF 取出这张图片的字节（带透明蒙版的合成为 PNG）。"""
+    def load() -> bytes:
+        if getattr(doc, "is_closed", False):
+            return b""
+        with suppress_mupdf_errors():
+            if smask:
+                try:
+                    base = fitz.Pixmap(doc, xref)
+                    mask = fitz.Pixmap(doc, smask)
+                    if base.alpha:
+                        base = fitz.Pixmap(base, 0)
+                    if base.colorspace and base.colorspace.n > 3:
+                        base = fitz.Pixmap(fitz.csRGB, base)
+                    return fitz.Pixmap(base, mask).tobytes("png")
+                except Exception:
+                    logger.debug("合成图片蒙版失败 (xref=%s)，改取原图", xref, exc_info=True)
+            info = doc.extract_image(xref)
+            return (info or {}).get("image") or b""
+    return load
+
+
+def _image_placements(fitz_page: fitz.Page, image_list) -> List[Tuple[int, "fitz.Quad"]]:
+    """图片在页面上的位置：[(xref, 四边形（页面坐标，已按 /Rotate 转好方向）), ...]。
+
+    先按图片的资源名对应（不用解码图片，扫描件也很快）；对不上时再用
+    PyMuPDF 的 MD5 比对（要解码每张图片，较慢）。"""
+    by_name: Dict[str, int] = {}
+    dup = set()
+    for info in image_list:
+        name = info[7]
+        if name in by_name and by_name[name] != info[0]:
+            dup.add(name)
+        by_name[name] = info[0]
+    try:
+        import pymupdf as _pm
+        reporter = getattr(_pm, "JM_image_reporter", None)
+        if reporter is not None and not dup:
+            # 这里给出的位置已经是转过 /Rotate 之后的页面坐标
+            found = []
+            for name, quad in reporter(fitz_page._pdf_page()):
+                xref = by_name.get(name)
+                if xref is None:
+                    raise LookupError(name)
+                found.append((xref, fitz.Quad(quad)))
+            return found
+    except Exception:
+        logger.debug("按资源名定位图片失败，改用逐张比对", exc_info=True)
+    out = []
+    try:
+        # get_image_info 给的是未旋转坐标，要再按 /Rotate 转到页面坐标
+        rot_m = fitz_page.rotation_matrix if fitz_page.rotation else fitz.Identity
+        for info in fitz_page.get_image_info(xrefs=True):
+            xref = info.get("xref") or 0
+            if xref and info.get("bbox"):
+                m = fitz.Matrix(info.get("transform") or (1, 0, 0, 1, 0, 0))
+                out.append((xref, fitz.Rect(0, 0, 1, 1).quad * m * rot_m))
+    except Exception:
+        logger.debug("定位图片失败", exc_info=True)
+    return out
+
+
 def _extract_images(page: Page, fitz_page: fitz.Page,
                     pike_page: pikepdf.Page) -> None:
-    """提取页面中的图像，创建 ImageItem，并尝试获取原始图像数据。"""
+    """提取页面中的图像，创建 ImageItem（图片字节等到用时才读取）。"""
+    import math
     try:
-        # fitz 获取图像列表，每个元素是 (xref, smask, ...) 元组
+        # (xref, smask, width, height, bpc, colorspace, alt, name, filter, referencer)
         image_list = fitz_page.get_images(full=True)
     except Exception as e:
         logger.warning("提取图像列表失败: %s", e)
         return
+    if not image_list:
+        return
+    meta = {info[0]: info for info in image_list}
+    doc = fitz_page.parent
+    page_rect = fitz_page.rect
+    page_area = max(1.0, page_rect.width * page_rect.height)
 
-    for img_info in image_list:
+    for n, (xref, q) in enumerate(_image_placements(fitz_page, image_list)):
         try:
-            xref = img_info[0]
-            # 获取图像在页面上的显示矩形
-            rects = fitz_page.get_image_rects(xref)
-            if not rects:
-                # 尝试从 page.get_image_info() 获取图像位置
-                try:
-                    info_list = fitz_page.get_image_info(xrefs=True)
-                    for info in info_list:
-                        if info.get("xref") == xref:
-                            bbox = info.get("bbox")
-                            if bbox:
-                                rects = [fitz.Rect(bbox)]
-                            break
-                except Exception:
-                    pass
-            if not rects:
+            info = meta.get(xref)
+            if info is None:
                 continue
-
-            # 取所有显示矩形（图像可能在页面上出现多次）；换成页面坐标（已按 /Rotate 转好方向）
-            for image_rect in (_to_page_rect(fitz_page, r) for r in rects):
-                # 提取图像字节流
-                base_image = fitz_page.parent.extract_image(xref)
-                if base_image is None:
-                    continue
-                image_bytes = base_image.get("image")
-                orig_w = base_image.get("width", 100)
-                orig_h = base_image.get("height", 100)
-
-                width = image_rect.x1 - image_rect.x0
-                height = image_rect.y1 - image_rect.y0
-                # 处理旋转后的图像：宽度和高度可能交换
-                transform = img_info[2] if len(img_info) > 2 else None  # transform matrix
-                if transform and abs(transform[0]) < 0.01 and abs(transform[3]) < 0.01:
-                    # 图像被旋转了90°或270°
-                    width, height = height, width
-
-                item_rect = Rect(image_rect.x0, image_rect.y0, width, height)
-                image_item = ImageItem(
-                    image_data=image_bytes,
-                    rect=item_rect,
-                    original_size=(orig_w, orig_h),
-                    keep_aspect_ratio=False,
-                    opacity=0.0,  # WPS风格：原图由fitz背景渲染
-                )
-                page.add_item(image_item)
+            bbox = q.rect
+            if bbox.is_empty or bbox.width < 0.5 or bbox.height < 0.5:
+                continue
+            # 图片“上边”的方向就是它在页面上转过的角度（y 向下，顺时针为正，与 Qt 一致）
+            angle = math.degrees(math.atan2(q.ur.y - q.ul.y, q.ur.x - q.ul.x)) % 360
+            if min(abs(angle - a) for a in (0, 360)) < 0.5:
+                angle = 0.0
+            w = abs(q.ur - q.ul)
+            h = abs(q.ll - q.ul)
+            if angle:
+                c = bbox.tl + (bbox.br - bbox.tl) * 0.5
+                item_rect = Rect(c.x - w / 2, c.y - h / 2, w, h)
+            else:
+                item_rect = Rect(bbox.x0, bbox.y0, bbox.width, bbox.height)
+            item = ImageItem(
+                image_data=b"",
+                rect=item_rect,
+                original_size=(int(info[2] or 100), int(info[3] or 100)),
+                keep_aspect_ratio=False,
+                opacity=0.0,  # 原图由 PDF 背景显示
+            )
+            item.rotation = round(angle, 3) if angle else 0
+            item.set_lazy_source(_image_bytes_loader(doc, xref, info[1]), (xref, n))
+            # 铺满整页的图（扫描件、背景图）默认锁定，免得框选、点文字时被拖走
+            if bbox.width * bbox.height >= page_area * 0.85:
+                item.locked = True
+            page.add_item(item)
         except Exception as e:
-            logger.debug("处理图像 (xref=%s) 时出错: %s", img_info[0] if img_info else '?', e)
+            logger.debug("处理图像 (xref=%s) 时出错: %s", xref, e)
 
     logger.debug("提取图像完成，共添加 %d 个 ImageItem。",
                  len(page.get_items_of_type(ImageItem)))

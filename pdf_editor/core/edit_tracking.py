@@ -51,9 +51,9 @@ def snapshot(item: ContentItem) -> Dict[str, Any]:
             source_style=getattr(item, "source_style", None),
         )
     elif isinstance(item, ImageItem):
-        data = item.image_data
         state.update(
-            image=(id(data), len(data) if data is not None else 0),
+            # 不读 image_data：原 PDF 的图片是用到时才解码的
+            image=item.image_state(),
             clip=_rect_tuple(item.clip_rect) if item.clip_rect else None,
         )
     elif isinstance(item, ShapeItem):

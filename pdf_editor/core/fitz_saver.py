@@ -252,6 +252,15 @@ def apply_erasures(fpage: "fitz.Page", page, for_display: bool = False) -> int:
             dy = rect.height * 0.2
             texts.append(fitz.Rect(rect.x0, rect.y0 + dy, rect.x1, rect.y1 - dy))
         elif isinstance(item, ImageItem):
+            rot = et.original_rotation(item) % 360
+            if rot:
+                # 转过角度的原图：抹掉它在页面上实际占的外接矩形
+                import math
+                a = math.radians(rot)
+                cx, cy = (rect.x0 + rect.x1) / 2, (rect.y0 + rect.y1) / 2
+                hw = abs(rect.width / 2 * math.cos(a)) + abs(rect.height / 2 * math.sin(a))
+                hh = abs(rect.width / 2 * math.sin(a)) + abs(rect.height / 2 * math.cos(a))
+                rect = fitz.Rect(cx - hw, cy - hh, cx + hw, cy + hh)
             images.append(rect)
         elif isinstance(item, ShapeItem):
             w = max(1.0, float(getattr(item, "stroke_width", 1.0) or 1.0)) * 3
