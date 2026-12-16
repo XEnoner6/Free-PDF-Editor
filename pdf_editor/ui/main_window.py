@@ -363,13 +363,15 @@ class MainWindow(QMainWindow):
         self.screen_translate_action = QAction("截图翻译", self)
         self.screen_translate_action.setShortcut(QKeySequence(SCREEN_HOTKEY))
         self.screen_translate_action.setToolTip(
-            f"截图翻译（{SCREEN_HOTKEY}）：框选屏幕上任意位置，离线识字并翻译；编辑器在后台时也能用")
+            f"截图翻译（{SCREEN_HOTKEY}）：框选屏幕上任意位置，译文直接显示在原文上，"
+            "内容变了自动重新翻译；关掉框恢复原样。编辑器在后台时也能用")
         self.screen_translate_action.triggered.connect(self._screen_translate)
         self.box_translate_action = QAction("框选翻译", self, checkable=True)
-        self.box_translate_action.setToolTip("在 PDF 页面上框选一块区域，直接读取原文并翻译")
+        self.box_translate_action.setToolTip(
+            "在 PDF 页面上框选区域，译文直接盖在原文上；框可以拖动、拉大，按住框看原文，关掉框恢复原样")
         self.box_translate_action.triggered.connect(self._toggle_box_translate)
         self.translate_selection_action = QAction("翻译所选", self)
-        self.translate_selection_action.setToolTip("翻译当前选中的文字")
+        self.translate_selection_action.setToolTip("把选中的文字就地翻译（译文显示在原文位置上）")
         self.translate_selection_action.triggered.connect(self._translate_selection)
         self.translate_models_action = QAction("离线模型", self)
         self.translate_models_action.setToolTip("下载或导入离线翻译模型")
@@ -776,7 +778,7 @@ class MainWindow(QMainWindow):
             self.canvas.addAction(act)
         # ── 翻译、格式刷 ──
         self.screen_translator = ScreenTranslator(self)
-        self.canvas.translate_requested.connect(self._on_canvas_translate)
+        self.canvas.translate_model_missing.connect(self._on_translate_model_missing)
         self.canvas.format_painter_finished.connect(lambda: self.format_painter_action.setChecked(False))
         # ── 裁剪页面：框出区域后确认边距和范围 ──
         self.canvas.crop_box_drawn.connect(self._page_tools.on_crop_box_drawn)
@@ -1052,7 +1054,8 @@ class MainWindow(QMainWindow):
                 hk.unregister()
             st = getattr(self, "screen_translator", None)
             if st is not None:
-                st.popup.shutdown()
+                st.shutdown()
+            self.canvas.clear_translate_boxes()
             if self.autosaver:
                 self.autosaver.stop()
                 self.autosaver.cleanup()
@@ -1221,11 +1224,10 @@ class MainWindow(QMainWindow):
         if keep != "crop" and (self.crop_page_action.isChecked() or self.canvas._current_mode == "crop"):
             self.crop_page_action.setChecked(False)
             self.canvas.deactivate_crop_mode()
-        if keep != "translate" and self.box_translate_action.isChecked():
+        if keep != "translate" and (self.box_translate_action.isChecked()
+                                    or self.canvas._current_mode == "translate"):
             self.box_translate_action.setChecked(False)
-            if self.canvas._current_mode == "translate":
-                self.canvas._current_mode = "select"
-                self.canvas.setCursor(Qt.CursorShape.ArrowCursor)
+            self.canvas.deactivate_translate_mode()
         if keep != "measure" and self.measure_action.isChecked():
             self.measure_action.setChecked(False)
             self.canvas.set_measure_mode(False)
@@ -1397,41 +1399,35 @@ class MainWindow(QMainWindow):
             if not self.document:
                 self.box_translate_action.setChecked(False)
                 return
-            self._leave_other_modes(keep="translate")
-            self.canvas.activate_translate_mode()
-            # 框选的这段时间里在后台加载翻译模型，松开鼠标后很快出结果
-            from .translate_ui import warm_up_async
-            warm_up_async()
-            self.status.showMessage("框选翻译：在页面上拖出要翻译的区域，Esc 退出")
+            self._enter_box_translate()
+            self.status.showMessage(
+                "框选翻译：在页面上拖出区域，译文直接盖在原文上；拖框的边移动、拖右下角改大小，"
+                "按住框看原文。Esc 关掉翻译框，再按 Esc 退出", 8000)
         else:
-            self.canvas._current_mode = "select"
-            self.canvas.setCursor(Qt.CursorShape.ArrowCursor)
+            self.canvas.deactivate_translate_mode()
             self.status.showMessage("已退出框选翻译", 3000)
 
-    def _on_canvas_translate(self, text, png, rect):
-        if text:
-            self.screen_translator.translate_text(text, near=rect)
-        elif png:
-            self.screen_translator.translate_png(png, near=rect)
+    def _enter_box_translate(self):
+        self._leave_other_modes(keep="translate")
+        self.box_translate_action.setChecked(True)
+        self.canvas.activate_translate_mode()
+        # 框选的这段时间里在后台加载翻译模型，松开鼠标后很快出结果
+        from .translate_ui import warm_up_async
+        warm_up_async()
+
+    def _on_translate_model_missing(self, pair, rect):
+        from .translate_ui import model_prompt
+        model_prompt().show_for(pair, near=rect)
 
     def _translate_selection(self):
         from ..core.content_items import TextItem
         items = [it for it in self.canvas._selection.selected_items if isinstance(it, TextItem) and it.text]
-        if not items:
+        if not items or self.document is None:
             self.status.showMessage("先选中要翻译的文字，或用“框选翻译”框一块区域", 5000)
             return
-        items.sort(key=lambda it: (round(it.rect.y, 1), it.rect.x))
-        lines, last_y = [], None
-        for it in items:
-            if last_y is not None and abs(it.rect.y - last_y) < it.font_size * 0.5 and lines:
-                lines[-1] += " " + it.text
-            else:
-                lines.append(it.text)
-            last_y = it.rect.y
-        idx = self.canvas._page_index_of(items[0])
-        r = items[0].rect
-        near = self.canvas._page_rect_to_global(idx, r.x, r.y, r.x + r.width, r.y + r.height)
-        self.screen_translator.translate_text("\n".join(lines), near=near)
+        self._enter_box_translate()
+        self.canvas.translate_items(items)
+        self.status.showMessage("译文已显示在原文位置上；点翻译框上的 ✕ 或按 Esc 恢复原样", 5000)
 
     def _manage_translate_models(self):
         from ..core import offline_translate as ot

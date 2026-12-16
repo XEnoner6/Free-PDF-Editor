@@ -13,7 +13,7 @@ import fitz  # PyMuPDF (用于截图捕获模式)
 from PyQt6.QtCore import Qt, QPointF, QRect, QRectF, QTimer, pyqtSignal
 from PyQt6.QtGui import (
     QKeySequence,
-    QPainter, QPixmap, QImage, QPen, QBrush, QColor, QFont, QLinearGradient,
+    QPainter, QPixmap, QImage, QPen, QBrush, QColor, QFont, QFontMetricsF, QLinearGradient,
     QCursor, QMouseEvent, QWheelEvent, QKeyEvent, QPaintEvent,
     QResizeEvent, QAction
 )
@@ -37,7 +37,7 @@ from ..core.formula_editor import FormulaEditor
 from ..core.layer_manager import LayerManager
 
 from ..rendering.page_renderer import PageRenderer
-from ..io_utils.mupdf_utils import page_text_dict, page_text_in
+from ..io_utils.mupdf_utils import page_text_dict
 from ..rendering.selection import SelectionManager, HandleRole
 from ..utils.geometry import Rect, Point
 from ..core import page_geometry as pgeo
@@ -211,8 +211,8 @@ class CanvasWidget(QWidget):
     page_changed = pyqtSignal(int)
     selection_changed = pyqtSignal()
     zoom_changed = pyqtSignal(float)
-    # 框选翻译：(PDF 里读出的原文或 None, 扫描件区域的 PNG 或 None, 屏幕上的区域)
-    translate_requested = pyqtSignal(object, object, QRect)
+    # 框选翻译缺少离线模型：(语言对, 翻译框在屏幕上的位置)
+    translate_model_missing = pyqtSignal(object, QRect)
     # 格式刷结束（刷完一次，或按 Esc 取消）
     format_painter_finished = pyqtSignal()
     # 裁剪页面：在第几页框出了要保留的区域 → (页面索引, 显示方向的上右下左边距（磅）)
@@ -299,6 +299,12 @@ class CanvasWidget(QWidget):
         self._capture_start: Point = Point(0, 0)
         self._capture_end: Point = Point(0, 0)
         self._capture_page_index: int = 0
+        # 框选翻译：页面上的翻译框（译文盖在原文上），拖动中的框，鼠标停在哪个按钮上
+        self._tr_boxes: list = []
+        self._tr_drag: Optional[dict] = None
+        self._tr_hover: Optional[tuple] = None
+        self._tr_font = QFont()
+        self._tr_font.setPixelSize(12)
         # 格式刷
         self._format_source: Optional[dict] = None
         self._format_sticky: bool = False
@@ -479,6 +485,7 @@ class CanvasWidget(QWidget):
             self._close_inline_editor()
         self._close_fill_editor()
         self._place_drag = None
+        self.clear_translate_boxes()
         self._document = document
         self._page_images_dirty = True
         self._cached_images.clear()
@@ -1229,6 +1236,8 @@ class CanvasWidget(QWidget):
             # 画面还在变（滚动、缩放、拖动），后台解析往后推
             self._parse_timer.start(PARSE_IDLE_MS)
 
+        # 框选翻译：译文盖在原文上
+        self._draw_translate_boxes(painter)
         # 拖动对象时的预览（松开鼠标后才真正重新渲染页面）
         self._draw_drag_ghosts(painter)
         # 绘制选择覆盖层
@@ -1383,6 +1392,8 @@ class CanvasWidget(QWidget):
             self._pan_start_scroll_x = self._scroll_x
             self.setCursor(Qt.CursorShape.ClosedHandCursor)
             return
+        if event.button() == Qt.MouseButton.LeftButton and self._tr_press(pos):
+            return
 
         if event.button() == Qt.MouseButton.RightButton:
             self._show_context_menu(pos)
@@ -1441,6 +1452,12 @@ class CanvasWidget(QWidget):
             page_pos = self._view_to_page(pos, self._drag_page_index)
             self._handle_drag_move(page_pos)
             self.update_view()
+            return
+
+        if self._tr_drag is not None:
+            self._tr_drag_move(pos)
+            return
+        if self._tr_boxes and self._tr_update_hover(pos):
             return
 
         if self._box_selecting:
@@ -1532,6 +1549,9 @@ class CanvasWidget(QWidget):
             self._panning = False
             self.setCursor(Qt.CursorShape.ArrowCursor)
             return
+        if self._tr_drag is not None and event.button() == Qt.MouseButton.LeftButton:
+            self._tr_release()
+            return
         if self._drag_active:
             self._handle_drag_release()
             self._drag_active = False
@@ -1615,6 +1635,11 @@ class CanvasWidget(QWidget):
         elif key == Qt.Key.Key_Escape:
             if self._current_mode == "format_painter":
                 self.stop_format_painter()
+                return
+            if self._current_mode == "translate" and self._tr_boxes:
+                # 先关掉翻译框（恢复原文），再按一次 Esc 才退出框选翻译
+                self.clear_translate_boxes()
+                self.update()
                 return
             self._annot_drag = None
             self._place_drag = None
@@ -2178,9 +2203,159 @@ class CanvasWidget(QWidget):
             logger.error(f"截图捕获失败: {e}")
 
     # ── 框选翻译 ──
+    # ── 框选翻译：译文直接盖在页面原文上，关掉框恢复原样 ──
     def activate_translate_mode(self):
         self._current_mode = "translate"
         self.setCursor(Qt.CursorShape.CrossCursor)
+
+    def deactivate_translate_mode(self):
+        self.clear_translate_boxes()
+        if self._current_mode == "translate":
+            self._current_mode = "select"
+            self.setCursor(Qt.CursorShape.ArrowCursor)
+        self.update()
+
+    def clear_translate_boxes(self):
+        boxes, self._tr_boxes = self._tr_boxes, []
+        self._tr_drag = None
+        self._tr_hover = None
+        for box in boxes:
+            box.shutdown()
+            box.deleteLater()
+
+    def add_translate_box(self, page_idx: int, rect: Tuple[float, float, float, float]):
+        """在页面上 rect（页面坐标）处放一个翻译框，马上读出框里的文字并翻译。"""
+        from .translate_overlay import PageTranslateBox
+        box = PageTranslateBox(self._document, page_idx, rect, self)
+        box.changed.connect(self.update)
+        box.model_missing.connect(lambda pair, b=box: self._tr_model_missing(b, pair))
+        self._tr_boxes.append(box)
+        box.refresh()
+        self.update()
+        return box
+
+    def refresh_translate_boxes(self):
+        for box in self._tr_boxes:
+            box.retranslate()
+
+    def translate_items(self, items) -> bool:
+        """把选中的文字就地翻译：在它们外面放一个翻译框。返回是否放好了。"""
+        if not self._document or not items:
+            return False
+        idx = self._page_index_of(items[0])
+        same = [it for it in items if it in self._document.pages[idx].loaded_items()] or items[:1]
+        x0 = min(it.rect.x for it in same) - 2
+        y0 = min(it.rect.y for it in same) - 2
+        x1 = max(it.rect.x + it.rect.width for it in same) + 2
+        y1 = max(it.rect.y + it.rect.height for it in same) + 2
+        self._selection.clear_selection()
+        self.selection_changed.emit()
+        self.add_translate_box(idx, (x0, y0, x1, y1))
+        return True
+
+    def _tr_model_missing(self, box, pair):
+        r = box.view_rect(self._page_origin_view(box.page_index), self._zoom)
+        tl = self.mapToGlobal(r.topLeft().toPoint())
+        self.translate_model_missing.emit(pair, QRect(tl.x(), tl.y(), int(r.width()), int(r.height())))
+
+    def _tr_hit(self, pos):
+        if self._current_mode != "translate" or not self._tr_boxes:
+            return None
+        metrics = QFontMetricsF(self._tr_font)
+        for box in reversed(self._tr_boxes):
+            part = box.hit(pos, self._page_origin_view(box.page_index), self._zoom, metrics)
+            if part:
+                return box, part
+        return None
+
+    def _tr_press(self, pos) -> bool:
+        """在翻译框上按下鼠标：按钮、移动、改大小、按住看原文。不在框上返回 False。"""
+        hit = self._tr_hit(pos)
+        if hit is None:
+            return False
+        box, part = hit
+        if part == "close":
+            self._tr_boxes.remove(box)
+            box.shutdown()
+            box.deleteLater()
+            self._tr_hover = None
+        elif part == "copy":
+            text = box.translated_text
+            if text:
+                QApplication.clipboard().setText(text)
+                if self.main_window is not None:
+                    self.main_window.statusBar().showMessage("已复制译文", 3000)
+        elif part == "orig":
+            box.show_original = not box.show_original
+        elif part == "dir":
+            box.cycle_target()
+        elif part in ("move", "resize"):
+            self._tr_boxes.remove(box)
+            self._tr_boxes.append(box)       # 拖动的框放到最上面
+            self._tr_drag = {"box": box, "part": part, "rect": box.rect,
+                             "start": self._view_to_page(pos, box.page_index)}
+        else:
+            # 按住框里面：临时看原文，松开回到译文
+            box.peek = True
+            self._tr_drag = {"box": box, "part": "peek"}
+        self.update()
+        return True
+
+    def _tr_drag_move(self, pos):
+        d = self._tr_drag
+        box = d["box"]
+        if d["part"] == "peek":
+            return
+        p = self._view_to_page(pos, box.page_index)
+        dx, dy = p.x - d["start"].x, p.y - d["start"].y
+        x0, y0, x1, y1 = d["rect"]
+        if d["part"] == "move":
+            new = (x0 + dx, y0 + dy, x1 + dx, y1 + dy)
+        else:
+            new = (x0, y0, max(x0 + 12, x1 + dx), max(y0 + 8, y1 + dy))
+        box.move_to(new)          # 拖动中也会实时重新翻译（停顿一下就出结果）
+        self.update()
+
+    def _tr_release(self):
+        d, self._tr_drag = self._tr_drag, None
+        box = d["box"]
+        if d["part"] == "peek":
+            box.peek = False
+        elif box in self._tr_boxes:
+            box.refresh()
+        self.update()
+
+    _TR_CURSORS = {"move": Qt.CursorShape.SizeAllCursor, "resize": Qt.CursorShape.SizeFDiagCursor,
+                   "body": Qt.CursorShape.ArrowCursor}
+
+    def _tr_update_hover(self, pos) -> bool:
+        hit = self._tr_hit(pos)
+        hover = hit if hit is not None and hit[1] in ("dir", "orig", "copy", "close") else None
+        if hover != self._tr_hover:
+            self._tr_hover = hover
+            self.update()
+        if hit is None:
+            return False
+        self.setCursor(self._TR_CURSORS.get(hit[1], Qt.CursorShape.PointingHandCursor))
+        if hit[1] == "body":
+            QToolTip.showText(self.mapToGlobal(pos.toPoint()), "按住鼠标看原文；拖框的边移动，拖右下角改大小", self)
+        return True
+
+    def _draw_translate_boxes(self, painter: QPainter):
+        if not self._tr_boxes:
+            return
+        if self._current_mode != "translate" or not self._document:
+            # 已经退出框选翻译（例如切换了别的工具）：关掉翻译框，恢复原样
+            QTimer.singleShot(0, self.clear_translate_boxes)
+            return
+        metrics = QFontMetricsF(self._tr_font)
+        n = len(self._document.pages)
+        for box in self._tr_boxes:
+            if not (0 <= box.page_index < n):
+                continue
+            hover = self._tr_hover[1] if self._tr_hover and self._tr_hover[0] is box else None
+            box.paint(painter, self._page_origin_view(box.page_index), self._zoom, metrics,
+                      self._tr_font, hover)
 
     def _capture_rect(self) -> Optional[Tuple[float, float, float, float]]:
         x1 = min(self._capture_start.x, self._capture_end.x)
@@ -2199,46 +2374,13 @@ class CanvasWidget(QWidget):
         return QRect(tl.x(), tl.y(), int((x2 - x1) * self._zoom), int((y2 - y1) * self._zoom))
 
     def _finish_translate_capture(self):
-        """框选翻译：直接读出 PDF 里这块区域的文字；扫描件没有文字时交给识字。"""
+        """框选翻译：在框出的区域上放一个翻译框，译文直接盖在原文上（关掉框恢复原样）。"""
         if not self._document:
             return
         r = self._capture_rect()
         if r is None:
             return
-        x1, y1, x2, y2 = r
-        page = self._document.pages[self._capture_page_index]
-        from ..core.fitz_saver import page_for_display
-        from ..core import edit_tracking as et
-        clip = fitz.Rect(x1, y1, x2, y2)
-        text = ""
-        fpage = page_for_display(page)
-        if fpage is not None:
-            try:
-                text = page_text_in(fpage, clip)
-            except Exception:
-                logger.debug("读取区域文字失败", exc_info=True)
-        # 新加的、改过的文字不在原页面里，单独补上
-        extra = []
-        for it in page.content_items:
-            if isinstance(it, TextItem) and it.visible and it.text and \
-                    (not et.is_original(it) or et.is_dirty(it)):
-                ir = it.rect
-                if ir.x < x2 and ir.x + ir.width > x1 and ir.y < y2 and ir.y + ir.height > y1:
-                    extra.append((ir.y, ir.x, it.text))
-        if extra:
-            extra.sort()
-            text = (text.rstrip("\n") + "\n" + "\n".join(t for _, _, t in extra)).strip("\n")
-        png = None
-        if not text.strip() and fpage is not None:
-            try:
-                pix = fpage.get_pixmap(matrix=fitz.Matrix(300 / 72, 300 / 72), clip=clip, alpha=False)
-                png = pix.tobytes("png")
-            except Exception:
-                logger.debug("渲染区域失败", exc_info=True)
-        if not text.strip() and png is None:
-            return
-        self.translate_requested.emit(text if text.strip() else None, png,
-                                      self._page_rect_to_global(self._capture_page_index, x1, y1, x2, y2))
+        self.add_translate_box(self._capture_page_index, r)
 
     # ── 格式刷 ──
     _PAINTER_CURSOR = None

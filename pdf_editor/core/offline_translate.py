@@ -19,6 +19,7 @@ import sys
 import threading
 import urllib.request
 import zipfile
+from collections import OrderedDict
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
@@ -320,28 +321,84 @@ def _engine(pair: Tuple[str, str]) -> _Engine:
         return eng
 
 
-def translate(text: str, target: Optional[str] = None) -> Tuple[str, str, str]:
-    """翻译一段文字。返回 (整理后的原文, 译文, 语言方向如 "en→zh")。"""
+def _pair_for(text: str, target: Optional[str]) -> Tuple[str, str]:
     src = detect_lang(text)
     tgt = target or ("en" if src == "zh" else "zh")
     if tgt == src:
         tgt = "en" if src == "zh" else "zh"
-    pair = (src, tgt)
+    return src, tgt
+
+
+# 句子级缓存：实时翻译时内容滚动、框移动，大部分句子都翻过，直接取结果
+_CACHE_MAX = 4000
+_cache: "OrderedDict[Tuple[str, str, str], str]" = OrderedDict()
+_cache_lock = threading.Lock()
+
+
+def _translate_sentences(pair: Tuple[str, str], sentences: List[str]) -> List[str]:
+    out: List[Optional[str]] = [None] * len(sentences)
+    todo: Dict[str, List[int]] = {}
+    with _cache_lock:
+        for i, s in enumerate(sentences):
+            hit = _cache.get((pair[0], pair[1], s))
+            if hit is not None:
+                _cache.move_to_end((pair[0], pair[1], s))
+                out[i] = hit
+            else:
+                todo.setdefault(s, []).append(i)
+    if todo:
+        uniq = list(todo)
+        # 所有句子一次送进模型（成批翻译比一句一句快得多）
+        done = _engine(pair).translate(uniq)
+        with _cache_lock:
+            for s, t in zip(uniq, done):
+                for i in todo[s]:
+                    out[i] = t
+                _cache[(pair[0], pair[1], s)] = t
+            while len(_cache) > _CACHE_MAX:
+                _cache.popitem(last=False)
+    return [t or "" for t in out]
+
+
+def _translate_clean(clean_texts: List[str], pair: Tuple[str, str]) -> List[str]:
+    """翻译已整理过的若干段文字（每段可含多个自然段），一次成批送进模型，再按原样拼回去。"""
+    src, tgt = pair
+    shapes = []
+    flat: List[str] = []
+    for clean in clean_texts:
+        paras = [split_sentences(para, src) for para in clean.split("\n")]
+        shapes.append([len(s) for s in paras])
+        for sents in paras:
+            flat.extend(sents)
+    outs = iter(_translate_sentences(pair, flat) if flat else [])
+    joiner = "" if tgt == "zh" else " "
+    result = []
+    for shape in shapes:
+        out_paras = []
+        for n in shape:
+            para = joiner.join(next(outs) for _ in range(n))
+            out_paras.append(polish_zh(para) if tgt == "zh" else para)
+        result.append("\n".join(out_paras))
+    return result
+
+
+def translate(text: str, target: Optional[str] = None) -> Tuple[str, str, str]:
+    """翻译一段文字。返回 (整理后的原文, 译文, 语言方向如 "en→zh")。"""
+    src, tgt = _pair_for(text, target)
     clean = tidy_lines(text, src)
     if not clean.strip():
         return clean, "", f"{src}→{tgt}"
-    eng = _engine(pair)
-    # 所有段落的句子一次送进模型（成批翻译比一句一句快得多），再按段落拼回去
-    paras = [split_sentences(para, src) for para in clean.split("\n")]
-    flat = [s for sents in paras for s in sents]
-    outs = iter(eng.translate(flat))
-    joiner = "" if tgt == "zh" else " "
-    out_paras = []
-    for sents in paras:
-        done = [next(outs) for _ in sents]
-        para = joiner.join(done)
-        out_paras.append(polish_zh(para) if tgt == "zh" else para)
-    return clean, "\n".join(out_paras), f"{src}→{tgt}"
+    return clean, _translate_clean([clean], (src, tgt))[0], f"{src}→{tgt}"
+
+
+def translate_many(texts: List[str], target: Optional[str] = None) -> Tuple[List[str], str]:
+    """翻译若干块文字（框选区域里的各个段落），返回 (各块译文, 语言方向)。
+    语言方向按全部文字一起判断，各块译文与原文一一对应。"""
+    src, tgt = _pair_for("\n".join(texts), target)
+    cleans = [tidy_lines(t, src) if t.strip() else "" for t in texts]
+    if not any(c.strip() for c in cleans):
+        return ["" for _ in texts], f"{src}→{tgt}"
+    return _translate_clean(cleans, (src, tgt)), f"{src}→{tgt}"
 
 
 def warm_up(pairs=None) -> None:
@@ -378,26 +435,45 @@ def _load_ocr():
         return _ocr
 
 
-def ocr_png(png: bytes) -> str:
-    """识别图片里的文字，按从上到下、从左到右拼成多行文本。"""
+def _ocr_items(image) -> list:
+    """识字，返回 [(四角坐标, 文字)]。image 可以是 PNG 字节，也可以是 RGB 的 numpy 数组。"""
     kind, engine = _load_ocr()
-    try:
-        import numpy as np
-        from PIL import Image
-        import io
-        img = np.array(Image.open(io.BytesIO(png)).convert("RGB"))
-    except Exception as e:
-        raise TranslateError(f"读取截图失败：{e}") from e
+    if isinstance(image, (bytes, bytearray)):
+        try:
+            import numpy as np
+            from PIL import Image
+            import io
+            image = np.array(Image.open(io.BytesIO(image)).convert("RGB"))
+        except Exception as e:
+            raise TranslateError(f"读取截图失败：{e}") from e
     with _ocr_lock:
         if kind == "v1":
-            result, _ = engine(img)
-            items = [(box, txt) for box, txt, _score in (result or [])]
-        else:
-            out = engine(img)
-            boxes = getattr(out, "boxes", None)
-            txts = getattr(out, "txts", None)
-            items = list(zip(boxes if boxes is not None else [], txts or []))
-    return _join_ocr_lines(items)
+            result, _ = engine(image)
+            return [(box, txt) for box, txt, _score in (result or [])]
+        out = engine(image)
+        boxes = getattr(out, "boxes", None)
+        txts = getattr(out, "txts", None)
+        return list(zip(boxes if boxes is not None else [], txts or []))
+
+
+def ocr_png(png: bytes) -> str:
+    """识别图片里的文字，按从上到下、从左到右拼成多行文本。"""
+    return _join_ocr_lines(_ocr_items(png))
+
+
+def ocr_lines(image) -> List[Tuple[float, float, float, float, str]]:
+    """识别图片里的文字行，返回 [(x0, y0, x1, y1, 文字)]，坐标是图片像素。"""
+    out = []
+    for box, txt in _ocr_items(image):
+        try:
+            xs = [float(p[0]) for p in box]
+            ys = [float(p[1]) for p in box]
+        except Exception:
+            continue
+        txt = str(txt).strip()
+        if txt:
+            out.append((min(xs), min(ys), max(xs), max(ys), txt))
+    return out
 
 
 def _join_ocr_lines(items) -> str:

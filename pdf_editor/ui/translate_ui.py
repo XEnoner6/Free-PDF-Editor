@@ -1,11 +1,12 @@
 """
-截图翻译 / 框选翻译 的界面部分。
+截图翻译 / 框选翻译 的界面部分（译文直接显示在原文的位置上，关掉框恢复原样）。
 
-- 截图翻译：像常见翻译软件那样，按快捷键（默认 Ctrl+Alt+D，Windows 下全局有效）后
-  框选屏幕任意位置，离线识字再离线翻译，结果显示在框选区域旁边的小窗里；
-  勾选“实时”后，小窗会持续盯着这块区域，内容一变就重新翻译。
-- 框选翻译：在 PDF 页面上框一块区域，直接读出 PDF 里的原文（不经过识字，不会认错字），
-  扫描件没有文字时再自动识字。
+- 截图翻译（实时框选翻译）：按快捷键（默认 Ctrl+Alt+D，Windows 下全局有效）后框选屏幕
+  任意位置，框会一直留在那里：离线识字、离线翻译后，译文按原来的段落位置盖在原文上；
+  框里的内容一变（滚动、翻页、字幕…）就自动重新翻译；框可以拖动、拉大缩小；
+  框外的鼠标操作、框里的点击和滚轮都照常交给下面的程序。
+- 框选翻译：在 PDF 页面上框一块区域，读出 PDF 里的原文（不经过识字，不会认错字），
+  译文直接盖在页面上（见 translate_overlay.PageTranslateBox）。
 """
 
 from __future__ import annotations
@@ -16,81 +17,22 @@ import threading
 from pathlib import Path
 from typing import Callable, List, Optional, Tuple
 
-from PyQt6.QtCore import (
-    QBuffer, QByteArray, QIODevice, QObject, QPoint,
-    QRect, QRectF, Qt, QThread, QTimer, pyqtSignal,
-)
+from PyQt6.QtCore import QObject, QPoint, QRect, QRectF, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import (
-    QColor, QGuiApplication, QPainter, QPen, QPixmap, QScreen,
+    QColor, QGuiApplication, QImage, QKeySequence, QPainter, QPainterPath, QPen, QPixmap, QRegion,
+    QScreen,
 )
 from PyQt6.QtWidgets import (
-    QApplication, QCheckBox, QComboBox, QFileDialog, QFrame, QHBoxLayout, QLabel, QMessageBox,
-    QPlainTextEdit, QProgressBar, QProgressDialog, QPushButton, QVBoxLayout, QWidget,
+    QApplication, QFileDialog, QFrame, QHBoxLayout, QLabel, QMessageBox,
+    QProgressBar, QProgressDialog, QPushButton, QToolButton, QVBoxLayout, QWidget,
 )
 
 from ..core import offline_translate as ot
+from .translate_overlay import ACCENT, TARGET_LABELS, TranslateSession, paint_layouts
 
 logger = logging.getLogger(__name__)
 
 SCREEN_HOTKEY = "Ctrl+Alt+D"
-
-
-def pixmap_to_png(pix: QPixmap) -> bytes:
-    data = QByteArray()
-    buf = QBuffer(data)
-    buf.open(QIODevice.OpenModeFlag.WriteOnly)
-    pix.save(buf, "PNG")
-    buf.close()
-    return bytes(data)
-
-
-# ----------------------------------------------------------------------
-# 后台任务
-# ----------------------------------------------------------------------
-class _TranslateJob(QThread):
-    recognized = pyqtSignal(str)                # 识字结果（只在传入图片时发出）
-    finished_ok = pyqtSignal(str, str, str)     # 原文, 译文, 方向
-    failed = pyqtSignal(str, object)            # 提示, 缺的模型语言对(或 None)
-
-    def __init__(self, text: Optional[str], png: Optional[bytes], target: Optional[str], parent=None):
-        super().__init__(parent)
-        self._text = text
-        self._png = png
-        self._target = target
-
-    def run(self):
-        try:
-            text = self._text
-            if text is None and self._png is not None:
-                text = ot.ocr_png(self._png)
-                self.recognized.emit(text)
-            if not (text or "").strip():
-                self.failed.emit("没有识别到文字", None)
-                return
-            clean, translated, direction = ot.translate(text, self._target)
-            self.finished_ok.emit(clean, translated, direction)
-        except ot.ModelMissing as e:
-            self.failed.emit(str(e), e.pair)
-        except ot.TranslateError as e:
-            self.failed.emit(str(e), None)
-        except Exception as e:  # pragma: no cover - 兜底
-            logger.exception("翻译失败")
-            self.failed.emit(f"翻译失败：{e}", None)
-
-
-class _OcrJob(QThread):
-    """实时模式下只识字，用来判断区域里的文字有没有变。"""
-    done = pyqtSignal(str)
-
-    def __init__(self, png: bytes, parent=None):
-        super().__init__(parent)
-        self._png = png
-
-    def run(self):
-        try:
-            self.done.emit(ot.ocr_png(self._png))
-        except Exception:
-            self.done.emit("")
 
 
 # ----------------------------------------------------------------------
@@ -118,6 +60,7 @@ class ModelDownloads(QObject):
 
     progress = pyqtSignal(object, int, int)     # 语言对, 已下载字节, 总字节(未知为 0)
     finished = pyqtSignal(object, str)          # 语言对, 空串=成功，否则是错误提示
+    installed = pyqtSignal(object)              # 某个语言对的模型装好了（下载或导入）
 
     def __init__(self):
         super().__init__()
@@ -160,11 +103,18 @@ class ModelDownloads(QObject):
         self._running.pop(tuple(pair), None)
         if not msg:
             warm_up_async()
+            self.installed.emit(tuple(pair))
 
     def import_file(self, path: str, done: Callable[[Optional[Tuple[str, str]], str], None]):
         """在后台解压安装模型文件，装完在界面线程调用 done(语言对或 None, 错误提示)。"""
         relay = _Relay(self)
-        relay.done.connect(lambda pair, msg: (done(pair, msg), relay.deleteLater()))
+
+        def finish(pair, msg):
+            done(pair, msg)
+            if pair is not None and not msg:
+                self.installed.emit(tuple(pair))
+            relay.deleteLater()
+        relay.done.connect(finish)
 
         def run():
             try:
@@ -211,6 +161,7 @@ def import_model(parent: QWidget) -> bool:
         return False
     QApplication.restoreOverrideCursor()
     warm_up_async()
+    downloads().installed.emit(tuple(pair))
     QMessageBox.information(parent, "导入完成", f"已导入{pair_name(pair)}离线翻译模型。")
     return True
 
@@ -380,225 +331,56 @@ class _ModelPanel(QFrame):
 
 
 # ----------------------------------------------------------------------
-# 结果小窗
+# 缺少模型时的提示小窗
 # ----------------------------------------------------------------------
-class TranslationPopup(QWidget):
-    """显示原文和译文的小窗。原文可以改，改完点“重新翻译”。"""
+def place_near(widget: QWidget, global_rect: QRect):
+    """把小窗放在区域的右侧或下方，尽量不挡住区域本身。"""
+    screen = QGuiApplication.screenAt(global_rect.center()) or QGuiApplication.primaryScreen()
+    avail = screen.availableGeometry()
+    w, h = widget.width(), widget.height()
+    x, y = global_rect.right() + 12, global_rect.top()
+    if x + w > avail.right():
+        x = global_rect.left() - w - 12
+    if x < avail.left():
+        x = max(avail.left(), min(global_rect.left(), avail.right() - w))
+        y = global_rect.bottom() + 12
+        if y + h > avail.bottom():
+            y = global_rect.top() - h - 12
+    y = max(avail.top(), min(y, avail.bottom() - h))
+    widget.move(x, y)
 
-    def __init__(self, parent: Optional[QWidget] = None):
-        super().__init__(parent, Qt.WindowType.Tool | Qt.WindowType.WindowStaysOnTopHint)
-        self.setWindowTitle("翻译")
-        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, False)
-        self.resize(420, 320)
-        self._job: Optional[_TranslateJob] = None
-        self._ocr_job: Optional[_OcrJob] = None
-        self._pending: Optional[Tuple[Optional[str], Optional[bytes]]] = None
-        self._grabber: Optional[Callable[[], Optional[bytes]]] = None
-        self._last_ocr = ""
 
+class ModelPrompt(QWidget):
+    """缺少离线模型时显示的小窗（不是模态对话框，不会挡住别的操作）：直接下载或导入。
+    装好后各个翻译框会自动重新翻译。"""
+
+    def __init__(self):
+        super().__init__(None, Qt.WindowType.Tool | Qt.WindowType.WindowStaysOnTopHint)
+        self.setWindowTitle("离线翻译模型")
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(10, 8, 10, 10)
-        top = QHBoxLayout()
-        self._dir = QComboBox()
-        self._dir.addItems(["自动", "译成中文", "译成英文"])
-        self._dir.setToolTip("中文默认译成英文，其他语言默认译成中文")
-        self._dir.currentIndexChanged.connect(lambda _i: self.retranslate())
-        top.addWidget(QLabel("方向:"))
-        top.addWidget(self._dir)
-        top.addStretch(1)
-        self._live = QCheckBox("实时")
-        self._live.setToolTip("持续盯着框选的屏幕区域，文字变了就重新翻译")
-        self._live.toggled.connect(self._on_live_toggled)
-        self._live.hide()
-        top.addWidget(self._live)
-        self._status = QLabel("")
-        self._status.setStyleSheet("color:#888")
-        self._status.setMinimumWidth(self._status.fontMetrics().horizontalAdvance("英文→中文模型已装好") + 6)
-        top.addWidget(self._status)
-        lay.addLayout(top)
+        lay.setContentsMargins(8, 8, 8, 8)
+        self.panel = _ModelPanel(self)
+        self.panel.installed.connect(lambda _p: self.hide())
+        lay.addWidget(self.panel)
+        self.setMinimumWidth(380)
 
-        # 缺少模型时显示在小窗里的下载 / 导入提示（不弹模态对话框，
-        # 免得提示框被置顶的小窗挡住、整个程序又在等它而点不动）
-        self._model = _ModelPanel(self)
-        self._model.installed.connect(self._on_model_installed)
-        lay.addWidget(self._model)
+    def show_for(self, pair: Tuple[str, str], near: Optional[QRect] = None):
+        self.panel.show_for(tuple(pair))
+        self.adjustSize()
+        if near is not None:
+            place_near(self, near)
+        self.show()
+        self.raise_()
 
-        self._src = QPlainTextEdit()
-        self._src.setPlaceholderText("原文")
-        self._dst = QPlainTextEdit()
-        self._dst.setReadOnly(True)
-        self._dst.setPlaceholderText("译文")
-        self._dst.setStyleSheet("QPlainTextEdit{background:#f6f9fe}")
-        lay.addWidget(self._src, 2)
-        lay.addWidget(self._dst, 3)
 
-        btns = QHBoxLayout()
-        again = QPushButton("重新翻译")
-        again.clicked.connect(self.retranslate)
-        copy_src = QPushButton("复制原文")
-        copy_src.clicked.connect(lambda: QApplication.clipboard().setText(self._src.toPlainText()))
-        copy_dst = QPushButton("复制译文")
-        copy_dst.setDefault(True)
-        copy_dst.clicked.connect(lambda: QApplication.clipboard().setText(self._dst.toPlainText()))
-        btns.addWidget(again)
-        btns.addStretch(1)
-        btns.addWidget(copy_src)
-        btns.addWidget(copy_dst)
-        lay.addLayout(btns)
+_prompt: Optional[ModelPrompt] = None
 
-        self._timer = QTimer(self)
-        self._timer.setInterval(1500)
-        self._timer.timeout.connect(self._poll_live)
 
-    # -- 外部调用 --
-    def translate_text(self, text: str):
-        self._set_grabber(None)
-        self._src.setPlainText(text)
-        self._run(text, None)
-
-    def translate_image(self, png: bytes, grabber: Optional[Callable[[], Optional[bytes]]] = None):
-        self._set_grabber(grabber)
-        self._src.setPlainText("")
-        self._run(None, png)
-
-    def retranslate(self):
-        text = self._src.toPlainText()
-        if text.strip():
-            self._run(text, None)
-
-    def place_near(self, global_rect: QRect):
-        """放在框选区域的右侧或下方，尽量不挡住被翻译的内容。"""
-        screen = QGuiApplication.screenAt(global_rect.center()) or QGuiApplication.primaryScreen()
-        avail = screen.availableGeometry()
-        w, h = self.width(), self.height()
-        x, y = global_rect.right() + 12, global_rect.top()
-        if x + w > avail.right():
-            x = global_rect.left() - w - 12
-        if x < avail.left():
-            x = max(avail.left(), min(global_rect.left(), avail.right() - w))
-            y = global_rect.bottom() + 12
-            if y + h > avail.bottom():
-                y = global_rect.top() - h - 12
-        y = max(avail.top(), min(y, avail.bottom() - h))
-        self.move(x, y)
-
-    def closeEvent(self, event):
-        self._live.setChecked(False)
-        self._timer.stop()
-        super().closeEvent(event)
-
-    def stop_live(self):
-        self._live.setChecked(False)
-        self._timer.stop()
-
-    def shutdown(self):
-        """退出程序前调用：停掉实时刷新，等后台识字/翻译线程结束，避免线程没结束就被销毁。"""
-        self.stop_live()
-        self._pending = None
-        for job in (self._job, self._ocr_job):
-            if job is not None and job.isRunning():
-                job.wait()
-        self.close()
-
-    # -- 内部 --
-    def _target(self) -> Optional[str]:
-        return {1: "zh", 2: "en"}.get(self._dir.currentIndex())
-
-    def _set_grabber(self, grabber):
-        self._grabber = grabber
-        self._last_ocr = ""
-        self._live.setVisible(grabber is not None)
-        if grabber is None:
-            self._live.setChecked(False)
-
-    def _run(self, text: Optional[str], png: Optional[bytes]):
-        if self._job is not None and self._job.isRunning():
-            self._pending = (text, png)
-            return
-        self._status.setText("识字中…" if text is None else "翻译中…")
-        job = _TranslateJob(text, png, self._target(), self)
-        job.recognized.connect(self._on_recognized)
-        job.finished_ok.connect(self._on_done)
-        job.failed.connect(self._on_failed)
-        job.finished.connect(lambda j=job: self._job_done(j))
-        self._job = job
-        job.start()
-
-    def _job_done(self, job):
-        if self._job is job:
-            self._job = None
-        job.deleteLater()
-        self._next()
-
-    def _next(self):
-        if self._pending is not None:
-            text, png = self._pending
-            self._pending = None
-            self._run(text, png)
-
-    def _on_recognized(self, text: str):
-        self._last_ocr = text
-        self._src.setPlainText(text)
-        self._status.setText("翻译中…")
-
-    def _on_done(self, original: str, translated: str, direction: str):
-        # 翻译成功了，缺模型的提示就不再需要（还在下载时留着，好看到进度）
-        if self._model.isVisible() and not downloads().is_running(self._model.pair or ()):
-            self._model.hide()
-        if not self._src.hasFocus():
-            self._src.setPlainText(original)
-        self._dst.setPlainText(translated)
-        a, b = direction.split("→")
-        self._status.setText(f"{ot.LANG_NAMES.get(a, a)}→{ot.LANG_NAMES.get(b, b)}")
-
-    def _on_failed(self, msg: str, pair):
-        self._status.setText("")
-        if pair is not None:
-            self._live.setChecked(False)
-            self._dst.setPlainText("")
-            self._model.show_for(tuple(pair))
-            self.raise_()
-            self.activateWindow()
-            return
-        self._dst.setPlainText(msg)
-
-    def _on_model_installed(self, pair):
-        self._status.setText(f"{pair_name(tuple(pair))}模型已装好")
-        self.retranslate()
-
-    def _on_live_toggled(self, on: bool):
-        if on and self._grabber is not None:
-            self._timer.start()
-            self._status.setText("实时翻译中")
-        else:
-            self._timer.stop()
-
-    def _poll_live(self):
-        if self._grabber is None or (self._ocr_job is not None and self._ocr_job.isRunning()):
-            return
-        if self._job is not None and self._job.isRunning():
-            return
-        png = self._grabber()
-        if not png:
-            return
-        job = _OcrJob(png, self)
-        job.done.connect(self._on_live_text)
-        job.finished.connect(lambda j=job: self._ocr_done(j))
-        self._ocr_job = job
-        job.start()
-
-    def _ocr_done(self, job):
-        if self._ocr_job is job:
-            self._ocr_job = None
-        job.deleteLater()
-
-    def _on_live_text(self, text: str):
-        norm = " ".join(text.split())
-        if not norm or norm == " ".join(self._last_ocr.split()):
-            return
-        self._last_ocr = text
-        self._src.setPlainText(text)
-        self._run(text, None)
+def model_prompt() -> ModelPrompt:
+    global _prompt
+    if _prompt is None:
+        _prompt = ModelPrompt()
+    return _prompt
 
 
 # ----------------------------------------------------------------------
@@ -634,7 +416,7 @@ class _ScreenOverlay(QWidget):
             dpr = self._shot.devicePixelRatio() or 1.0
             src = QRectF(r.x() * dpr, r.y() * dpr, r.width() * dpr, r.height() * dpr)
             p.drawPixmap(QRectF(r), self._shot, src)
-            p.setPen(QPen(QColor(31, 95, 191), 2))
+            p.setPen(QPen(ACCENT, 2))
             p.drawRect(r)
             p.setPen(QColor(255, 255, 255))
             p.drawText(r.adjusted(0, -20, 0, 0).topLeft() + QPoint(2, 14), f"{r.width()} × {r.height()}")
@@ -642,7 +424,8 @@ class _ScreenOverlay(QWidget):
             p.setPen(QColor(255, 255, 255))
             p.drawText(self.rect().adjusted(0, 40, 0, 0),
                        Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop,
-                       "拖动鼠标框选要翻译的区域，右键或 Esc 取消")
+                       "拖动鼠标框出要翻译的区域：译文直接显示在原文上，框会一直跟着内容实时翻译。"
+                       "右键或 Esc 取消")
         p.end()
 
     def mousePressEvent(self, e):
@@ -662,7 +445,7 @@ class _ScreenOverlay(QWidget):
             return
         self._end = e.position().toPoint()
         r = self._rect()
-        if r.width() < 6 or r.height() < 6:
+        if r.width() < 12 or r.height() < 8:
             self._start = self._end = None
             self.update()
             return
@@ -679,24 +462,457 @@ def _crop(shot: QPixmap, r: QRect) -> QPixmap:
                            round(r.width() * dpr), round(r.height() * dpr)))
 
 
+# ----------------------------------------------------------------------
+# 屏幕上的实时翻译框
+# ----------------------------------------------------------------------
+def exclude_from_capture(widget: QWidget) -> bool:
+    """让窗口不出现在截屏里（Windows 10 2004 起支持）。这样翻译框盖在原文上时，
+    照样能截到下面的原文，内容一变就能重新翻译。"""
+    if sys.platform != "win32":
+        return False
+    try:
+        import ctypes
+        user32 = ctypes.windll.user32
+        user32.SetWindowDisplayAffinity.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+        user32.SetWindowDisplayAffinity.restype = ctypes.c_int
+        return bool(user32.SetWindowDisplayAffinity(ctypes.c_void_p(int(widget.winId())), 0x11))
+    except Exception:
+        logger.debug("设置截屏排除失败", exc_info=True)
+        return False
+
+
+def qimage_rgb(img: QImage):
+    """QImage → RGB 的 numpy 数组（拷贝一份，后台线程可以放心用）。"""
+    import numpy as np
+    img = img.convertToFormat(QImage.Format.Format_RGB888)
+    w, h, bpl = img.width(), img.height(), img.bytesPerLine()
+    ptr = img.constBits()
+    ptr.setsize(h * bpl)
+    arr = np.frombuffer(ptr, dtype=np.uint8).reshape(h, bpl)[:, :w * 3]
+    return arr.reshape(h, w, 3).copy()
+
+
+def _signature(img: Optional[QImage]):
+    """缩小后的灰度图，用来判断框里的内容有没有变。"""
+    import numpy as np
+    if img is None or img.isNull() or img.width() < 1:
+        return None
+    w = 160
+    h = max(1, round(w * img.height() / img.width()))
+    small = img.scaled(w, h, Qt.AspectRatioMode.IgnoreAspectRatio,
+                       Qt.TransformationMode.SmoothTransformation).convertToFormat(QImage.Format.Format_Grayscale8)
+    ptr = small.constBits()
+    ptr.setsize(small.height() * small.bytesPerLine())
+    arr = np.frombuffer(ptr, dtype=np.uint8).reshape(small.height(), small.bytesPerLine())[:, :w]
+    return arr.astype(np.int16)
+
+
+def _differs(a, b) -> bool:
+    if a is None or b is None or a.shape != b.shape:
+        return True
+    import numpy as np
+    d = np.abs(a - b)
+    return int((d > 28).sum()) >= 3 or float(d.mean()) > 2.0
+
+
+class _LayerWindow(QWidget):
+    """盖在原文上显示译文的透明窗：鼠标点击、滚轮都穿过去，照常操作下面的程序。"""
+
+    def __init__(self, box: "LiveScreenBox"):
+        super().__init__(None, Qt.WindowType.FramelessWindowHint | Qt.WindowType.Tool
+                         | Qt.WindowType.WindowStaysOnTopHint | Qt.WindowType.WindowTransparentForInput
+                         | Qt.WindowType.WindowDoesNotAcceptFocus)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+        self._box = box
+
+    def paintEvent(self, _event):
+        if not self._box.showing_translation:
+            return
+        p = QPainter(self)
+        paint_layouts(p, self._box.layouts(1.0, 9.0))
+        p.end()
+
+
+class _FrameWindow(QWidget):
+    """框的边和工具条：拖边改大小，拖工具条移动。框里面不属于这个窗口（鼠标直接穿过去）。"""
+
+    RING = 6            # 边框可拖动的宽度
+    BAR = 30
+    MIN_W, MIN_H = 40, 18
+
+    def __init__(self, box: "LiveScreenBox"):
+        super().__init__(None, Qt.WindowType.FramelessWindowHint | Qt.WindowType.Tool
+                         | Qt.WindowType.WindowStaysOnTopHint)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.setMouseTracking(True)
+        self._box = box
+        self._inner = QRect()
+        self._drag = None
+
+        bar = QFrame(self)
+        bar.setObjectName("trBar")
+        bar.setStyleSheet(
+            "#trBar{background:#ffffff;border:1px solid #9db5dc;border-radius:4px;}"
+            "QToolButton{border:none;padding:2px 7px;color:#1f5fbf;border-radius:3px;}"
+            "QToolButton:hover{background:#e6eefb;}"
+            "QToolButton:checked{background:#d4e2f8;}"
+            "QToolButton:disabled{color:#aaa;}"
+            "QLabel{color:#666;}")
+        row = QHBoxLayout(bar)
+        row.setContentsMargins(6, 1, 3, 1)
+        row.setSpacing(1)
+        grip = QLabel("⠿ 翻译")
+        grip.setToolTip("按住拖动可以移动翻译框；拖框的边可以改大小")
+        grip.setCursor(Qt.CursorShape.SizeAllCursor)
+        row.addWidget(grip)
+        self.status = QLabel("")
+        self.status.setMinimumWidth(QLabel().fontMetrics().horizontalAdvance("英文→中文") + 14)
+        row.addWidget(self.status, 1)
+
+        def button(text: str, tip: str, slot, checkable: bool = False, checked: bool = False) -> QToolButton:
+            b = QToolButton(bar)
+            b.setText(text)
+            b.setToolTip(tip)
+            b.setCheckable(checkable)
+            b.setChecked(checked)          # 先设好初始状态再连信号，不会在框还没建好时触发
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            (b.toggled if checkable else b.clicked).connect(slot)
+            row.addWidget(b)
+            return b
+
+        self.dir_btn = button(TARGET_LABELS[None], "翻译方向：自动 / 译成中文 / 译成英文",
+                              lambda: box.cycle_target())
+        self.orig_btn = button("原文", "暂时显示原文（再点一次回到译文）", box.set_show_original, True)
+        self.live_btn = button("实时", "框里的内容变了（滚动、换页、视频字幕…）就自动重新翻译",
+                               box.set_live, True, True)
+        button("刷新", "立即重新识别并翻译", lambda: box.capture_now())
+        button("复制", "复制译文", lambda: box.copy())
+        close = button("✕", "关闭翻译框，恢复原样（Esc）", lambda: box.close())
+        close.setStyleSheet("QToolButton{color:#555;}QToolButton:hover{background:#f6d5d1;color:#b3261e;}")
+        self.bar = bar
+
+    # -- 位置 --
+    def place(self, region: QRect, avail: QRect):
+        R, B = self.RING, self.BAR
+        bar_w = max(region.width() + 2 * R, self.bar.sizeHint().width())
+        if region.top() - R - B >= avail.top():
+            frame = QRect(region.left() - R, region.top() - R - B, bar_w, B + region.height() + 2 * R)
+            bar_rect = QRect(0, 0, bar_w, B - 2)
+            inner = QRect(R, B + R, region.width(), region.height())
+        elif region.bottom() + R + B <= avail.bottom():
+            frame = QRect(region.left() - R, region.top() - R, bar_w, region.height() + 2 * R + B)
+            bar_rect = QRect(0, region.height() + 2 * R + 2, bar_w, B - 2)
+            inner = QRect(R, R, region.width(), region.height())
+        else:
+            # 框几乎占满整个屏幕高度：工具条放在框里面的顶部
+            frame = QRect(region.left() - R, region.top() - R, bar_w, region.height() + 2 * R)
+            bar_rect = QRect(R, R, min(bar_w, region.width()), B - 2)
+            inner = QRect(R, R, region.width(), region.height())
+        self._inner = inner
+        self.setGeometry(frame)
+        self.bar.setGeometry(bar_rect)
+        ring = QRegion(inner.adjusted(-R, -R, R, R)).subtracted(QRegion(inner))
+        self.setMask(ring.united(QRegion(bar_rect)))
+        self.update()
+
+    def set_status(self, text: str, color: str = "#666"):
+        self.status.setText(text)
+        self.status.setStyleSheet(f"color:{color};")
+
+    # -- 绘制 --
+    def paintEvent(self, _event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        inner = QRectF(self._inner)
+        R = self.RING
+        ring = QPainterPath()
+        ring.addRect(inner.adjusted(-R, -R, R, R))
+        ring.addRect(inner)              # 奇偶填充：只涂边框，不碰框里面
+        p.fillPath(ring, QColor(31, 95, 191, 28))
+        p.setPen(QPen(ACCENT, 2))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawRect(inner.adjusted(-1, -1, 1, 1))
+        p.setBrush(QColor(255, 255, 255))
+        p.setPen(QPen(ACCENT, 1.2))
+        for pt in (inner.topLeft(), inner.topRight(), inner.bottomLeft(), inner.bottomRight()):
+            p.drawRect(QRectF(pt.x() - 3.5, pt.y() - 3.5, 7, 7))
+        p.end()
+
+    # -- 鼠标：拖边改大小，拖工具条移动 --
+    def _edges_at(self, pos: QPoint) -> int:
+        r = self._inner
+        R = self.RING
+        if not r.adjusted(-R, -R, R, R).contains(pos) or r.contains(pos):
+            return 0
+        edges = 0
+        if pos.x() < r.left() + 2:
+            edges |= 1
+        if pos.x() > r.right() - 2:
+            edges |= 4
+        if pos.y() < r.top() + 2:
+            edges |= 2
+        if pos.y() > r.bottom() - 2:
+            edges |= 8
+        return edges
+
+    _CURSORS = {1: Qt.CursorShape.SizeHorCursor, 4: Qt.CursorShape.SizeHorCursor,
+                2: Qt.CursorShape.SizeVerCursor, 8: Qt.CursorShape.SizeVerCursor,
+                3: Qt.CursorShape.SizeFDiagCursor, 12: Qt.CursorShape.SizeFDiagCursor,
+                6: Qt.CursorShape.SizeBDiagCursor, 9: Qt.CursorShape.SizeBDiagCursor}
+
+    def mousePressEvent(self, e):
+        if e.button() != Qt.MouseButton.LeftButton:
+            return
+        edges = self._edges_at(e.position().toPoint())
+        self._drag = ("resize" if edges else "move", edges, e.globalPosition().toPoint(),
+                      QRect(self._box.region))
+        self._box.begin_adjust()
+
+    def mouseMoveEvent(self, e):
+        if self._drag is None:
+            edges = self._edges_at(e.position().toPoint())
+            self.setCursor(self._CURSORS.get(edges, Qt.CursorShape.SizeAllCursor if not edges
+                                             else Qt.CursorShape.ArrowCursor))
+            return
+        kind, edges, start, reg = self._drag
+        d = e.globalPosition().toPoint() - start
+        r = QRect(reg)
+        if kind == "move":
+            r.translate(d)
+        else:
+            if edges & 1:
+                r.setLeft(min(r.left() + d.x(), r.right() - self.MIN_W))
+            if edges & 4:
+                r.setRight(max(r.right() + d.x(), r.left() + self.MIN_W))
+            if edges & 2:
+                r.setTop(min(r.top() + d.y(), r.bottom() - self.MIN_H))
+            if edges & 8:
+                r.setBottom(max(r.bottom() + d.y(), r.top() + self.MIN_H))
+        self._box.set_region(r)
+
+    def mouseReleaseEvent(self, e):
+        if self._drag is not None and e.button() == Qt.MouseButton.LeftButton:
+            self._drag = None
+            self._box.end_adjust()
+
+    def keyPressEvent(self, e):
+        if e.key() == Qt.Key.Key_Escape:
+            self._box.close()
+        elif e.matches(QKeySequence.StandardKey.Copy):
+            self._box.copy()
+        else:
+            super().keyPressEvent(e)
+
+
+class LiveScreenBox(TranslateSession):
+    """屏幕上的实时翻译框：译文直接盖在框选区域的原文上；框里的内容一变（滚动、
+    翻页、字幕…）就重新识字翻译；框可以拖动、拉大缩小；关掉框屏幕恢复原样。"""
+
+    POLL_MS = 400
+    closed = pyqtSignal()
+
+    def __init__(self, region: QRect, first_shot: Optional[QImage] = None):
+        super().__init__(None)
+        self.region = QRect(region)
+        self.live = True
+        self.adjusting = False
+        self._stale = False          # 内容变了，新译文还没出来：先不盖旧译文
+        self._waiting = False        # 等内容停下来再识字（滚动中不识）
+        self._sig = None
+        self._closed = False
+        self.excluded = False
+        self.layer = _LayerWindow(self)
+        self.frame = _FrameWindow(self)
+        # 两个窗口都不进截屏：截到的永远是下面的原文
+        self.excluded = exclude_from_capture(self.layer) and exclude_from_capture(self.frame)
+        if not self.excluded:
+            self.live = False
+            self.frame.live_btn.setChecked(False)
+            self.frame.live_btn.setEnabled(False)
+            self.frame.live_btn.setToolTip("这台电脑的系统不支持实时跟随（需要 Windows 10 2004 或更新），"
+                                           "可以点“刷新”重新翻译")
+        self.changed.connect(self._sync)
+        self._poll_timer = QTimer(self)
+        self._poll_timer.setInterval(self.POLL_MS)
+        self._poll_timer.timeout.connect(self._poll)
+        self._place()
+        self.layer.show()
+        self.frame.show()
+        self.frame.raise_()
+        self.frame.activateWindow()
+        if first_shot is not None and not first_shot.isNull():
+            self._translate_image(first_shot)
+        else:
+            self.capture_now()
+        if self.live:
+            self._poll_timer.start()
+
+    # -- 状态 --
+    @property
+    def showing_translation(self) -> bool:
+        return (self.state == "done" and not self.show_original and not self.adjusting
+                and not self._stale)
+
+    def set_show_original(self, on: bool):
+        self.show_original = bool(on)
+        self.layer.update()
+
+    def set_live(self, on: bool):
+        self.live = bool(on) and self.excluded
+        if self.live:
+            self._sig = None
+            self._poll_timer.start()
+        else:
+            self._poll_timer.stop()
+
+    def copy(self):
+        text = self.translated_text
+        if text:
+            QApplication.clipboard().setText(text)
+            self.frame.set_status("已复制译文", "#1f7a3a")
+            QTimer.singleShot(1500, self._sync)
+
+    def refresh(self):
+        self.capture_now()
+
+    # -- 位置 --
+    def set_region(self, r: QRect):
+        self.region = QRect(r).normalized()
+        self._place()
+
+    def _screen(self):
+        return QGuiApplication.screenAt(self.region.center()) or QGuiApplication.primaryScreen()
+
+    def _place(self):
+        self.layer.setGeometry(self.region)
+        self.frame.place(self.region, self._screen().availableGeometry())
+
+    def begin_adjust(self):
+        self.adjusting = True
+        self.layer.update()
+
+    def end_adjust(self):
+        self.adjusting = False
+        self.capture_now()
+
+    # -- 截取、识字 --
+    def _grab_now(self) -> Optional[QImage]:
+        screen = self._screen()
+        sg = screen.geometry()
+        r = self.region.intersected(sg)
+        if r.width() < 2 or r.height() < 2:
+            return None
+        try:
+            pm = screen.grabWindow(0, r.x() - sg.x(), r.y() - sg.y(), r.width(), r.height())
+        except Exception:
+            logger.debug("截取框内画面失败", exc_info=True)
+            return None
+        return None if pm.isNull() else pm.toImage()
+
+    def capture_now(self):
+        if self._closed:
+            return
+        if self.excluded:
+            self._translate_image(self._grab_now())
+            return
+        # 系统不支持把窗口排除在截屏之外：先把译文藏起来再截，避免截到自己
+        self.layer.hide()
+
+        def grab():
+            img = self._grab_now()
+            if not self._closed:
+                self.layer.show()
+                self._translate_image(img)
+        QTimer.singleShot(90, grab)
+
+    def _translate_image(self, img: Optional[QImage]):
+        if self._closed:
+            return
+        if img is None or img.isNull():
+            self.state, self.message = "error", "截取屏幕失败"
+            self.changed.emit()
+            return
+        self._sig = _signature(img)
+        self._waiting = False
+        scale = img.width() / max(1, self.region.width())
+        self.run(message="识字中…", image=qimage_rgb(img), ocr=True, origin=(0.0, 0.0), scale=scale)
+
+    def _poll(self):
+        if self._closed or not self.live or self.adjusting or self.state == "busy":
+            return
+        img = self._grab_now()
+        sig = _signature(img)
+        if sig is None:
+            return
+        if _differs(sig, self._sig):
+            # 内容在变：先把旧译文拿掉（免得盖在别的文字上），等它停下来再识字
+            self._sig = sig
+            self._waiting = True
+            if not self._stale:
+                self._stale = True
+                self.layer.update()
+                self.frame.set_status("内容有变化…")
+            return
+        if self._waiting:
+            self._translate_image(img)
+
+    def _sync(self):
+        if self._closed:
+            return
+        if self.state in ("done", "empty", "error", "model"):
+            self._stale = False
+        colors = {"error": "#b3261e", "model": "#9a6200", "done": "#1f5fbf"}
+        self.frame.set_status(self.status_text(), colors.get(self.state, "#666"))
+        self.frame.dir_btn.setText(TARGET_LABELS[self.target])
+        self.layer.update()
+        if self.state == "model" and self.missing_pair:
+            model_prompt().show_for(self.missing_pair, near=self.region)
+
+    # -- 关闭 --
+    def suspend(self):
+        self._poll_timer.stop()
+        self.layer.hide()
+        self.frame.hide()
+
+    def resume(self):
+        if self._closed:
+            return
+        self.layer.show()
+        self.frame.show()
+        if self.live:
+            self._poll_timer.start()
+
+    def close(self):
+        if self._closed:
+            return
+        self._closed = True
+        self._poll_timer.stop()
+        self.shutdown()
+        self.layer.close()
+        self.frame.close()
+        self.layer.deleteLater()
+        self.frame.deleteLater()
+        self.closed.emit()
+        self.deleteLater()
+
+
 class ScreenTranslator(QObject):
-    """管理截图翻译：框选屏幕 → 识字 → 翻译 → 小窗显示。"""
+    """截图翻译：框选屏幕任意区域 → 在原位显示译文的实时翻译框。"""
 
     def __init__(self, parent_widget: QWidget):
         super().__init__(parent_widget)
         self._parent = parent_widget
         self._overlays: List[_ScreenOverlay] = []
         self._shots = {}
-        # 小窗不挂在主窗口下：编辑器最小化时，截图翻译的结果照样能显示
-        self.popup = TranslationPopup(None)
+        self.box: Optional[LiveScreenBox] = None
 
     def start(self):
         if self._overlays:
             return
-        self._popup_was_visible = self.popup.isVisible()
-        self.popup.stop_live()
-        self.popup.hide()
-        # 先让小窗真正消失再截屏
+        if self.box is not None:
+            self.box.suspend()
+        # 等翻译框真正消失再截屏
         QTimer.singleShot(120, self._grab_and_show)
 
     def _grab_and_show(self):
@@ -725,41 +941,35 @@ class ScreenTranslator(QObject):
 
     def _on_cancelled(self):
         self._close_overlays()
-        if getattr(self, "_popup_was_visible", False):
-            self.popup.show()
+        if self.box is not None:
+            self.box.resume()
 
     def _on_selected(self, screen: QScreen, r: QRect):
         shot = self._shots.get(id(screen))
         self._close_overlays()
         if shot is None:
             return
-        png = pixmap_to_png(_crop(shot, r))
+        first = _crop(shot, r).toImage()
+        self.open_box(r.translated(screen.geometry().topLeft()), first)
 
-        def grab_again() -> Optional[bytes]:
-            try:
-                return pixmap_to_png(_crop(screen.grabWindow(0), r))
-            except Exception:
-                return None
+    def open_box(self, global_rect: QRect, first_shot: Optional[QImage] = None) -> LiveScreenBox:
+        """在屏幕区域 global_rect（逻辑坐标）上打开实时翻译框（同时只有一个）。"""
+        if self.box is not None:
+            self.box.close()
+        box = LiveScreenBox(global_rect, first_shot)
+        box.closed.connect(lambda b=box: self._on_box_closed(b))
+        self.box = box
+        return box
 
-        global_rect = r.translated(screen.geometry().topLeft())
-        self.popup.place_near(global_rect)
-        self.popup.show()
-        self.popup.raise_()
-        self.popup.translate_image(png, grab_again)
+    def _on_box_closed(self, box):
+        if self.box is box:
+            self.box = None
 
-    def translate_text(self, text: str, near: Optional[QRect] = None):
-        if near is not None:
-            self.popup.place_near(near)
-        self.popup.show()
-        self.popup.raise_()
-        self.popup.translate_text(text)
-
-    def translate_png(self, png: bytes, near: Optional[QRect] = None):
-        if near is not None:
-            self.popup.place_near(near)
-        self.popup.show()
-        self.popup.raise_()
-        self.popup.translate_image(png, None)
+    def shutdown(self):
+        """退出程序前调用：关掉翻译框，等后台线程结束。"""
+        self._close_overlays()
+        if self.box is not None:
+            self.box.close()
 
 
 # ----------------------------------------------------------------------
