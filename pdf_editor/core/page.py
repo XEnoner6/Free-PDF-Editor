@@ -26,7 +26,10 @@ class Page:
     """
 
     def __init__(self, content_items: Optional[List[ContentItem]] = None):
-        self.content_items: List[ContentItem] = content_items if content_items else []
+        # 从文件打开的页面先不解析内容（打开几百页的文件也很快），
+        # 第一次用到 content_items 时才由 _items_loader 解析出来
+        self._items_loader = None
+        self._content_items: List[ContentItem] = content_items if content_items else []
         self.rotation: int = 0
         self.crop_box: Optional[Tuple[float, float, float, float]] = None
         self.media_box: Optional[Tuple[float, float, float, float]] = None
@@ -37,6 +40,41 @@ class Page:
         # 原 PDF 中对应的 fitz 页面（新建页面为 None），以及解析时得到的原始内容项
         self._fitz_page = None
         self._original_items: List[ContentItem] = []
+
+    # ------------------------------------------------------------------
+    # 按需解析
+    # ------------------------------------------------------------------
+    @property
+    def content_items(self) -> List[ContentItem]:
+        loader = self._items_loader
+        if loader is not None:
+            self._items_loader = None   # 先清掉：解析过程中再访问 content_items 不会重复进来
+            try:
+                loader(self)
+            except Exception:
+                logger.exception("解析页面内容失败")
+        return self._content_items
+
+    @content_items.setter
+    def content_items(self, items: List[ContentItem]) -> None:
+        if self._items_loader is not None:
+            # 整体替换前先解析：记下原始内容，被替换掉的原内容保存时才会从页面上抹掉
+            self.content_items
+        self._content_items = items
+
+    @property
+    def items_loaded(self) -> bool:
+        """内容是否已经解析（没解析的页面一定没有被编辑过）。"""
+        return self._items_loader is None
+
+    def loaded_items(self) -> List[ContentItem]:
+        """已经解析出的内容项；页面还没解析时返回空列表，不会为此去解析。"""
+        return self._content_items if self._items_loader is None else []
+
+    def set_items_loader(self, loader) -> None:
+        """内容等第一次用到时再由 loader(page) 解析（loader 往 page 里添加内容项）。"""
+        self._content_items = []
+        self._items_loader = loader
 
     # ------------------------------------------------------------------
     # 工厂方法：从 pikepdf 页面创建 Page 实例
@@ -551,7 +589,6 @@ class Page:
         创建页面的深拷贝，内容项也会被复制。
         """
         new_page = Page()
-        new_page.content_items = [item.copy() for item in self.content_items]
         new_page.rotation = self.rotation
         new_page.crop_box = self.crop_box
         new_page.media_box = self.media_box
@@ -559,6 +596,11 @@ class Page:
         new_page._original_pike_page = self._original_pike_page  # 原始页面引用保留（非深拷贝）
         # 保留原页面引用与“原始内容”标记，复制出的页面同样只重写改动过的地方
         new_page._fitz_page = getattr(self, "_fitz_page", None)
+        if self._items_loader is not None:
+            # 还没解析的页面：副本同样等用到时再从同一个原页面解析，内容互不影响
+            new_page.set_items_loader(self._items_loader)
+            return new_page
+        new_page.content_items = [item.copy() for item in self.content_items]
         mapping = {}
         for src, dst in zip(self.content_items, new_page.content_items):
             if hasattr(src, "_orig_state"):
@@ -571,4 +613,5 @@ class Page:
         return new_page
 
     def __repr__(self) -> str:
-        return f"<Page items={len(self.content_items)} rot={self.rotation}>"
+        items = len(self._content_items) if self.items_loaded else "?"
+        return f"<Page items={items} rot={self.rotation}>"

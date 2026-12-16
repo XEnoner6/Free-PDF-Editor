@@ -96,6 +96,12 @@ def parse_page_content(
         logger.debug("未提供 fitz.Page，跳过内容解析。")
         return page
 
+    _fill_page_items(page, fitz_page, pike_page)
+    return page
+
+
+def _fill_page_items(page: Page, fitz_page: "fitz.Page", pike_page) -> None:
+    """把页面上的内容解析成内容项，并记下哪些是原始内容。"""
     try:
         with suppress_mupdf_errors():
             # 提取各类内容项。图片先加，叠放次序在文字下面：点文字时不会选中背后的图
@@ -111,7 +117,29 @@ def parse_page_content(
     # 记录原始内容：保存时只重写被改过/删除的部分，其余保持原样
     from ..core.edit_tracking import mark_page_originals
     mark_page_originals(page)
+
+
+def make_lazy_page(pike_page: pikepdf.Page, fitz_page: Optional[fitz.Page]) -> Page:
+    """打开文件时用：只读页面大小、旋转等属性，页面上的文字、图片等内容
+    等第一次用到（显示、点击、搜索、保存改动）时再解析。"""
+    page = Page()
+    _extract_page_properties(page, pike_page)
+    page._original_pike_page = pike_page
+    if fitz_page is not None:
+        page._fitz_page = fitz_page
+        page.set_items_loader(load_page_items)
     return page
+
+
+def load_page_items(page: Page) -> None:
+    """按需解析：用页面当前关联的原文件页面（保存失败重新接上原文件后也对）解析内容。"""
+    fitz_page = getattr(page, "_fitz_page", None)
+    if fitz_page is None:
+        return
+    pike_page = getattr(page, "_original_pike_page", None)
+    _fill_page_items(page, fitz_page, pike_page)
+    if pike_page is not None:
+        annotate_text_with_fonts(page, pike_page)
 
 
 # ----------------------------------------------------------------------

@@ -167,6 +167,9 @@ def needs_write(item: ContentItem) -> bool:
 def erased_originals(page) -> List[ContentItem]:
     """需要从原页面抹掉的原始内容：被改过的、被删除的、被隐藏的。"""
     originals = getattr(page, "_original_items", None) or []
+    if not originals:
+        # 没有原始内容（新建页，或还没解析的页面）就没有要抹掉的，也不必为此去解析页面
+        return []
     current_ids = {id(it) for it in page.content_items}
     result = []
     for item in originals:

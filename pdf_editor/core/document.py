@@ -114,21 +114,18 @@ class Document:
         if getattr(self, "security_settings", None) is None:
             self._keep_original_encryption(password, auth)
 
-        from ..io_utils.pdf_reader import annotate_text_with_fonts
+        from ..io_utils.pdf_reader import make_lazy_page
         self.pages = []
         for i, pike_page in enumerate(self.pdf.pages):
             fitz_page = self._fitz_doc[i] if self._fitz_doc is not None else None
-            page = parse_page_content(pike_page, fitz_page)
-            # 存储 fitz 页面引用，供 UI 渲染器和保存引擎使用
+            # 只读页面属性；文字、图片等内容第一次用到时才解析（见 Page.content_items）
+            page = make_lazy_page(pike_page, fitz_page)
             if fitz_page is not None:
-                page._fitz_page = fitz_page
                 # 页面可能从父节点继承 /Rotate，以 PyMuPDF 算出的实际角度为准
                 try:
                     page.rotation = int(fitz_page.rotation) % 360
                 except Exception:
                     pass
-            page._original_pike_page = pike_page
-            annotate_text_with_fonts(page, pike_page)
             self.pages.append(page)
 
         self.modified = False

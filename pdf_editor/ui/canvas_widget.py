@@ -5,6 +5,7 @@
 
 import logging
 import math
+import time
 from collections import OrderedDict
 from typing import Optional, Tuple, Dict, Any, List
 
@@ -63,6 +64,10 @@ ZOOM_SETTLE_MS = 150
 # 空闲多久后开始预先渲染前后几页（毫秒），以及预渲染前后各几页
 PREFETCH_IDLE_MS = 180
 PREFETCH_PAGES = 2
+# 后台解析其余页面：打开文件多久后开始、画面停下多久后继续（毫秒），每次最多占用多久（秒）
+PARSE_START_MS = 400
+PARSE_IDLE_MS = 300
+PARSE_SLICE_S = 0.008
 
 # 批注工具：画布模式名 → 批注类型
 ANNOT_MODES = {
@@ -246,6 +251,12 @@ class CanvasWidget(QWidget):
         self._prefetch_timer.timeout.connect(self._prefetch_step)
         # 拖动对象时的预览：[(对象, 原位置截图, 原外接框（页面坐标）, 原 rect, 原角度)]
         self._drag_ghosts: Optional[list] = None
+        # 打开文件后趁空闲把还没解析的页面逐页解析（每次只占十几毫秒），
+        # 之后搜索、全选、填表等要用到整份文档的功能就不用再等
+        self._parse_timer = QTimer(self)
+        self._parse_timer.setSingleShot(True)
+        self._parse_timer.timeout.connect(self._parse_step)
+        self._parse_next = 0
 
         # 编辑器引用
         self.text_editor: Optional[TextEditor] = None
@@ -336,11 +347,22 @@ class CanvasWidget(QWidget):
 
     # ── 内联文本编辑 ──
     def _page_index_of(self, item) -> int:
-        if self._document:
-            for i, page in enumerate(self._document.pages):
-                if item in page.content_items:
-                    return i
-        return self._current_page_index
+        idx = self._find_page_of(item)
+        return self._current_page_index if idx is None else idx
+
+    def _find_page_of(self, item) -> Optional[int]:
+        """对象所在页的索引，找不到返回 None。先看当前页；只查已经解析过的页面
+        （没解析的页面上不可能有选中的对象），不会为了找对象把整份文档解析一遍。"""
+        if not self._document:
+            return None
+        pages = self._document.pages
+        cur = self._current_page_index
+        if 0 <= cur < len(pages) and item in pages[cur].loaded_items():
+            return cur
+        for i, page in enumerate(pages):
+            if i != cur and item in page.loaded_items():
+                return i
+        return None
 
     def _item_view_pos(self, item, page_idx: int) -> QPointF:
         """内容项左上角在视口中的位置。"""
@@ -467,6 +489,11 @@ class CanvasWidget(QWidget):
         self._drag_item = None
         self._drag_group = []
         self._drag_ghosts = None
+        self._parse_next = 0
+        if document is not None:
+            self._parse_timer.start(PARSE_START_MS)
+        else:
+            self._parse_timer.stop()
         if keep_view and document and document.pages:
             self._current_page_index = min(self._current_page_index, len(document.pages) - 1)
             self.update_view()
@@ -1017,6 +1044,31 @@ class CanvasWidget(QWidget):
             self._prefetch_timer.start(30)
             return
 
+    def _parse_pending(self) -> bool:
+        return self._document is not None and self._parse_next < len(self._document.pages)
+
+    def _parse_step(self):
+        """后台解析还没解析的页面。画面一有变化（滚动、缩放、拖动）就往后推，
+        鼠标按着或还在预先渲染前后页时也先等一等，不和操作抢时间。"""
+        doc = self._document
+        if doc is None:
+            return
+        if (QApplication.mouseButtons() != Qt.MouseButton.NoButton or self._drag_active
+                or self._zoom_settle.isActive() or self._prefetch_timer.isActive()):
+            self._parse_timer.start(PARSE_IDLE_MS)
+            return
+        pages = doc.pages
+        deadline = time.perf_counter() + PARSE_SLICE_S
+        while self._parse_next < len(pages):
+            page = pages[self._parse_next]
+            self._parse_next += 1
+            if getattr(page, "items_loaded", True):
+                continue
+            page.content_items  # 解析这一页
+            if time.perf_counter() > deadline:
+                self._parse_timer.start(10)
+                return
+
     # ── 拖动预览 ──
     def _capture_drag_ghosts(self):
         """开始拖动时从已渲染的页面图上截下被拖对象，拖动中只移动这张截图，
@@ -1173,6 +1225,9 @@ class CanvasWidget(QWidget):
         elif not settling and not self._drag_active:
             # 空闲时预先渲染前后几页，翻页、滚动到下一页时不用等
             self._prefetch_timer.start(PREFETCH_IDLE_MS)
+        if self._parse_pending():
+            # 画面还在变（滚动、缩放、拖动），后台解析往后推
+            self._parse_timer.start(PARSE_IDLE_MS)
 
         # 拖动对象时的预览（松开鼠标后才真正重新渲染页面）
         self._draw_drag_ghosts(painter)
@@ -1192,11 +1247,7 @@ class CanvasWidget(QWidget):
 
         # 查找每个选中项所在的页面并分别绘制
         for item in sel_items:
-            page_idx = None
-            for i, page in enumerate(self._document.pages):
-                if item in page.content_items:
-                    page_idx = i
-                    break
+            page_idx = self._find_page_of(item)
             if page_idx is None:
                 continue
 
@@ -1214,11 +1265,7 @@ class CanvasWidget(QWidget):
         if len(sel_items) > 1:
             bounding = self._selection.get_bounding_rect()
             if bounding:
-                page_idx = self._current_page_index
-                for i, page in enumerate(self._document.pages):
-                    if sel_items[0] in page.content_items:
-                        page_idx = i
-                        break
+                page_idx = self._page_index_of(sel_items[0])
                 painter.save()
                 painter.translate(*self._page_origin_view(page_idx))
                 painter.scale(self._zoom, self._zoom)
@@ -2342,10 +2389,9 @@ class CanvasWidget(QWidget):
         from ..core.operators import DeleteContentCommand, CompositeCommand
         cmds = []
         for item in items:
-            for page in self._document.pages:
-                if item in page.content_items:
-                    cmds.append(DeleteContentCommand(page, item))
-                    break
+            idx = self._find_page_of(item)
+            if idx is not None:
+                cmds.append(DeleteContentCommand(self._document.pages[idx], item))
         if not cmds:
             return
         cmd = cmds[0] if len(cmds) == 1 else CompositeCommand(cmds, "删除")
@@ -2625,10 +2671,9 @@ class CanvasWidget(QWidget):
             for it in self.selected_annotations():
                 if it.locked:
                     continue
-                for page in self._document.pages:
-                    if it in page.content_items:
-                        targets.append((page, it))
-                        break
+                idx = self._find_page_of(it)
+                if idx is not None:
+                    targets.append((self._document.pages[idx], it))
         else:
             pages = [self.current_page] if scope == "page" else list(self._document.pages)
             for page in pages:

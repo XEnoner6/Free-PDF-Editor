@@ -1067,8 +1067,10 @@ def build_output(document) -> "fitz.Document":
 
     for idx, page in enumerate(pages):
         fpage = out[idx]
-        apply_erasures(fpage, page)
-        write_items(fpage, page)
+        # 还没解析过的页面不可能被编辑过，原样保留，不必为保存去解析
+        if getattr(page, "items_loaded", True):
+            apply_erasures(fpage, page)
+            write_items(fpage, page)
         # 裁剪框按写入内容时的页面坐标换算，必须在改旋转角度之前做
         apply_view_crop(fpage, page)
         desired = int(page.rotation or 0) % 360

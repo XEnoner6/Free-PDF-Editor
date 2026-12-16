@@ -69,6 +69,18 @@ def _qt_family_for(item) -> Tuple[Optional[str], bool]:
 logger = logging.getLogger(__name__)
 
 
+def _has_widgets(page) -> bool:
+    """原页面上有没有表单域（只看第一个，不解析整页）。"""
+    fp = getattr(page, "_fitz_page", None)
+    if fp is None:
+        return False
+    try:
+        with suppress_mupdf_errors():
+            return fp.first_widget is not None
+    except Exception:
+        return True
+
+
 def _item_extent(item) -> Tuple[float, float, float, float]:
     """内容项在页面上实际占的范围（按 rotation 绕中心旋转后的外接矩形）。"""
     import math
@@ -154,7 +166,9 @@ class PageRenderer:
             # 新加的 / 改过的内容拖到页面外时扩大画布，方便拖回来；
             # 未改动的原始内容超出页面的部分在阅读器里本来就看不到，不扩大画布。
             # （裁剪过的页面：裁剪框以外的内容保存后也看不到，显示时一并裁掉）
-            for it in page.content_items:
+            # 还没解析的页面不会有改动过的内容（缩略图等预览不必为此去解析页面）
+            loaded = getattr(page, "loaded_items", None)
+            for it in (loaded() if loaded is not None else page.content_items):
                 if not et.needs_overlay(it):
                     continue
                 x0, y0, x1, y1 = _item_extent(it)
@@ -181,16 +195,26 @@ class PageRenderer:
             base = QImage(img_width, img_height, QImage.Format.Format_ARGB32_Premultiplied)
             base.fill(Qt.GlobalColor.white)
 
+        # 只画改过的和新增的内容；还没解析的页面一定没有改动，不必为了显示去解析
+        # （页面上有表单域又要高亮时，得知道域在哪里，才需要解析）
+        loaded = getattr(page, "loaded_items", None)
+        if (loaded is None or getattr(page, "items_loaded", True)
+                or (self.highlight_form_fields and _has_widgets(page))):
+            items = page.content_items
+        else:
+            items = loaded()
+        if not items:
+            return base
         painter = QPainter(base)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
         try:
             # 将内容绘制偏移到渲染区域内
-            self._draw_content_items(painter, page.content_items, zoom)
+            self._draw_content_items(painter, items, zoom)
             if self.highlight_form_fields:
-                self._draw_form_highlights(painter, page.content_items, zoom)
+                self._draw_form_highlights(painter, items, zoom)
             # 仅绘制可见覆盖层项的边界（opacity>0.5），透明项不画虚线框
-            self._draw_item_bounds(painter, page.content_items, zoom)
+            self._draw_item_bounds(painter, items, zoom)
         finally:
             painter.end()
         return base
