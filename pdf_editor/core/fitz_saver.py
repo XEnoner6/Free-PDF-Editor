@@ -14,12 +14,15 @@
 import io
 import logging
 import math
+import os
+import shutil
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
 import fitz  # PyMuPDF
 
 from . import edit_tracking as et
+from . import placeholders
 from . import source_fonts
 from .content_items import (
     ContentItem, TextItem, ImageItem, ShapeItem, FormulaItem,
@@ -100,6 +103,65 @@ def _morph_for(rect: "fitz.Rect", degrees: float):
     return (center, fitz.Matrix(-degrees))
 
 
+def _system_choice(item: TextItem, text: str):
+    """写这段文字用哪款系统字体：用户选的那款装着就用它；没装（或缺字）而文字里有中文等
+    非拉丁字符时，用系统里常见的中文字体。都没有返回 None（改用内置字体）。"""
+    choice = source_fonts.system_font(item.font_name, item.bold, item.italic, text)
+    if choice is None and _has_non_latin(text):
+        choice = source_fonts.fallback_font(item.font_name, item.bold, item.italic, text)
+    return choice
+
+
+def _font_ascender(fpage, fontname: str, font=None) -> float:
+    """insert_textbox 排字时用的“上升高度”：第一行基线在框顶往下这么多（× 字号），
+    它还拿这个数去乘行高。要让行距准确、下划线对得上，必须用同一个数。"""
+    doc = fpage.parent
+    known = getattr(doc, "_pdfedit_ascenders", None)
+    if known is None:
+        known = {}
+        try:
+            doc._pdfedit_ascenders = known
+        except Exception:
+            pass
+    asc = known.get(fontname)
+    if asc is None:
+        asc = known[fontname] = _read_ascender(fpage, fontname, font)
+    return asc
+
+
+def _read_ascender(fpage, fontname: str, font=None) -> float:
+    try:
+        xref = fpage.insert_font(fontname=fontname)
+        info = fitz.CheckFontInfo(fpage.parent, xref)
+        asc = float(info[1]["ascender"])
+        if 0.3 <= asc <= 2.0:
+            return asc
+    except Exception:
+        pass
+    try:
+        asc = float((font or fitz.Font(fontname)).ascender)
+        if 0.3 <= asc <= 2.0:
+            return asc
+    except Exception:
+        pass
+    return 0.9
+
+
+_SLANT = 0.2    # 字体没有斜体时，把字向右倾斜这么多当斜体（约 11°，和画面上的效果接近）
+
+
+def _with_slant(morph, pivot: "fitz.Rect", page_rotation: int):
+    """在 morph 上再加一个“向右倾斜”：先倾斜、再按对象的角度旋转，都绕对象中心。"""
+    shear = fitz.Matrix(1, 0, _SLANT, 1, 0, 0)
+    r = int(page_rotation or 0) % 360
+    if r:
+        # 带 /Rotate 的页面上文字是转着写的，倾斜方向要跟着文字走
+        shear = fitz.Matrix(-r) * shear * fitz.Matrix(r)
+    if morph is None:
+        return (fitz.Point((pivot.x0 + pivot.x1) / 2, (pivot.y0 + pivot.y1) / 2), shear)
+    return (morph[0], shear * morph[1])
+
+
 def _rgb(color) -> Optional[Tuple[float, float, float]]:
     if color is None:
         return None
@@ -139,11 +201,37 @@ def pick_font(text: str, font_name: str, bold: bool, italic: bool) -> str:
     return family[(1 if bold else 0) + (2 if italic else 0)]
 
 
+# 量字宽用：字体对象 id → (字体, {字: 宽度})。每个字的宽度只问字体一次，之后查表。
+# 全文替换之后保存要量上万行字，逐字去问字体的话光这一步就要十来秒。
+_advances: Dict[int, tuple] = {}
+_builtin_fonts: Dict[str, "fitz.Font"] = {}
+
+
+def _font_text_length(font, line: str, fontsize: float) -> float:
+    """一行字的宽度，结果和 font.text_length 一样（它也是逐字相加、不算字距调整）。"""
+    entry = _advances.get(id(font))
+    if entry is None or entry[0] is not font:
+        if len(_advances) > 64:
+            _advances.clear()
+        entry = _advances[id(font)] = (font, {})    # 留着字体对象，id 才不会被别的对象占用
+    table = entry[1]
+    total = 0.0
+    for ch in line:
+        w = table.get(ch)
+        if w is None:
+            w = table[ch] = float(font.glyph_advance(ord(ch)))
+        total += w
+    return total * fontsize
+
+
 def _text_width(line: str, fontname: str, fontsize: float) -> float:
-    # 先用 Font.text_length：fitz.get_text_length 把不换行空格（PDF 里常见）算成 0 宽，
+    # 用字体自己的字宽：fitz.get_text_length 把不换行空格（PDF 里常见）算成 0 宽，
     # 量出来偏窄，写入时文本框会把一行折成两行
     try:
-        return fitz.Font(fontname).text_length(line, fontsize=fontsize)
+        font = _builtin_fonts.get(fontname)
+        if font is None:
+            font = _builtin_fonts[fontname] = fitz.Font(fontname)
+        return _font_text_length(font, line, fontsize)
     except Exception:
         pass
     try:
@@ -317,6 +405,9 @@ def _write_text(fpage: "fitz.Page", item: TextItem, use_original: bool = True) -
     text = item.text or ""
     if not text.strip():
         return
+    if placeholders.has_placeholders(item):
+        # 页眉页脚里的 {page} {total} {date} {time}：按这一页在文件里的实际位置换成内容
+        text = placeholders.resolve(text, fpage.number + 1, fpage.parent.page_count)
     size = float(item.font_size or 11)
     color = _rgb(item.font_color) or (0, 0, 0)
     op = et.effective_opacity(item)
@@ -340,16 +431,57 @@ def _write_text(fpage: "fitz.Page", item: TextItem, use_original: bool = True) -
                     pass
             fontname = candidate
             ffont = orig.font
-            measure = lambda ln: ffont.text_length(ln, fontsize=size)
+            measure = lambda ln: _font_text_length(ffont, ln, size)
         except Exception:
             logger.debug("嵌入原字体失败，改用内置字体", exc_info=True)
+    # 用户自己选的字体：系统里装着就把它（只含用到的字）嵌进去，存出来和编辑时看到的一样
+    chosen = None
+    line_font = orig.font if fontname is not None else None
+    fake_bold = False
+    fake_italic = False
+    if fontname is None and use_original:
+        chosen = _system_choice(item, text)
+        if chosen is not None:
+            try:
+                # 整份文档里这款字体用到的所有字裁成一份；字体名带上这批字的标记
+                shared = getattr(fpage.parent, "_pdfedit_font_chars", None) or {}
+                chars = shared.get(chosen.key) or ()
+                if not set(text) <= set(chars):
+                    chars = set(text)
+                candidate = f"SysF{chosen.key}{source_fonts.subset_tag(chars)}"
+                done = getattr(fpage.parent, "_pdfedit_fonts_done", None)
+                mark = (fpage.number, candidate)
+                if done is None or mark not in done:
+                    if not _has_page_font(fpage, candidate):
+                        data = source_fonts.subset_bytes(chosen, chars)
+                        if data is None:
+                            raise RuntimeError("font subset failed")
+                        fpage.insert_font(fontname=candidate, fontbuffer=data)
+                    if done is not None:
+                        done.add(mark)
+                fontname = candidate
+                sfont = chosen.font
+                measure = lambda ln: _font_text_length(sfont, ln, size)
+                line_font = sfont
+                fake_bold = bool(item.bold) and not chosen.bold
+                fake_italic = bool(item.italic) and not chosen.italic
+            except Exception:
+                logger.debug("嵌入系统字体失败，改用内置字体", exc_info=True)
+                chosen = None
     if fontname is None:
         fontname = pick_font(text, item.font_name, item.bold, item.italic)
         measure = lambda ln: _text_width(ln, fontname, size)
+        # 内置的中文字体没有粗体、斜体：描一圈边当粗体，倾斜一点当斜体
+        fake_bold = bool(item.bold) and fontname.startswith("china")
+        fake_italic = bool(item.italic) and fontname.startswith("china")
 
     lines = text.split("\n")
     need_w = max(measure(ln) for ln in lines) + 2
-    need_h = len(lines) * size * max(1.0, float(item.line_spacing or 1.2)) + size * 0.4
+    # 行距 = 字号 × 行间距。insert_textbox 实际走的是 字号 × lineheight × 上升高度，所以先除掉它
+    spacing = max(0.5, float(item.line_spacing or 1.2))
+    ascender = _font_ascender(fpage, fontname, line_font)
+    lineheight = spacing / ascender
+    need_h = len(lines) * size * max(spacing, lineheight) + size * 0.4
 
     rect = _item_frect(item)
     if need_w > rect.width:
@@ -370,20 +502,36 @@ def _write_text(fpage: "fitz.Page", item: TextItem, use_original: bool = True) -
     pivot = _derotate(fpage, _item_frect(item))
     pivot.normalize()
     morph = _morph_for(pivot, item.rotation)
+    # 多行、没旋转：一行一行倾斜（见 _write_slanted_lines）；其余情况整个框一起倾斜
+    slant_by_line = fake_italic and len(lines) > 1 and morph is None
+    if fake_italic:
+        morph = _with_slant(morph, pivot, fpage.rotation)
     kwargs = dict(
         fontname=fontname, fontsize=size, color=color, align=align,
         rotate=fpage.rotation, morph=morph,
-        lineheight=float(item.line_spacing) if item.line_spacing else None,
+        lineheight=lineheight,
         fill_opacity=op, stroke_opacity=op,
     )
+    if fake_bold:
+        kwargs.update(render_mode=2, border_width=0.035)
     try:
+        if slant_by_line:
+            _write_slanted_lines(fpage, item, rect, lines, measure, kwargs, size, spacing, lineheight,
+                                 ascender, color, op, align)
+            return
         rc = fpage.insert_textbox(target, text, **kwargs)
     except Exception:
-        if orig is None:
+        if orig is None and chosen is None:
             raise
-        logger.debug("用原字体写入失败，改用内置字体", exc_info=True)
+        logger.debug("用原字体 / 系统字体写入失败，改用内置字体", exc_info=True)
         _write_text(fpage, item, use_original=False)
         return
+    if getattr(item, "underline", False) or getattr(item, "strikethrough", False):
+        try:
+            _write_text_lines(fpage, item, rect, lines, measure, size, color, op, align, morph,
+                              ascender, spacing)
+        except Exception:
+            logger.debug("画下划线 / 删除线失败", exc_info=True)
     if rc < 0:
         # 放不下：加高后再试一次（在画面坐标里往下加高，再换算；带 /Rotate 的页面上方向才对）
         taller = fitz.Rect(rect.x0, rect.y0, rect.x1, rect.y1 + (-rc) + size * 2)
@@ -393,11 +541,108 @@ def _write_text(fpage: "fitz.Page", item: TextItem, use_original: bool = True) -
     if rc < 0:
         # 仍放不下：按基线逐行写入，保证内容不丢
         point = fitz.Point(rect.x0, rect.y0 + size * 0.88)
+        extra = dict(render_mode=2, border_width=0.035) if fake_bold else {}
         fpage.insert_text(
             _derotate(fpage, point), text, fontname=fontname, fontsize=size,
             color=color, rotate=fpage.rotation, morph=morph,
-            fill_opacity=op, stroke_opacity=op,
+            fill_opacity=op, stroke_opacity=op, **extra,
         )
+
+
+def _write_slanted_lines(fpage, item, rect, lines, measure, kwargs, size, spacing, lineheight,
+                         ascender, color, op, align) -> None:
+    """多行文字、字体又没有斜体：一行一行写，每行绕自己的中线倾斜。
+    整个框一起倾斜的话，上面的行会往右跑、下面的行往左跑，和画面上看到的不一样。"""
+    step = size * spacing
+    box_h = size * max(spacing, lineheight) + size * 0.5
+    decorate = getattr(item, "underline", False) or getattr(item, "strikethrough", False)
+    for i, line in enumerate(lines):
+        if not line.strip():
+            continue
+        top = rect.y0 + i * step
+        line_rect = fitz.Rect(rect.x0, top, rect.x1, top + box_h)
+        # 倾斜的支点放在这行字的中线上（基线往上约 0.35 个字号），字基本留在原地
+        middle = top + size * (ascender - 0.35)
+        pivot = _derotate(fpage, fitz.Rect(rect.x0, middle, rect.x1, middle))
+        pivot.normalize()
+        morph = _with_slant(None, pivot, fpage.rotation)
+        kw = dict(kwargs, morph=morph)
+        target = _derotate(fpage, line_rect)
+        target.normalize()
+        rc = fpage.insert_textbox(target, line, **kw)
+        if rc < 0:
+            taller = fitz.Rect(line_rect.x0, line_rect.y0, line_rect.x1, line_rect.y1 + (-rc) + size)
+            target = _derotate(fpage, taller)
+            target.normalize()
+            fpage.insert_textbox(target, line, **kw)
+        if decorate:
+            try:
+                _write_text_lines(fpage, item, line_rect, [line], measure, size, color, op, align, morph,
+                                  ascender, spacing)
+            except Exception:
+                logger.debug("画下划线 / 删除线失败", exc_info=True)
+
+
+def _has_page_font(fpage, fontname: str) -> bool:
+    try:
+        return any(f[4] == fontname for f in fpage.get_fonts())
+    except Exception:
+        return False
+
+
+def collect_font_chars(out, pages) -> None:
+    """保存前先过一遍要写的文字：同一款系统字体在整份文档里用到了哪些字。
+    这样每款字体只裁一次、只嵌一份，而不是每段文字各嵌一份。"""
+    chars: Dict[str, set] = {}
+    for page in pages:
+        for item in page.content_items:
+            if not isinstance(item, TextItem) or not (item.text or "").strip() or not et.needs_write(item):
+                continue
+            text = item.text
+            if placeholders.has_placeholders(item):
+                # 页码、日期换进去之后会出现的字也要算上
+                text = placeholders.resolve(text, 1, 1) + placeholders.RESOLVED_CHARS
+            try:
+                if source_fonts.usable_font(item, text) is not None:
+                    continue
+                choice = _system_choice(item, text)
+            except Exception:
+                continue
+            if choice is not None:
+                chars.setdefault(choice.key, set()).update(text)
+    try:
+        out._pdfedit_font_chars = chars
+        out._pdfedit_fonts_done = set()
+    except Exception:
+        pass
+
+
+def _write_text_lines(fpage, item, rect, lines, measure, size, color, op, align, morph,
+                      ascender: float, spacing: float) -> None:
+    """下划线 / 删除线：PDF 里文字没有这两种属性，在每行文字的下面 / 中间画一条线。
+    位置和排字时一样算：第一行基线在框顶往下一个“上升高度”，之后每行加 字号 × 行间距。"""
+    line_height = size * spacing
+    width = max(0.5, size * 0.06)
+    for i, line in enumerate(lines):
+        if not line.strip():
+            continue
+        w = measure(line)
+        if align == 1:
+            x0 = rect.x0 + (rect.width - w) / 2
+        elif align == 2:
+            x0 = rect.x1 - w
+        else:
+            x0 = rect.x0
+        baseline = rect.y0 + size * ascender + i * line_height
+        ys = []
+        if getattr(item, "underline", False):
+            ys.append(baseline + size * 0.12)
+        if getattr(item, "strikethrough", False):
+            ys.append(baseline - size * 0.28)
+        for y in ys:
+            p1 = _derotate(fpage, fitz.Point(x0, y))
+            p2 = _derotate(fpage, fitz.Point(x0 + w, y))
+            fpage.draw_line(p1, p2, color=color, width=width, morph=morph, stroke_opacity=op)
 
 
 def _insert_png(fpage: "fitz.Page", rect: "fitz.Rect", data: bytes, rotation: float) -> None:
@@ -999,10 +1244,15 @@ def _metadata(document) -> Dict[str, str]:
             "/Keywords": "keywords", "/Creator": "creator", "/Producer": "producer",
         }
         try:
-            info = pdf.docinfo
-            for key, name in mapping.items():
-                if key in info:
-                    meta[name] = str(info[key])
+            # 直接读文件尾部的 /Info；pikepdf 的 pdf.docinfo 第一次用要把整个文件过一遍
+            # （2000 页的文件要 0.7 秒），而且文件里没有 /Info 时还会新建一个
+            info = pdf.trailer.get("/Info")
+            if info is not None:
+                for key, name in mapping.items():
+                    if key in info:
+                        meta[name] = str(info[key])
+                    else:
+                        meta[name] = ""         # 用户把这一项清空了（留着空值，写的时候才会去掉它）
         except Exception:
             pass
     for k in ("format", "encryption"):
@@ -1017,34 +1267,98 @@ def _same_doc(a, b) -> bool:
         return False
 
 
-def build_output(document) -> "fitz.Document":
+def source_stamp(path) -> Optional[Tuple[int, int]]:
+    """文件的大小和修改时间；打开时记下，保存时用来确认磁盘上的文件没被别的程序改过。"""
+    try:
+        st = os.stat(str(path))
+        return (int(st.st_size), int(st.st_mtime_ns))
+    except OSError:
+        return None
+
+
+def _source_path(document, src_doc) -> Optional[str]:
+    """原文件的路径；磁盘上的文件和打开时不一样了（被别的程序改过）就返回 None。"""
+    path = getattr(src_doc, "name", "") or ""
+    stamp = getattr(document, "_source_stamp", None)
+    if not path or stamp is None or source_stamp(path) != stamp:
+        return None
+    return path
+
+
+def _reopen_source(document, src_doc, base_path: Optional[str] = None) -> Optional["fitz.Document"]:
+    """以原文件为底稿另开一份（只读文件结构，几毫秒），在它上面改再另存。
+
+    比“新建空文档再把所有页面复制进去”快几百倍（2000 页：7 毫秒对 1.7 秒），
+    而且页面标签、命名目标、附件、表单的全局设置等文档级内容都原样保留。
+    base_path 是原文件的一份副本时就打开那份副本（大文件保存用，见 _write_large）。
+    磁盘上的文件和打开时不一样了、或者打不开时返回 None，由调用方改用复制的办法。
+    """
+    path = base_path or _source_path(document, src_doc)
+    if not path:
+        return None
+    out = None
+    try:
+        out = fitz.open(path, filetype="pdf")     # 临时副本的扩展名不是 .pdf，要说明类型
+        if out.needs_pass and not out.authenticate(getattr(document, "_open_password", None) or ""):
+            out.close()
+            return None
+        if out.page_count != src_doc.page_count:
+            out.close()
+            return None
+        return out
+    except Exception:
+        logger.debug("以原文件为底稿打开失败，改为复制页面", exc_info=True)
+        if out is not None:
+            try:
+                out.close()
+            except Exception:
+                pass
+        return None
+
+
+def _source_rotation(page) -> Optional[int]:
+    src = getattr(page, "_fitz_page", None)
+    if src is None:
+        return None
+    try:
+        return int(src.rotation) % 360
+    except Exception:
+        return None
+
+
+def build_output(document, base_path: Optional[str] = None,
+                 progress: Optional[Callable[[int, int], None]] = None) -> "fitz.Document":
     """按当前页面顺序组装输出文档（只改动过的地方会被重写）。
 
-    先把原文件整体复制进来再按新顺序挑选页面，这样页面之间的跳转链接、
+    以原文件为底稿（见 _reopen_source），再按新顺序挑选页面，这样页面之间的跳转链接、
     表单等跨页结构都能保留；新增页、复制出来的页和来自别的文件的页再单独补上。
+    progress(已处理页数, 总页数) 在逐页写入改动时调用，界面用它保持响应。
     """
-    out = fitz.open()
     src_doc = getattr(document, "_fitz_doc", None)
     index_map: Dict[int, int] = {}
     pages = list(document.pages)
     slot: List[int] = [-1] * len(pages)   # 每个页面在 out 中的位置
 
-    used = set()
-    if src_doc is not None:
-        try:
-            out.insert_pdf(src_doc)
-            for idx, page in enumerate(pages):
-                src = getattr(page, "_fitz_page", None)
-                if src is not None and _same_doc(src.parent, src_doc) and src.number not in used:
-                    used.add(src.number)
-                    slot[idx] = src.number
-                    index_map[src.number] = idx
-        except Exception:
-            logger.exception("整体复制原文件失败，改为逐页复制。")
-            out.close()
-            out = fitz.open()
-            slot = [-1] * len(pages)
-            index_map.clear()
+    out = _reopen_source(document, src_doc, base_path) if src_doc is not None else None
+    reopened = out is not None
+    if out is None:
+        out = fitz.open()
+        if src_doc is not None:
+            try:
+                # final=0：记住已经复制过的对象，后面再从同一个文件复制页面时不会重复复制字体、图片
+                out.insert_pdf(src_doc, final=0)
+            except Exception:
+                logger.exception("整体复制原文件失败，改为逐页复制。")
+                out.close()
+                out = fitz.open()
+    if out.page_count:
+        used = set()
+        for idx, page in enumerate(pages):
+            src = getattr(page, "_fitz_page", None)
+            if src is not None and _same_doc(src.parent, src_doc) and src.number not in used:
+                used.add(src.number)
+                slot[idx] = src.number
+                index_map[src.number] = idx
 
     for idx, page in enumerate(pages):
         if slot[idx] >= 0:
@@ -1053,7 +1367,7 @@ def build_output(document) -> "fitz.Document":
         placed = False
         if src is not None:
             try:
-                out.insert_pdf(src.parent, from_page=src.number, to_page=src.number)
+                out.insert_pdf(src.parent, from_page=src.number, to_page=src.number, final=0)
                 placed = True
             except Exception:
                 logger.exception("复制第 %d 页失败，改为空白页后写入内容。", idx + 1)
@@ -1062,18 +1376,33 @@ def build_output(document) -> "fitz.Document":
             out.new_page(width=w, height=h)
         slot[idx] = out.page_count - 1
 
-    if slot != list(range(out.page_count)):
+    same_order = slot == list(range(out.page_count))
+    if not same_order:
         out.select(slot)
 
+    # 还没解析过的页面不可能被编辑过
+    edited_flags: List[bool] = []
     for idx, page in enumerate(pages):
+        if progress is not None:
+            progress(idx, len(pages))
+        edited_flags.append(bool(getattr(page, "items_loaded", True)) and et.has_edits(page))
+    collect_font_chars(out, [p for p, flag in zip(pages, edited_flags) if flag])
+
+    for idx, page in enumerate(pages):
+        desired = int(page.rotation or 0) % 360
+        # 没改过、没裁剪、没旋转的页面原样保留，连页面都不用载入
+        # （几千页的文件只改了一页时，保存不用把每一页都过一遍）
+        if progress is not None:
+            progress(idx, len(pages))
+        edited = edited_flags[idx]
+        if not edited and not getattr(page, "view_crop", None) and _source_rotation(page) == desired:
+            continue
         fpage = out[idx]
-        # 还没解析过的页面不可能被编辑过，原样保留，不必为保存去解析
-        if getattr(page, "items_loaded", True):
+        if edited:
             apply_erasures(fpage, page)
             write_items(fpage, page)
         # 裁剪框按写入内容时的页面坐标换算，必须在改旋转角度之前做
         apply_view_crop(fpage, page)
-        desired = int(page.rotation or 0) % 360
         if desired != fpage.rotation:
             fpage.set_rotation(desired)
 
@@ -1091,6 +1420,9 @@ def build_output(document) -> "fitz.Document":
             apply_outline(out, nodes)
         except Exception:
             logger.exception("写入书签失败，已跳过。")
+    # 以原文件为底稿、页面顺序也没变：原来的书签已经在里面，原样保留
+    elif reopened and same_order:
+        pass
     # 否则按新页码重新映射原文件书签，指向已删除页面的书签会被去掉
     elif src_doc is not None:
         try:
@@ -1125,16 +1457,131 @@ def build_output(document) -> "fitz.Document":
             logger.debug("字体子集化失败，保留完整字体", exc_info=True)
 
     try:
-        out.set_metadata(_metadata(document))
+        meta = _metadata(document)
+        current = {k: v for k, v in (out.metadata or {}).items()
+                   if v and k not in ("format", "encryption")} if reopened else None
+        if {k: v for k, v in meta.items() if v} != current:
+            out.set_metadata(meta)
+            if reopened:
+                # 文档信息改过了：去掉原文件里另一份（XMP）旧信息，免得阅读器显示旧标题
+                try:
+                    out.del_xml_metadata()
+                except Exception:
+                    logger.debug("删除 XMP 信息失败", exc_info=True)
     except Exception:
         logger.debug("写入文档信息失败", exc_info=True)
     return out
 
 
+# “合并重复对象”（garbage=3）的耗时随对象个数按平方增长：400 页要 1 秒，2000 页要一分多钟，
+# 界面会一直卡住。对象不多时才做；其余只清掉不用的对象、整理交叉引用表（很快，
+# 文件大小几乎一样——我们自己写入时已经避免了重复，见 build_output 里的 final=0）。
+_DEDUP_MAX_OBJECTS = 6000
+
+
+def _save_options(out, document) -> Dict:
+    try:
+        small = out.xref_length() <= _DEDUP_MAX_OBJECTS
+    except Exception:
+        small = False
+    options = dict(garbage=3 if small else 2, deflate=True)
+    encryption = _encryption_kwargs(document)
+    if encryption:
+        options.update(encryption)
+    elif getattr(document, "security_settings", None) is not None:
+        # 底稿是原文件：用户取消了密码保护，就要明确写成不加密的（默认是沿用原文件的加密）。
+        # 从没设置过的（只限制权限、不用密码就能打开的文件）保持原样，不悄悄去掉限制。
+        options["encryption"] = fitz.PDF_ENCRYPT_NONE
+    return options
+
+
+class SaveHooks:
+    """保存时让界面保持响应用的钩子。不带界面单独使用核心库时，就是直接执行。"""
+
+    def run_io(self, fn: Callable[[], object]):
+        """执行不碰 PDF 库的耗时操作（复制文件、等另一个进程）。界面那边会放到后台线程里跑。"""
+        return fn()
+
+    def progress(self, done: int, total: int) -> None:
+        """逐页写入改动时调用。"""
+
+
+# 超过这个规模的文件，把整个文件重写一遍要几百毫秒到几秒
+_LARGE_PAGES = 300
+_LARGE_BYTES = 16 * 1024 * 1024
+
+
+def is_large(document) -> bool:
+    stamp = getattr(document, "_source_stamp", None)
+    return len(document.pages) > _LARGE_PAGES or (stamp is not None and stamp[0] > _LARGE_BYTES)
+
+
+def _write_large(document, file_path: str, hooks: SaveHooks, compact: bool) -> bool:
+    """大文件的保存办法：复制原文件 → 在副本上改 → 只把改动追加进去（增量保存，
+    和文件大小无关，很快）→ 再由另一个进程把副本整理成最终文件（见 pdf_compact）。
+
+    compact=False 时到“追加”为止，file_path 就是那份副本（自动保存的恢复文件用，
+    不需要整理）。任何一步做不了都返回 False，由调用方改用直接保存。
+    """
+    src_doc = getattr(document, "_fitz_doc", None)
+    path = _source_path(document, src_doc) if src_doc is not None else None
+    if not path:
+        return False
+    raw = file_path + ".raw~" if compact else file_path
+    try:
+        hooks.run_io(lambda: shutil.copyfile(path, raw))
+        out = build_output(document, base_path=raw, progress=hooks.progress)
+        try:
+            # 不用 can_save_incrementally()：抹掉过内容它就说不行（怕旧内容留在文件的历史里），
+            # 而这里的副本只是中间文件，下一步整个重写时历史就没有了；修复过的文件才真的不能追加
+            if os.path.normcase(os.path.abspath(out.name or "")) != os.path.normcase(os.path.abspath(raw)) \
+                    or out.is_repaired:
+                return False
+            if not compact and _encryption_kwargs(document) and not out.is_encrypted:
+                return False        # 这次才加的密码：副本不能是不加密的，改用直接保存（会加密）
+            options = _save_options(out, document)
+            out.save(raw, incremental=True, encryption=fitz.PDF_ENCRYPT_KEEP)
+        finally:
+            out.close()
+        if not compact:
+            return True
+        from . import pdf_compact
+        password = getattr(document, "_open_password", None)
+        return bool(hooks.run_io(lambda: pdf_compact.run_in_subprocess(raw, file_path, options, password)))
+    except Exception:
+        logger.exception("大文件分步保存没有成功，改为直接保存")
+        return False
+    finally:
+        if compact:
+            try:
+                os.unlink(raw)
+            except OSError:
+                pass
+
+
+def write_document(document, file_path, hooks: Optional[SaveHooks] = None, compact: bool = True) -> None:
+    """把文档当前内容（含未保存的编辑）写成 file_path 这个 PDF 文件。
+
+    直接写文件，不经过内存里的字节串（大文件经 Python 一小块一小块转手会慢很多）。
+    hooks：界面传进来，大文件就分步保存，界面一直能响应（见 _write_large）。
+    compact=False：要的只是一份能打开的副本（自动保存），大文件不做最后的整理。
+    """
+    file_path = str(file_path)
+    # 不要整理的副本：不管文件大小都只追加改动（最快）；正式保存：大文件、而且有界面在等时才分步
+    if not compact or (hooks is not None and is_large(document)):
+        if _write_large(document, file_path, hooks or SaveHooks(), compact):
+            return
+    out = build_output(document, progress=hooks.progress if hooks is not None else None)
+    try:
+        out.save(file_path, **_save_options(out, document))
+    finally:
+        out.close()
+
+
 def render_document_bytes(document) -> bytes:
-    """生成最终 PDF 的字节内容。"""
+    """生成最终 PDF 的字节内容（要写成文件时用 write_document，更快）。"""
     out = build_output(document)
     try:
-        return out.tobytes(garbage=3, deflate=True, **_encryption_kwargs(document))
+        return out.tobytes(**_save_options(out, document))
     finally:
         out.close()

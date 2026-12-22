@@ -10,13 +10,14 @@ import os
 from PyQt6.QtCore import Qt, pyqtSignal
 from PyQt6.QtGui import QColor, QFont, QPixmap
 from PyQt6.QtWidgets import (
-    QDialog, QVBoxLayout, QHBoxLayout, QFormLayout, QGroupBox,
+    QApplication, QDialog, QVBoxLayout, QHBoxLayout, QFormLayout, QGroupBox,
     QRadioButton, QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox,
     QCheckBox, QPushButton, QColorDialog, QFileDialog, QLabel,
     QDialogButtonBox, QButtonGroup, QStackedWidget, QWidget,
     QMessageBox,
 )
 
+from .busy import PageProgress
 from ..core.watermark import WatermarkEngine
 from ..core.page import Page
 
@@ -259,6 +260,27 @@ class WatermarkDialog(QDialog):
         else:
             return [self._current_page]
 
+    def _each_page(self, pages):
+        """逐页处理。页数多时要一会儿：窗口标题上显示做到第几页，窗口不会卡住。"""
+        total = len(pages)
+        if total > 1:
+            self._busy_title = self.windowTitle()
+            self.setEnabled(False)
+            QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        title = self.windowTitle()
+        progress = PageProgress(lambda done, n: self.setWindowTitle(f"{title} — 正在添加 {done} / {n} 页"))
+        for i, page in enumerate(pages):
+            yield page
+            progress.tick(i + 1, total)
+
+    def _end_busy(self):
+        title = getattr(self, "_busy_title", None)
+        if title is not None:
+            self._busy_title = None
+            QApplication.restoreOverrideCursor()
+            self.setEnabled(True)
+            self.setWindowTitle(title)
+
     def _on_accept(self):
         pages = self._get_target_pages()
         if not pages:
@@ -280,7 +302,7 @@ class WatermarkDialog(QDialog):
                 font_name = self._font_combo.currentText()
                 font_size = self._font_size_spin.value()
                 color = self._color
-                for page in pages:
+                for page in self._each_page(pages):
                     self._engine.add_text_watermark(
                         page,
                         text=text,
@@ -298,7 +320,7 @@ class WatermarkDialog(QDialog):
                     QMessageBox.warning(self, "缺少图片", "请选择有效的图片文件。")
                     return
                 scale = self._img_scale_spin.value()
-                for page in pages:
+                for page in self._each_page(pages):
                     self._engine.add_image_watermark(
                         page,
                         image_data=self._image_path,
@@ -312,4 +334,7 @@ class WatermarkDialog(QDialog):
             self.accept()
         except Exception as e:
             logger.exception("添加水印失败")
+            self._end_busy()
             QMessageBox.critical(self, "错误", f"添加水印失败:\n{e}")
+        finally:
+            self._end_busy()

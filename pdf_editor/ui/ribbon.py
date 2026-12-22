@@ -49,6 +49,7 @@ QToolButton[ribbon="large"] { border: 1px solid transparent; border-radius: 4px;
     font-size: 12px; color: #333; min-width: 46px; }
 QToolButton[ribbon="small"] { border: 1px solid transparent; border-radius: 3px; padding: 1px 6px 1px 3px;
     font-size: 12px; color: #333; text-align: left; }
+QToolButton[ribbon="quick"] { border: 1px solid transparent; border-radius: 3px; padding: 3px; }
 QToolButton[ribbon]:hover { background: #e6eef9; border-color: #c5d6ee; }
 QToolButton[ribbon]:pressed, QToolButton[ribbon]:checked { background: #d2e1f5; border-color: #9fbbe3; }
 QToolButton[ribbon]:disabled { color: #aaa; }
@@ -186,10 +187,33 @@ class Ribbon(QTabWidget):
         self.file_button.setText("文件")
         self.file_button.setMenu(self.file_menu)
         self.file_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
-        self.setCornerWidget(self.file_button, Qt.Corner.TopLeftCorner)
+        # 左上角：“文件”按钮 + 快速访问栏（保存、撤销、重做……不管在哪个标签页都点得到）
+        corner = QWidget(self)
+        self._corner_layout = QHBoxLayout(corner)
+        self._corner_layout.setContentsMargins(0, 0, 6, 0)
+        self._corner_layout.setSpacing(1)
+        self._corner_layout.addWidget(self.file_button)
+        self._corner_layout.addSpacing(6)
+        self.setCornerWidget(corner, Qt.Corner.TopLeftCorner)
         self.tabBar().tabBarDoubleClicked.connect(lambda _i: self.toggle_collapsed())
         self.tabBar().tabBarClicked.connect(self._on_tab_clicked)
         self._pages: Dict[str, RibbonPage] = {}
+
+    def add_quick_action(self, action: QAction, icon: Optional[str] = None) -> QToolButton:
+        """往左上角的快速访问栏加一个小图标按钮。"""
+        btn = QToolButton(self)
+        btn.setDefaultAction(action)
+        if icon:
+            action.setIcon(load_icon(icon))
+        btn.setProperty("ribbon", "quick")
+        btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
+        btn.setIconSize(QSize(16, 16))
+        btn.setAutoRaise(True)
+        btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        _sync_button(btn, action)
+        action.changed.connect(lambda b=btn, a=action: _sync_button(b, a))
+        self._corner_layout.addWidget(btn)
+        return btn
 
     def add_page(self, title: str) -> RibbonPage:
         page = RibbonPage(self)

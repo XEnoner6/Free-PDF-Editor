@@ -4,7 +4,6 @@
 """
 
 import logging
-import io
 import tempfile
 import time
 from datetime import datetime
@@ -20,13 +19,46 @@ logger = logging.getLogger(__name__)
 class VersionSnapshot:
     """单个版本快照。"""
 
-    __slots__ = ("index", "label", "timestamp", "pdf_bytes")
+    __slots__ = ("index", "label", "timestamp", "pdf_bytes", "password")
 
-    def __init__(self, index: int, label: str, timestamp: float, pdf_bytes: bytes):
+    def __init__(self, index: int, label: str, timestamp: float, pdf_bytes: bytes,
+                 password: Optional[str] = None):
         self.index = index
         self.label = label
         self.timestamp = timestamp
         self.pdf_bytes = pdf_bytes
+        # 保存快照时文档设了密码的话，快照本身也是加密的，恢复时要用它打开
+        self.password = password
+
+
+class _RestoredDocument(Document):
+    """从版本快照恢复出来的文档。
+
+    Document 打开后会一直占用它的文件（页面内容第一次用到时才解析、保存时以它为底稿），
+    所以承载快照的临时文件不能一打开就删（Windows 上会报“文件正被占用”），
+    要等文档不再用它时——关闭，或者另存到别处、改从新文件载入之后——才删。
+    """
+
+    _snapshot_file: Optional[Path] = None
+
+    def _load(self, file_path: Path, *args, **kwargs) -> None:
+        super()._load(file_path, *args, **kwargs)
+        if self._snapshot_file is not None and Path(file_path) != self._snapshot_file:
+            self._remove_snapshot_file()
+
+    def close(self) -> None:
+        try:
+            super().close()
+        finally:
+            self._remove_snapshot_file()
+
+    def _remove_snapshot_file(self) -> None:
+        path, self._snapshot_file = self._snapshot_file, None
+        if path is not None:
+            try:
+                path.unlink()
+            except OSError:
+                logger.debug("删除版本快照的临时文件失败: %s", path, exc_info=True)
 
 
 class VersionHistory:
@@ -63,6 +95,7 @@ class VersionHistory:
         """
         # 生成当前文档的 PDF 字节流
         pdf_bytes = self._get_document_bytes()
+        password = self._get_document_password()
 
         if label is None:
             label = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -72,6 +105,7 @@ class VersionHistory:
             label=label,
             timestamp=time.time(),
             pdf_bytes=pdf_bytes,
+            password=password,
         )
         self._next_index += 1
 
@@ -126,19 +160,22 @@ class VersionHistory:
             return None
 
         # 将字节流写入临时文件，然后打开为 Document
+        tmp_path = None
         try:
             with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tmp:
                 tmp.write(snapshot.pdf_bytes)
                 tmp_path = tmp.name
 
-            restored_doc = Document.open(tmp_path)
-            # 删除临时文件（Document.open 已完全读取到内存，可以安全删除）
-            Path(tmp_path).unlink(missing_ok=True)
+            restored_doc = _RestoredDocument.open(tmp_path, snapshot.password)
+            # 文档打开期间一直占用这个临时文件，不能现在删；交给文档在关闭时删除
+            restored_doc._snapshot_file = restored_doc.file_path
 
             logger.info("恢复版本 %d (%s) 成功", snapshot.index, snapshot.label)
             return restored_doc
         except Exception as e:
             logger.exception("恢复版本 %d 失败: %s", index, e)
+            if tmp_path is not None:
+                Path(tmp_path).unlink(missing_ok=True)
             return None
 
     # ------------------------------------------------------------------
@@ -163,26 +200,35 @@ class VersionHistory:
     # 内部方法
     # ------------------------------------------------------------------
     def _get_document_bytes(self) -> bytes:
-        """获取当前文档的完整 PDF 字节流（全量保存）。"""
-        # 优先尝试增量保存方式导出（包含最新编辑）
-        # 直接使用 pikepdf 保存到内存流
+        """获取当前文档的完整 PDF 字节流（含未保存的编辑），不改变文档本身。"""
+        # 和正式保存走同一套写法：原来用 pikepdf 重新生成内容流的办法遇到中文等
+        # 非 ASCII 文字就整个放弃，存下来的快照里没有任何编辑内容
         try:
-            buf = io.BytesIO()
-            # 确保文档修改已应用到底层 PDF 对象
-            self.document._apply_edits_to_pikepdf()
-            self.document.pdf.save(buf)
-            return buf.getvalue()
-        except Exception as e:
-            logger.warning("增量保存到内存失败: %s，尝试全量导出", e)
-            # 回退到使用临时文件的全量保存
-            with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tmp:
-                tmp_path = tmp.name
-            try:
-                self.document.save(tmp_path, incremental=False)
-                with open(tmp_path, "rb") as f:
-                    return f.read()
-            finally:
-                Path(tmp_path).unlink(missing_ok=True)
+            from .fitz_saver import render_document_bytes
+        except ImportError:
+            logger.warning("PyMuPDF 未安装，使用旧的全量导出生成快照（可能丢失原排版）。")
+        else:
+            return render_document_bytes(self.document)
+
+        # 只导出一份副本再读回来；不能用 Document.save，它会把文档改成关联到这个临时文件
+        with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tmp:
+            tmp_path = tmp.name
+        try:
+            PDFExporter(self.document).export(Path(tmp_path))
+            with open(tmp_path, "rb") as f:
+                return f.read()
+        finally:
+            Path(tmp_path).unlink(missing_ok=True)
+
+    def _get_document_password(self) -> Optional[str]:
+        """文档设了密码时，快照也是按这个设置加密的；返回能打开它的密码。"""
+        settings = getattr(self.document, "security_settings", None)
+        if settings is None:
+            # 没改过安全设置：快照沿用原文件的加密，用打开文件时输入的密码
+            return getattr(self.document, "_open_password", None) or None
+        if not settings.enabled:
+            return None
+        return settings.owner_password or settings.user_password or None
 
     def _get_snapshot_by_index(self, index: int) -> Optional[VersionSnapshot]:
         for v in self._versions:

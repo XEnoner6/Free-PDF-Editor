@@ -49,6 +49,8 @@ from ..utils.config import AppConfig
 from ..utils.logger import setup_logging
 
 from .canvas_widget import CanvasWidget
+from .busy import UiSaveHooks
+from .format_bar import TextFormatController, MiniToolbar
 from .translate_ui import ScreenTranslator, GlobalHotkey, SCREEN_HOTKEY, import_model, download_model
 from .toolbar import ToolBar
 from .property_panel import PropertyPanel
@@ -98,6 +100,7 @@ class MainWindow(QMainWindow):
         self.layer_manager: Optional[LayerManager] = None
         self.page_manager: Optional[PageManager] = None
         self.text_searcher: Optional[TextSearcher] = None
+        self._search_dialog: Optional[SearchDialog] = None
         self.annotation_engine: Optional[AnnotationEngine] = None
         self.form_editor: Optional[FormEditor] = None
         self.signature_manager: Optional[SignatureManager] = None
@@ -117,6 +120,7 @@ class MainWindow(QMainWindow):
 
         # 渲染与选择
         self.page_renderer = PageRenderer(self.render_cache)
+        self.page_renderer.page_number_of = self._page_number_of
         self.selection_manager = SelectionManager()
         # 保存时个别对象写不进 PDF（例如特殊字体），用画面渲染的图片兜底
         try:
@@ -152,7 +156,12 @@ class MainWindow(QMainWindow):
         self._update_title()
         self._update_actions_state()
 
+        # 第一次用到系统里没有的字体（PDF 里很常见）时，系统要花零点几秒把字体列表读一遍。
+        # 趁刚启动时先做掉，免得以后第一次查找、第一次改字时卡一下。
+        QTimer.singleShot(50, self._warm_fonts)
+
         # 自动保存定时器配置
+        self._saving = False
         self.autosave_timer = QTimer(self)
         self.autosave_timer.timeout.connect(self._autosave_tick)
         self._apply_autosave_settings()
@@ -245,6 +254,20 @@ class MainWindow(QMainWindow):
         self.find_action = QAction("查找与替换(&F)...", self)
         self.find_action.setShortcut(QKeySequence.StandardKey.Find)
         self.find_action.triggered.connect(self._edit_find)
+        self.mini_toolbar_action = QAction("浮动工具栏", self)
+        self.mini_toolbar_action.setCheckable(True)
+        self.mini_toolbar_action.setToolTip("选中文字时，在它旁边显示常用的格式按钮")
+        self.mini_toolbar_action.setChecked(bool(self.config.get("mini_toolbar", True)))
+        self.mini_toolbar_action.toggled.connect(self._toggle_mini_toolbar)
+        self.replace_action = QAction("替换(&H)...", self)
+        self.replace_action.setShortcut(QKeySequence("Ctrl+H"))
+        self.replace_action.triggered.connect(lambda: self._edit_find(True))
+        self.find_next_action = QAction("查找下一处", self)
+        self.find_next_action.setShortcut(QKeySequence("F3"))
+        self.find_next_action.triggered.connect(lambda: self._edit_find_step(True))
+        self.find_prev_action = QAction("查找上一处", self)
+        self.find_prev_action.setShortcut(QKeySequence("Shift+F3"))
+        self.find_prev_action.triggered.connect(lambda: self._edit_find_step(False))
 
         # 视图
         self.zoom_in_action = QAction("放大(&I)", self)
@@ -504,23 +527,26 @@ class MainWindow(QMainWindow):
         painter_btn = g.add_small(self.format_painter_action, "format_painter")
         self._painter_dbl = _DoubleClickFilter(self._start_sticky_format_painter, painter_btn)
         painter_btn.installEventFilter(self._painter_dbl)
-        g = home.add_group("撤销")
-        g.add_small(self.undo_action, "edit_undo")
-        g.add_small(self.redo_action, "edit_redo")
+        # 字体、段落两组要用到画布，画布建好之后再填内容（见 _install_text_format）
+        self._font_group = home.add_group("字体")
+        self._paragraph_group = home.add_group("段落")
         g = home.add_group("编辑")
         g.add_large(tb.select_action, "tool_select")
         g.add_large(tb.text_action, "tool_text")
         g.add_large(self.capture_mode_action, "capture")
         g = home.add_group("查找")
         g.add_large(self.find_action, "search")
+        g.add_small(self.replace_action, "search")
         g.add_small(self.select_all_action, "select")
         g = home.add_group("缩放")
         g.add_small(self.zoom_in_action, "zoom_in")
         g.add_small(self.zoom_out_action, "zoom_out")
         g.add_small(self.fit_width_action, "fit_width")
-        g = home.add_group("文件")
-        g.add_large(self.save_action, "file_save")
-        g.add_large(self.print_action, "file_print")
+
+        # 左上角的快速访问栏：保存、撤销、重做、打印，切到哪个标签页都在
+        for act, icon in ((self.save_action, "file_save"), (self.undo_action, "edit_undo"),
+                          (self.redo_action, "edit_redo"), (self.print_action, "file_print")):
+            r.add_quick_action(act, icon)
 
         ins = r.add_page("插入")
         g = ins.add_group("内容")
@@ -608,6 +634,7 @@ class MainWindow(QMainWindow):
         g.add_large(self.toggle_thumbnails_action, "panel_left")
         g.add_large(self.toggle_properties_action, "panel_right")
         g.add_large(self.toggle_ribbon_action, "properties")
+        g.add_small(self.mini_toolbar_action)
 
         tr = r.add_page("翻译")
         g = tr.add_group("翻译")
@@ -785,6 +812,7 @@ class MainWindow(QMainWindow):
         # 注入渲染器 — 没有渲染器，canvas 无法绘制页面
         self.canvas.set_renderer(self.page_renderer)
         self.setCentralWidget(self.canvas)
+        self._install_text_format()
         # ── 连接缩略图点击 → 画布跳转 ──
         self.thumbnails_widget.page_selected.connect(self.canvas.go_to_page)
         # ── 连接画布翻页 → 缩略图同步 ──
@@ -830,6 +858,8 @@ class MainWindow(QMainWindow):
             self.layer_manager = LayerManager(self.document, self.history)
             self.page_manager = PageManager(self.document, self.history)
             self.text_searcher = TextSearcher(self.document, self.history, self.text_editor)
+            self.text_searcher.command_factory = self.canvas.text_change_commands
+            self._sync_search_dialog()
             self.annotation_engine = AnnotationEngine(self.document, self.history)
             self.form_editor = FormEditor(self.document, self.history)
             self.signature_manager = SignatureManager(self.document, self.history)
@@ -863,6 +893,7 @@ class MainWindow(QMainWindow):
             self.document.close()
         self.document = None
         self._clear_editors()
+        self._sync_search_dialog()
         self._update_title()
         self._update_actions_state()
         self.canvas.set_document(None)
@@ -968,13 +999,11 @@ class MainWindow(QMainWindow):
             return False
         if not self.document.file_path:
             return self._file_save_as()
+        if self._saving:
+            return False
         self.canvas._finish_inline_edit()
         try:
-            QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
-            try:
-                self.document.save()
-            finally:
-                QApplication.restoreOverrideCursor()
+            self._run_save(lambda hooks: self.document.save(hooks=hooks))
         except Exception as e:
             logger.exception("保存失败")
             QMessageBox.critical(self, "保存失败", f"文件没有保存。\n\n原因：{e}")
@@ -982,6 +1011,34 @@ class MainWindow(QMainWindow):
         self._post_save_refresh()
         self.status.showMessage("已保存", 3000)
         return True
+
+    @staticmethod
+    def _warm_fonts():
+        from PyQt6.QtGui import QFont, QFontMetricsF
+        font = QFont("Helvetica-Not-Installed")
+        font.setPixelSize(120)
+        QFontMetricsF(font).horizontalAdvance("a")
+        # 系统字体列表、裁剪字体用的库：放到后台线程里先读好，
+        # 第一次保存带新文字的文件时就不用多等这零点几秒
+        import threading
+        from ..core import source_fonts
+        QTimer.singleShot(1500, lambda: threading.Thread(
+            target=source_fonts.warm_up, name="font-warm-up", daemon=True).start())
+
+    def _run_save(self, save, text: str = "正在保存…", wait_cursor: bool = True):
+        """执行一次保存。大文件要等一会儿，这期间窗口照常重画、状态栏显示进度，
+        键盘鼠标的操作留到保存完再处理（保存到一半时内容不会被改动）。"""
+        self._saving = True
+        hooks = UiSaveHooks(self.status, text)
+        if wait_cursor:
+            QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            return save(hooks)
+        finally:
+            if wait_cursor:
+                QApplication.restoreOverrideCursor()
+            hooks.close()
+            self._saving = False
 
     def _post_save_refresh(self):
         """保存后文档已从新文件重新载入：刷新画布、缩略图，清空撤销记录。"""
@@ -995,9 +1052,10 @@ class MainWindow(QMainWindow):
         self._update_title()
         self._update_actions_state()
         self._update_page_label()
+        self._sync_search_dialog()      # 页面已重新载入，原来的查找结果作废，窗口开着就重新查
 
     def _file_save_as(self) -> bool:
-        if self.document is None:
+        if self.document is None or self._saving:
             return False
         self.canvas._finish_inline_edit()
         if self.document.file_path:
@@ -1011,11 +1069,7 @@ class MainWindow(QMainWindow):
         if not file_path.lower().endswith(".pdf"):
             file_path += ".pdf"
         try:
-            QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
-            try:
-                self.document.save_as(file_path)
-            finally:
-                QApplication.restoreOverrideCursor()
+            self._run_save(lambda hooks: self.document.save_as(file_path, hooks=hooks))
         except Exception as e:
             logger.exception("另存为失败")
             QMessageBox.critical(self, "保存失败", f"文件没有保存。\n\n原因：{e}")
@@ -1028,6 +1082,8 @@ class MainWindow(QMainWindow):
     def _file_close(self):
         if self._maybe_save():
             self._reset_document()
+            if self._search_dialog is not None:
+                self._search_dialog.hide()
 
     def _file_print(self):
         if self.document is None:
@@ -1112,8 +1168,13 @@ class MainWindow(QMainWindow):
             self._after_history_step()
 
     def _after_history_step(self):
+        # 撤销 / 重做之后还在文档里的对象保持选中：改完格式按撤销，不用重新点一遍就能接着改
+        keep = [it for it in self.canvas._selection.selected_items
+                if self.canvas._find_page_of(it) is not None]
         self.canvas._selection.clear_selection()
-        self.property_panel.clear_items()
+        if keep:
+            self.canvas._selection.select_items(keep)
+            self.canvas._refresh_selection_handles()
         self.canvas._page_images_dirty = True
         if self.document:
             self.canvas._current_page_index = min(self.canvas._current_page_index,
@@ -1121,6 +1182,8 @@ class MainWindow(QMainWindow):
         self.canvas.update_view()
         self._refresh_thumbnails_after_edit()
         self._update_page_label()
+        self._sync_search_dialog(refresh_only=True)     # 撤销 / 重做后，原来的查找结果可能对不上了
+        self.canvas.selection_changed.emit()            # 属性面板、格式栏、浮动工具栏跟着更新
 
     def _edit_cut(self):
         # 暂由画布处理
@@ -1141,11 +1204,69 @@ class MainWindow(QMainWindow):
     def _edit_select_all(self):
         self.canvas.select_all()
 
-    def _edit_find(self):
+    def _install_text_format(self):
+        """“开始”页签的字体 / 段落两组，和选中文字时浮在旁边的小工具栏。"""
+        self.text_format = TextFormatController(self.canvas, self)
+        self._font_group.add_widget(self.text_format.build_font_group(self._font_group))
+        self._paragraph_group.add_widget(self.text_format.build_paragraph_group(self._paragraph_group))
+        self.mini_toolbar = MiniToolbar(self.text_format, self.canvas)
+        self.canvas.set_mini_toolbar(self.mini_toolbar, self.mini_toolbar_action.isChecked())
+        self.text_format.set_enabled(False)
+
+    def _toggle_mini_toolbar(self, checked: bool):
+        self.config.set("mini_toolbar", bool(checked))
+        try:
+            self.config.save()
+        except Exception:
+            logger.debug("保存设置失败", exc_info=True)
+        if getattr(self, "canvas", None) is not None:
+            self.canvas.set_mini_toolbar_enabled(bool(checked))
+
+    def _edit_find(self, replace: bool = False):
+        """打开查找与替换。窗口不挡操作：开着它照样可以翻页、编辑。"""
         if self.text_searcher is None:
             return
-        dlg = SearchDialog(self.text_searcher, self)
-        dlg.exec()
+        dlg = self._search_dialog
+        if dlg is None:
+            dlg = SearchDialog(self.text_searcher, self,
+                               current_page=lambda: self.canvas._current_page_index)
+            dlg.match_selected.connect(self._on_search_match)
+            dlg.content_changed.connect(self._on_search_replaced)
+            self._search_dialog = dlg
+        dlg.open_find(replace is True)
+
+    def _edit_find_step(self, forward: bool = True):
+        """F3 / Shift+F3：下一处 / 上一处；还没查找过就打开查找窗口。"""
+        dlg = self._search_dialog
+        if dlg is None or not dlg.isVisible() or not (dlg.matches or dlg.searching):
+            self._edit_find()
+        elif forward:
+            dlg.find_next()
+        else:
+            dlg.find_prev()
+
+    def _on_search_match(self, match):
+        if match is None:
+            self.canvas.clear_search_hit()
+        else:
+            self.canvas.show_search_hit(match.page_index, match.text_item, match.start, match.end)
+
+    def _on_search_replaced(self, items):
+        """查找窗口替换了文字：重画页面和缩略图。"""
+        self.canvas._page_images_dirty = True
+        self.canvas._mark_modified()
+        self.canvas.update_view()
+        self._refresh_thumbnails_after_edit()
+
+    def _sync_search_dialog(self, refresh_only: bool = False):
+        """文档换了（打开、保存后重新载入、关闭）或内容在别处改过：让查找窗口跟上。"""
+        dlg = self._search_dialog
+        if dlg is None:
+            return
+        if refresh_only:
+            dlg.refresh()
+            return
+        dlg.set_searcher(self.text_searcher)
 
     # ------------------------------------------------------------------
     # 视图菜单实现
@@ -1620,14 +1741,32 @@ class MainWindow(QMainWindow):
     def _insert_watermark(self):
         if self.watermark_engine is None:
             return
-        dlg = WatermarkDialog(self.watermark_engine, self)
-        dlg.exec()
+        self._run_insert_dialog(WatermarkDialog(self.watermark_engine, self), "添加水印")
 
     def _insert_header_footer(self):
         if self.header_footer_manager is None:
             return
-        dlg = HeaderFooterDialog(self.header_footer_manager, self)
-        dlg.exec()
+        self._run_insert_dialog(HeaderFooterDialog(self.header_footer_manager, self), "添加页眉页脚")
+
+    def _run_insert_dialog(self, dlg, description: str):
+        """水印、页眉页脚这类对话框：告诉它现在是哪一页；它做的所有改动合成一步，
+        撤销一次全部还原（每页都加也一样）；做完刷新页面和缩略图。"""
+        dlg.set_current_page(self.canvas.current_page)
+        self.history.begin_group()
+        try:
+            dlg.exec()
+        finally:
+            count = self.history.end_group(description)
+        if count:
+            self.canvas._page_images_dirty = True
+            self.canvas.update_view()
+            self._refresh_thumbnails_after_edit()
+            self.status.showMessage(f"{description}：已完成（Ctrl+Z 可以撤销）", 5000)
+
+    def _page_number_of(self, page):
+        """页面 → (页码, 总页数)。页眉页脚里的 {page} {total} 显示时用。"""
+        pages = self.document.pages if self.document else []
+        return pages.index(page) + 1, len(pages)
 
     def _insert_link(self):
         if self.link_manager is None:
@@ -2003,6 +2142,10 @@ class MainWindow(QMainWindow):
         self.prev_page_action.setEnabled(has_multi)
         self.next_page_action.setEnabled(has_multi)
         self.find_action.setEnabled(has_doc)
+        if getattr(self, "text_format", None) is not None:
+            self.text_format.set_enabled(has_doc)
+        for action in (self.replace_action, self.find_next_action, self.find_prev_action):
+            action.setEnabled(has_doc)
         self.metadata_action.setEnabled(has_doc)
         self.security_action.setEnabled(has_doc)
         self.split_action.setEnabled(has_doc)
@@ -2048,8 +2191,17 @@ class MainWindow(QMainWindow):
         self.autosave_timer.stop()
 
     def _autosave_tick(self):
-        if self.autosaver:
-            self.autosaver.save_now()
+        if not self.autosaver or self._saving or self.document is None or not self.document.modified:
+            return
+        if QApplication.mouseButtons() != Qt.MouseButton.NoButton or QApplication.activeModalWidget():
+            # 正按着鼠标拖动、框选，或者开着对话框：不打断，过一会儿再存
+            QTimer.singleShot(2000, self._autosave_tick)
+            return
+        try:
+            # 自动保存不换成等待光标：每隔几分钟光标闪一下反而打扰
+            self._run_save(lambda hooks: self.autosaver.save_now(hooks), "正在自动保存…", wait_cursor=False)
+        except Exception:
+            logger.exception("自动保存失败")
 
     def _apply_autosave_settings(self):
         interval = self.config.get("autosave_interval", 300)

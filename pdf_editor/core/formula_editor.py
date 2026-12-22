@@ -181,7 +181,22 @@ class FormulaEditor:
     # ------------------------------------------------------------------
     def refresh_render(self, item: FormulaItem) -> None:
         """强制重新渲染当前公式，并更新 rendered_data 和包围盒。"""
-        self.set_latex_source(item, item.latex_source)  # 重用逻辑
+        # 不能重用 set_latex_source：源码没变时它直接返回，根本不会重新渲染
+        rendered_data, width, height = self._render(item.latex_source, item.font_size, item.color)
+        if rendered_data is None:
+            logger.warning("重新渲染失败，公式保持原样。")
+            return
+
+        old_data = item.rendered_data
+        old_rect = item.rect
+        new_rect = Rect(item.rect.x, item.rect.y, width, height)
+        if rendered_data == old_data and new_rect == old_rect:
+            return  # 渲染结果和原来一样，不必记入历史
+
+        cmd1 = ChangePropertyCommand(item, "rendered_data", old_data, rendered_data)
+        cmd2 = ChangePropertyCommand(item, "rect", old_rect, new_rect)
+        composite = CompositeCommand([cmd1, cmd2], description="重新渲染公式")
+        self.history.execute(composite)
 
     # ------------------------------------------------------------------
     # 移动和调整大小（通用方法，直接委托给相应命令）

@@ -326,6 +326,13 @@ class CanvasWidget(QWidget):
         self._columns: int = 1
         self._continuous: bool = True
         self._tint: str = ""
+        self._search_hit = None       # 查找：当前标出的那一处 (页码, 文字对象, 起, 止)
+        self._mini_toolbar = None     # 选中文字时浮在旁边的小工具栏
+        self._mini_enabled = True
+        # 新建文本框用的格式；没选中文字时在格式栏上改的就是它
+        self._text_defaults = dict(
+            font_name="SimSun", font_size=12.0, font_color=(0.0, 0.0, 0.0), bold=False, italic=False,
+            underline=False, strikethrough=False, alignment=TextAlignment.LEFT, line_spacing=1.2)
         self._layout_cache: Optional[Tuple[tuple, ViewLayout]] = None
         self._flip_acc: int = 0
 
@@ -384,16 +391,11 @@ class CanvasWidget(QWidget):
         page_idx = self._page_index_of(item)
         editor = InlineTextEditor(self)
         # 编辑框里也用原 PDF 的字体，打字时看到的就是保存后的样子
-        from ..rendering.page_renderer import _qt_family_for
-        family, embedded = _qt_family_for(item)
-        font = QFont(family or item.font_name)
-        font.setPixelSize(max(8, int(round(item.font_size * self._zoom))))
-        if not embedded:
-            font.setBold(item.bold)
-            font.setItalic(item.italic)
-        editor.setFont(font)
+        editor.setFont(self._inline_font(item))
+        r, g, b = item.font_color
         editor.setStyleSheet(
-            "QPlainTextEdit{border:1px solid #2b79d8;background:rgba(255,255,255,0.97);padding:1px;}"
+            "QPlainTextEdit{border:1px solid #2b79d8;background:rgba(255,255,255,0.97);padding:1px;"
+            f"color:rgb({int(r * 255)},{int(g * 255)},{int(b * 255)});}}"
         )
         pos = self._item_view_pos(item, page_idx)
         editor.move(int(pos.x()) - 3, int(pos.y()) - 3)
@@ -475,7 +477,9 @@ class CanvasWidget(QWidget):
         fm = QFontMetricsF(font)
         lines = item.text.split("\n")
         new_w = max(fm.horizontalAdvance(ln) for ln in lines) / 10.0 + 2
-        new_h = fm.lineSpacing() * len(lines) / 10.0
+        # 行高和保存时一样：字号 × 行距
+        step = float(item.font_size) * float(item.line_spacing or 1.2)
+        new_h = (len(lines) - 1) * step + fm.height() / 10.0
         item.rect = Rect(item.rect.x, item.rect.y, new_w, max(new_h, item.font_size * 1.2))
 
     # ── 公共接口 ──
@@ -487,6 +491,7 @@ class CanvasWidget(QWidget):
         self._place_drag = None
         self.clear_translate_boxes()
         self._document = document
+        self._search_hit = None
         self._page_images_dirty = True
         self._cached_images.clear()
         self._zoom_fallback.clear()
@@ -947,6 +952,8 @@ class CanvasWidget(QWidget):
     def update_view(self):
         self._clamp_scroll()
         self._sync_scrollbars()
+        if self._mini_toolbar is not None and self._mini_toolbar.isVisible():
+            self._update_mini_toolbar()         # 滚动、缩放后跟着文字走
         # 连续阅读时，根据滚动位置更新当前页（视口中线所在的页；同一行里保留原来的当前页）
         if self._document and self._document.pages and self._continuous:
             layout = self._layout()
@@ -1240,12 +1247,94 @@ class CanvasWidget(QWidget):
         self._draw_translate_boxes(painter)
         # 拖动对象时的预览（松开鼠标后才真正重新渲染页面）
         self._draw_drag_ghosts(painter)
+        self._draw_search_hit(painter)
         # 绘制选择覆盖层
         self._draw_selection_overlay(painter)
         self._draw_box_selection(painter)
         self._draw_capture_overlay(painter)
         self._draw_annot_preview(painter)
         self._draw_place_preview(painter)
+
+    # ── 查找：标出当前找到的这一处 ──
+    def show_search_hit(self, page_index: int, item, start: int, end: int):
+        """跳到查找结果所在的位置，并把找到的那几个字标出来。"""
+        doc = self._document
+        if doc is None or not 0 <= page_index < len(doc.pages):
+            return
+        self._search_hit = (page_index, item, int(start), int(end))
+        if self._page_image_pos(page_index) is None or page_index != self._current_page_index:
+            self.go_to_page(page_index)
+        # 这段文字不在画面里（或贴着边）就滚过去，放在画面上方三分之一处
+        vx, vy = self._page_origin_view(page_index)
+        r = item.rect
+        z = self._zoom
+        top, bottom = vy + r.y * z, vy + (r.y + r.height) * z
+        left, right = vx + r.x * z, vx + (r.x + r.width) * z
+        margin = 24
+        if top < margin or bottom > self._view_h() - margin:
+            self._scroll_y += top - self._view_h() / 3
+        if left < margin or right > self._view_w() - margin:
+            self._scroll_x += left - self._view_w() / 3
+        self.update_view()
+
+    def clear_search_hit(self):
+        if self._search_hit is not None:
+            self._search_hit = None
+            self.update()
+
+    def _search_hit_rect(self) -> Optional[QRectF]:
+        """当前查找结果在页面坐标里的范围：按字宽比例从整段文字的框里截出找到的那几个字。"""
+        page_index, item, start, end = self._search_hit
+        r = item.rect
+        text = item.text or ""
+        if not text or r.width <= 0:
+            return QRectF(r.x, r.y, r.width, r.height)
+        if "\n" in text:
+            return QRectF(r.x, r.y, r.width, r.height)     # 多行文字：标出整段
+        start = max(0, min(start, len(text)))
+        end = max(start, min(end, len(text)))
+        from PyQt6.QtGui import QFontMetricsF
+        font = QFont(item.font_name)
+        font.setPixelSize(max(1, int(round(float(item.font_size or 12) * 10))))
+        font.setBold(bool(item.bold))
+        font.setItalic(bool(item.italic))
+        fm = QFontMetricsF(font)
+        total = fm.horizontalAdvance(text)
+        if total <= 0:
+            return QRectF(r.x, r.y, r.width, r.height)
+        x0 = r.x + r.width * fm.horizontalAdvance(text[:start]) / total
+        x1 = r.x + r.width * fm.horizontalAdvance(text[:end]) / total
+        return QRectF(x0, r.y, max(x1 - x0, 1.0), r.height)
+
+    def _draw_search_hit(self, painter: QPainter):
+        hit = self._search_hit
+        doc = self._document
+        if hit is None or doc is None:
+            return
+        page_index, item = hit[0], hit[1]
+        if not 0 <= page_index < len(doc.pages) or item not in doc.pages[page_index].loaded_items():
+            return              # 这段文字已经被删掉，或者页面换过了
+        if self._page_image_pos(page_index) is None:
+            return
+        rect = self._search_hit_rect()
+        vx, vy = self._page_origin_view(page_index)
+        z = self._zoom
+        painter.save()
+        try:
+            painter.translate(vx, vy)
+            painter.scale(z, z)
+            rotation = float(getattr(item, "rotation", 0.0) or 0.0)
+            if rotation:
+                c = item.rect
+                cx, cy = c.x + c.width / 2, c.y + c.height / 2
+                painter.translate(cx, cy)
+                painter.rotate(rotation)
+                painter.translate(-cx, -cy)
+            painter.setPen(QPen(QColor(255, 140, 0), 1.5 / z))
+            painter.setBrush(QColor(255, 196, 0, 90))
+            painter.drawRect(rect.adjusted(-1, -1, 1, 1))
+        finally:
+            painter.restore()
 
     def _draw_selection_overlay(self, painter: QPainter):
         if not self._selection.has_selection:
@@ -1383,6 +1472,8 @@ class CanvasWidget(QWidget):
     def mousePressEvent(self, event: QMouseEvent):
         pos = event.position()
         self.setFocus()
+        if self._mini_toolbar is not None:
+            self._mini_toolbar.dismiss()        # 点页面 / 开始拖动：先收起，松开后再看要不要显示
         if self._inline_editor or self._fill_editor is not None:
             self._finish_inline_edit()
         if event.button() == Qt.MouseButton.MiddleButton:
@@ -1545,6 +1636,8 @@ class CanvasWidget(QWidget):
         self.setCursor(Qt.CursorShape.ArrowCursor)
 
     def mouseReleaseEvent(self, event: QMouseEvent):
+        if self._mini_toolbar is not None:
+            QTimer.singleShot(0, self._update_mini_toolbar)
         if event.button() == Qt.MouseButton.MiddleButton:
             self._panning = False
             self.setCursor(Qt.CursorShape.ArrowCursor)
@@ -1623,12 +1716,11 @@ class CanvasWidget(QWidget):
         sel = self._selection.selected_items
         ctrl = bool(mods & Qt.KeyboardModifier.ControlModifier)
         texts = [it for it in sel if isinstance(it, TextItem) and not it.locked]
-        if ctrl and key in (Qt.Key.Key_B, Qt.Key.Key_I) and texts:
-            prop = "bold" if key == Qt.Key.Key_B else "italic"
-            value = not all(getattr(it, prop) for it in texts)
-            for it in texts:
-                self._set_props(it, "加粗" if prop == "bold" else "倾斜", **{prop: value})
-            self.update_view()
+        if ctrl and key in (Qt.Key.Key_B, Qt.Key.Key_I, Qt.Key.Key_U) and texts:
+            prop, label = {Qt.Key.Key_B: ("bold", "加粗"), Qt.Key.Key_I: ("italic", "倾斜"),
+                           Qt.Key.Key_U: ("underline", "下划线")}[key]
+            value = not all(getattr(it, prop, False) for it in texts)
+            self.apply_text_format(label, **{prop: value})
             return
         if key == Qt.Key.Key_Delete or key == Qt.Key.Key_Backspace:
             self.delete_selected()
@@ -1720,14 +1812,48 @@ class CanvasWidget(QWidget):
         if self._selection.selected_items:
             self._selection.select_items(list(self._selection.selected_items))
 
+    def text_change_commands(self, item: TextItem, new_text: str, description: str = "替换") -> list:
+        """把一段文字改成 new_text 需要的命令（不执行）：改文字，文本框大小跟着变，
+        两样一起记入历史，撤销时一起恢复。查找替换用。"""
+        from ..core.operators import ChangePropertyCommand, SetGeometryCommand
+        old_text = item.text
+        old_rect = Rect(item.rect.x, item.rect.y, item.rect.width, item.rect.height)
+        cmds = [ChangePropertyCommand(item, "text", old_text, new_text)]
+        item.text = new_text
+        self._update_text_item_rect(item)
+        new_rect = Rect(item.rect.x, item.rect.y, item.rect.width, item.rect.height)
+        item.text = old_text
+        item.rect = old_rect
+        if (new_rect.width, new_rect.height) != (old_rect.width, old_rect.height):
+            cmds.append(SetGeometryCommand([(item, old_rect, new_rect, item.rotation, item.rotation)],
+                                           description))
+        return cmds
+
     def _set_props(self, item, description: str, **props):
         """修改对象属性并记入撤销历史。文字内容或字体变化时，文本框大小一并记录，撤销时一起恢复。"""
-        from ..core.operators import ChangePropertyCommand, CompositeCommand, SetGeometryCommand
-        changed = {k: v for k, v in props.items() if getattr(item, k) != v}
-        if not changed:
+        from ..core.operators import CompositeCommand
+        cmds = self._prop_commands(item, description, props)
+        if not cmds:
             return
-        cmds = [ChangePropertyCommand(item, k, getattr(item, k), v) for k, v in changed.items()]
-        if isinstance(item, TextItem) and set(changed) & {"text", "bold", "italic", "font_size", "font_name"}:
+        cmd = cmds[0] if len(cmds) == 1 else CompositeCommand(cmds, description)
+        if self.history is not None:
+            self.history.execute(cmd)
+        else:
+            cmd.execute()
+        self._page_images_dirty = True
+        self._mark_modified()
+        self._refresh_selection_handles()
+        self.selection_changed.emit()
+
+    def _prop_commands(self, item, description: str, props: dict) -> list:
+        """把对象的属性改成 props 需要的命令（不执行）。文字内容或字体变了，文本框大小跟着变。"""
+        from ..core.operators import ChangePropertyCommand, SetGeometryCommand
+        changed = {k: v for k, v in props.items() if getattr(item, k, None) != v}
+        if not changed:
+            return []
+        cmds = [ChangePropertyCommand(item, k, getattr(item, k, None), v) for k, v in changed.items()]
+        if isinstance(item, TextItem) and set(changed) & {"text", "bold", "italic", "font_size", "font_name",
+                                                          "line_spacing"}:
             old_vals = {k: getattr(item, k) for k in changed}
             old_rect = Rect(item.rect.x, item.rect.y, item.rect.width, item.rect.height)
             for k, v in changed.items():
@@ -1740,7 +1866,89 @@ class CanvasWidget(QWidget):
             if (new_rect.width, new_rect.height) != (old_rect.width, old_rect.height):
                 cmds.append(SetGeometryCommand([(item, old_rect, new_rect, item.rotation, item.rotation)],
                                                description))
-        cmd = cmds[0] if len(cmds) == 1 else CompositeCommand(cmds, description)
+        return cmds
+
+    # ── 文字格式（“开始”页签的字体 / 段落、浮动小工具栏共用） ──
+    TEXT_FORMAT_KEYS = ("font_name", "font_size", "font_color", "bold", "italic", "underline",
+                        "strikethrough", "alignment", "line_spacing")
+
+    def set_mini_toolbar(self, toolbar, enabled: bool = True):
+        self._mini_toolbar = toolbar
+        self._mini_enabled = bool(enabled)
+        self.selection_changed.connect(self._update_mini_toolbar)
+
+    def set_mini_toolbar_enabled(self, enabled: bool):
+        self._mini_enabled = bool(enabled)
+        self._update_mini_toolbar()
+
+    def _update_mini_toolbar(self):
+        """选中了文字就在它上方显示小工具栏；拖动、输入、换工具时收起。"""
+        tb = self._mini_toolbar
+        if tb is None:
+            return
+        doc = self._document
+        if (not self._mini_enabled or doc is None or self._inline_editor is not None or self._drag_active
+                or self._current_mode not in ("select", "text")):
+            tb.dismiss()
+            return
+        targets = [it for it in self._selection.selected_items if isinstance(it, TextItem) and not it.locked]
+        if not targets:
+            tb.dismiss()
+            return
+        item = targets[0]
+        page_idx = self._find_page_of(item)
+        if page_idx is None or self._page_image_pos(page_idx) is None:
+            tb.dismiss()
+            return
+        vx, vy = self._page_origin_view(page_idx)
+        z = self._zoom
+        r = item.rect
+        anchor = QRectF(vx + r.x * z, vy + r.y * z, r.width * z, r.height * z)
+        if not anchor.intersects(QRectF(0, 0, self.width(), self.height())):
+            tb.dismiss()
+            return
+        # 选择框上方 40pt 处有移动 / 旋转手柄，工具栏放在它们上面
+        tb.schedule(anchor, 40 * z + 14)
+
+    def format_targets(self) -> List[TextItem]:
+        """改格式时作用在谁身上：正在输入的那个文本框；否则是选中的文字（锁定的除外）。"""
+        if self._editing_text_item is not None:
+            return [self._editing_text_item]
+        return [it for it in self._selection.selected_items
+                if isinstance(it, TextItem) and not it.locked]
+
+    def text_format_state(self) -> dict:
+        """格式栏上该显示的格式：选中的（第一段）文字的格式；没选中文字时是新建文本框要用的格式。"""
+        targets = self.format_targets()
+        if targets:
+            src = targets[0]
+            state = {k: getattr(src, k, self._text_defaults[k]) for k in self.TEXT_FORMAT_KEYS}
+        else:
+            state = dict(self._text_defaults)
+        state["has_target"] = bool(targets)
+        return state
+
+    def apply_text_format(self, description: str, **props) -> int:
+        """把格式用到选中的文字上（好几段一起改也只算一步撤销），返回改了几段。
+        没选中文字时不改任何内容，只记下来：之后新建的文本框用这个格式。"""
+        props = {k: v for k, v in props.items() if k in self.TEXT_FORMAT_KEYS}
+        if not props:
+            return 0
+        targets = self.format_targets()
+        if not targets:
+            self._text_defaults.update(props)
+            return 0
+        from ..core.operators import CompositeCommand
+        commands = []
+        changed = 0
+        for item in targets:
+            cmds = self._prop_commands(item, description, props)
+            if cmds:
+                commands.extend(cmds)
+                changed += 1
+        if not commands:
+            return 0
+        cmd = commands[0] if len(commands) == 1 else CompositeCommand(commands, description)
         if self.history is not None:
             self.history.execute(cmd)
         else:
@@ -1748,7 +1956,37 @@ class CanvasWidget(QWidget):
         self._page_images_dirty = True
         self._mark_modified()
         self._refresh_selection_handles()
+        self._sync_inline_editor_style()
         self.selection_changed.emit()
+        self.update_view()
+        return changed
+
+    def _inline_font(self, item: TextItem) -> QFont:
+        """就地编辑框用的字体：和页面上显示的、保存出来的是同一款。"""
+        from ..rendering.page_renderer import _qt_family_for
+        family, embedded = _qt_family_for(item)
+        font = QFont(family or item.font_name)
+        font.setPixelSize(max(8, int(round(item.font_size * self._zoom))))
+        if not embedded:
+            font.setBold(item.bold)
+            font.setItalic(item.italic)
+        font.setUnderline(bool(getattr(item, "underline", False)))
+        font.setStrikeOut(bool(getattr(item, "strikethrough", False)))
+        return font
+
+    def _sync_inline_editor_style(self):
+        """正在输入时改了格式：编辑框马上换成新的字体、颜色。"""
+        editor, item = self._inline_editor, self._editing_text_item
+        if editor is None or item is None:
+            return
+        editor.setFont(self._inline_font(item))
+        r, g, b = item.font_color
+        editor.setStyleSheet(
+            "QPlainTextEdit{border:1px solid #2b79d8;background:rgba(255,255,255,0.97);padding:1px;"
+            f"color:rgb({int(r * 255)},{int(g * 255)},{int(b * 255)});}}"
+        )
+        editor.setMinimumSize(max(60, int(item.rect.width * self._zoom) + 8),
+                              max(20, int(item.rect.height * self._zoom) + 8))
 
     def _show_context_menu(self, view_pos: QPointF):
         """右键菜单（WPS / Office 习惯：先剪切复制粘贴，再是对象相关操作）。"""
@@ -2423,6 +2661,8 @@ class CanvasWidget(QWidget):
             font_color=tuple(src.font_color),
             bold=bool(src.bold),
             italic=bool(src.italic),
+            underline=bool(getattr(src, "underline", False)),
+            strikethrough=bool(getattr(src, "strikethrough", False)),
             # 关键：连同原 PDF 嵌入字体一起刷过去，显示和保存都用同一套字形
             source_font=src.source_font if keep_original else None,
             source_style=style if keep_original else None,
@@ -2657,8 +2897,15 @@ class CanvasWidget(QWidget):
         """文本工具：在点击处新建文本框并直接进入编辑（不再插入“文本”占位字）。"""
         if not self.text_editor or not page:
             return
-        item = self.text_editor.add_text(page, "", Rect(page_pos.x, page_pos.y, 120, 16),
-                                         font_name="SimSun", font_size=12.0)
+        d = self._text_defaults
+        size = float(d["font_size"])
+        item = self.text_editor.add_text(page, "", Rect(page_pos.x, page_pos.y, max(120.0, size * 10), size * 1.35),
+                                         font_name=d["font_name"], font_size=size,
+                                         font_color=tuple(d["font_color"]), bold=bool(d["bold"]),
+                                         italic=bool(d["italic"]), alignment=d["alignment"])
+        item.underline = bool(d["underline"])
+        item.strikethrough = bool(d["strikethrough"])
+        item.line_spacing = float(d["line_spacing"])
         self._page_images_dirty = True
         self._mark_modified()
         self.update_view()

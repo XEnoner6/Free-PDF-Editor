@@ -9,6 +9,8 @@ from typing import Dict, List, Optional, Tuple
 
 from .content_items import TextItem, TextAlignment
 from .page import Page
+from .page_geometry import display_box
+from .placeholders import HEADER_KEY, FOOTER_KEY, resolve
 from .operators import (
     Command,
     AddContentCommand,
@@ -28,8 +30,12 @@ PLACEHOLDER_DATE = "{date}"              # 当前日期
 PLACEHOLDER_TIME = "{time}"              # 当前时间
 
 # 自定义属性标记页眉页脚
-CUSTOM_KEY_HEADER = "is_header"
-CUSTOM_KEY_FOOTER = "is_footer"
+CUSTOM_KEY_HEADER = HEADER_KEY
+CUSTOM_KEY_FOOTER = FOOTER_KEY
+
+# 靠左 / 居中 / 靠右：文字在自己的框里也按同一边对齐。
+# 占位符换成实际页码后长短会变，这样靠右的页脚右边缘始终对齐。
+_ALIGNMENTS = {"left": TextAlignment.LEFT, "center": TextAlignment.CENTER, "right": TextAlignment.RIGHT}
 
 
 class HeaderFooterManager:
@@ -72,14 +78,14 @@ class HeaderFooterManager:
         Returns:
             创建的 TextItem。
         """
-        rect = self._calc_header_rect(page, position, font_size, text)
+        rect = self._calc_header_rect(page, position, font_size, self._shown_text(page, text))
         item = TextItem(
             text=text,
             rect=rect,
             font_name=font_name,
             font_size=font_size,
             font_color=color,
-            alignment=TextAlignment.CENTER if position == "center" else TextAlignment.LEFT,
+            alignment=_ALIGNMENTS.get(position, TextAlignment.LEFT),
         )
         item.opacity = opacity
         item.locked = True
@@ -116,14 +122,14 @@ class HeaderFooterManager:
         Returns:
             创建的 TextItem。
         """
-        rect = self._calc_footer_rect(page, position, font_size, text)
+        rect = self._calc_footer_rect(page, position, font_size, self._shown_text(page, text))
         item = TextItem(
             text=text,
             rect=rect,
             font_name=font_name,
             font_size=font_size,
             font_color=color,
-            alignment=TextAlignment.CENTER if position == "center" else TextAlignment.LEFT,
+            alignment=_ALIGNMENTS.get(position, TextAlignment.LEFT),
         )
         item.opacity = opacity
         item.locked = True
@@ -173,6 +179,8 @@ class HeaderFooterManager:
         font_name: str = "Helvetica",
         font_size: float = 10,
         color: Tuple[float, float, float] = (0, 0, 0),
+        opacity: float = 1.0,
+        progress=None,
     ) -> List[TextItem]:
         """
         将页眉应用到所有页面。支持奇偶页不同文本。
@@ -190,28 +198,33 @@ class HeaderFooterManager:
             创建的所有 TextItem 列表。
         """
         items = []
-        commands = []
-        for idx, page in enumerate(self.document.pages):
-            page_num = idx + 1
-            if odd_even and page_num % 2 == 0:  # 偶数页
-                page_text = text  # 偶数页使用 text 参数
-            else:
-                page_text = odd_text if odd_text else text
-            item = TextItem(
-                text=page_text,
-                rect=self._calc_header_rect(page, position, font_size, page_text),
-                font_name=font_name,
-                font_size=font_size,
-                font_color=color,
-                alignment=TextAlignment.CENTER if position == "center" else TextAlignment.LEFT,
-            )
-            item.locked = True
-            item.custom_data[CUSTOM_KEY_HEADER] = True
-            commands.append(AddContentCommand(page, item))
-            items.append(item)
-        if commands:
-            composite = CompositeCommand(commands, description="应用页眉到所有页面")
-            self.history.execute(composite)
+        total = len(self.document.pages)
+        self.history.begin_group()
+        try:
+            for idx, page in enumerate(self.document.pages):
+                page_num = idx + 1
+                if odd_even and page_num % 2 == 0:  # 偶数页
+                    page_text = text  # 偶数页使用 text 参数
+                else:
+                    page_text = odd_text if odd_text else text
+                item = TextItem(
+                    text=page_text,
+                    rect=self._calc_header_rect(page, position, font_size, resolve(page_text, page_num, total)),
+                    font_name=font_name,
+                    font_size=font_size,
+                    font_color=color,
+                    alignment=_ALIGNMENTS.get(position, TextAlignment.LEFT),
+                )
+                item.opacity = opacity
+                item.locked = True
+                item.custom_data[CUSTOM_KEY_HEADER] = True
+                # 一页一页加（合成一步撤销）：每页第一次改动前要先解析，页数多时中途能显示进度
+                self.history.execute(AddContentCommand(page, item))
+                items.append(item)
+                if progress is not None:
+                    progress(page_num, total)
+        finally:
+            self.history.end_group("应用页眉到所有页面")
         return items
 
     def apply_footer_to_document(
@@ -223,31 +236,38 @@ class HeaderFooterManager:
         font_name: str = "Helvetica",
         font_size: float = 10,
         color: Tuple[float, float, float] = (0, 0, 0),
+        opacity: float = 1.0,
+        progress=None,
     ) -> List[TextItem]:
         """将页脚应用到所有页面，支持奇偶页不同。"""
         items = []
-        commands = []
-        for idx, page in enumerate(self.document.pages):
-            page_num = idx + 1
-            if odd_even and page_num % 2 == 0:
-                page_text = text
-            else:
-                page_text = odd_text if odd_text else text
-            item = TextItem(
-                text=page_text,
-                rect=self._calc_footer_rect(page, position, font_size, page_text),
-                font_name=font_name,
-                font_size=font_size,
-                font_color=color,
-                alignment=TextAlignment.CENTER if position == "center" else TextAlignment.LEFT,
-            )
-            item.locked = True
-            item.custom_data[CUSTOM_KEY_FOOTER] = True
-            commands.append(AddContentCommand(page, item))
-            items.append(item)
-        if commands:
-            composite = CompositeCommand(commands, description="应用页脚到所有页面")
-            self.history.execute(composite)
+        total = len(self.document.pages)
+        self.history.begin_group()
+        try:
+            for idx, page in enumerate(self.document.pages):
+                page_num = idx + 1
+                if odd_even and page_num % 2 == 0:
+                    page_text = text
+                else:
+                    page_text = odd_text if odd_text else text
+                item = TextItem(
+                    text=page_text,
+                    rect=self._calc_footer_rect(page, position, font_size, resolve(page_text, page_num, total)),
+                    font_name=font_name,
+                    font_size=font_size,
+                    font_color=color,
+                    alignment=_ALIGNMENTS.get(position, TextAlignment.LEFT),
+                )
+                item.opacity = opacity
+                item.locked = True
+                item.custom_data[CUSTOM_KEY_FOOTER] = True
+                # 一页一页加（合成一步撤销）：每页第一次改动前要先解析，页数多时中途能显示进度
+                self.history.execute(AddContentCommand(page, item))
+                items.append(item)
+                if progress is not None:
+                    progress(page_num, total)
+        finally:
+            self.history.end_group("应用页脚到所有页面")
         return items
 
     # ------------------------------------------------------------------
@@ -272,34 +292,49 @@ class HeaderFooterManager:
     # ------------------------------------------------------------------
     # 内部布局计算
     # ------------------------------------------------------------------
+    # 内容项用的是页面坐标：原点在左上角、y 向下（与画布和保存时一致）。
+    # 页面范围取实际显示的区域（display_box），横向（带 /Rotate）或裁剪过的页面也放得对。
     def _calc_header_rect(self, page: Page, position: str, font_size: float, text: str) -> Rect:
-        media = page.media_box or (0, 0, 595.28, 841.89)
-        page_width = media[2] - media[0]
-        # 页眉距离顶部边缘 30pt，文本高度约为 font_size*1.2
+        x0, y0, x1, _y1 = display_box(page)
+        # 文本高度约为 font_size*1.2
         height = font_size * 1.2
-        y = media[3] - 40  # 顶部往下 40pt 作为页眉底部基准
-        est_width = len(text) * font_size * 0.5  # 粗略宽度
-        if position == "left":
-            x = 40
-        elif position == "right":
-            x = page_width - est_width - 40
-        else:  # center
-            x = (page_width - est_width) / 2
-        return Rect(x, y, est_width, height)
+        # 页眉底边在页面顶边往下 40pt 处；字号很大时也不超出页面顶边
+        y = y0 + max(0.0, 40 - height)
+        est_width = self._estimate_width(text, font_size)
+        return Rect(self._calc_x(x0, x1, position, est_width), y, est_width, height)
 
     def _calc_footer_rect(self, page: Page, position: str, font_size: float, text: str) -> Rect:
-        media = page.media_box or (0, 0, 595.28, 841.89)
-        page_width = media[2] - media[0]
+        x0, y0, x1, y1 = display_box(page)
         height = font_size * 1.2
-        y = 30  # 距底部 30pt
-        est_width = len(text) * font_size * 0.5
+        # 页脚底边距页面底边 30pt
+        y = max(y0, y1 - 30 - height)
+        est_width = self._estimate_width(text, font_size)
+        return Rect(self._calc_x(x0, x1, position, est_width), y, est_width, height)
+
+    def _shown_text(self, page: Page, text: str) -> str:
+        """这一页上实际显示出来的文字（占位符换成页码等），用来估算宽度。"""
+        pages = self.document.pages
+        try:
+            number = pages.index(page) + 1
+        except ValueError:
+            number = 1
+        return resolve(text, number, len(pages))
+
+    @staticmethod
+    def _estimate_width(text: str, font_size: float) -> float:
+        """粗略估算一行文字的宽度：汉字等全角字符按一个字宽，其余按半个字宽。
+        （都按半个字宽算的话，靠右的中文页眉会伸到页面外面被截掉。）"""
+        units = sum(1.0 if ord(ch) >= 0x2E80 else 0.5 for ch in text)
+        return units * font_size
+
+    @staticmethod
+    def _calc_x(x0: float, x1: float, position: str, est_width: float) -> float:
+        """按水平位置（left / center / right）算出文字左边的 x，左右各留 40pt。"""
         if position == "left":
-            x = 40
-        elif position == "right":
-            x = page_width - est_width - 40
-        else:
-            x = (page_width - est_width) / 2
-        return Rect(x, y, est_width, height)
+            return x0 + 40
+        if position == "right":
+            return x1 - est_width - 40
+        return x0 + ((x1 - x0) - est_width) / 2
 
     # ------------------------------------------------------------------
     # 批量删除

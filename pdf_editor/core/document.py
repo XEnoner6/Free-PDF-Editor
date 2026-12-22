@@ -12,7 +12,6 @@ import pikepdf
 from pikepdf import Pdf
 
 from .page import Page
-from ..io_utils.pdf_reader import parse_page_content
 from ..core.exporter import PDFExporter
 
 logger = logging.getLogger(__name__)
@@ -96,10 +95,15 @@ class Document:
 
         # 用 PyMuPDF 打开同一文件，用于内容提取和 UI 渲染
         self._fitz_doc = None
+        self._source_stamp = None
         auth = 0
         try:
             import fitz
+            from .fitz_saver import source_stamp
             self._fitz_doc = fitz.open(str(file_path))
+            # 记下文件此刻的大小和修改时间：保存时确认磁盘上的文件没被别的程序改过，
+            # 才以它为底稿另存（快得多）
+            self._source_stamp = source_stamp(file_path)
             if self._fitz_doc.needs_pass:
                 auth = self._fitz_doc.authenticate(password or "")
                 if not auth:
@@ -218,14 +222,15 @@ class Document:
     # 保存文档
     # ------------------------------------------------------------------
     def save(self, file_path: Optional[Union[str, Path]] = None,
-             incremental: bool = True) -> None:
+             incremental: bool = True, hooks=None) -> None:
         """
-        保存文档（WPS 式局部修改）：未编辑的内容原样保留，只重写改动过的地方。
+        保存文档（局部修改）：未编辑的内容原样保留，只重写改动过的地方。
         保存完成后会从新文件重新加载，保证画面与文件完全一致。
 
         Args:
             file_path: 保存路径，若为 None 则覆盖原文件。
             incremental: 保留此参数以兼容旧调用，不再使用。
+            hooks: 界面传进来的 fitz_saver.SaveHooks；有它时大文件分步保存，界面不会卡住。
 
         Raises:
             RuntimeError: 如果文档没有关联文件且未指定保存路径。
@@ -239,21 +244,17 @@ class Document:
         logger.info(f"保存文档到: {file_path}")
 
         try:
-            from .fitz_saver import render_document_bytes
+            from .fitz_saver import write_document
         except ImportError:
             logger.warning("PyMuPDF 未安装，使用旧的全量导出（可能丢失原排版）。")
             self._full_save(file_path)
             return
 
-        # 先在内存里生成完整文件，成功后再写盘，避免写到一半损坏原文件
-        data = render_document_bytes(self)
-
-        # 先写临时文件；写失败时原文件和当前编辑状态都不受影响
+        # 先完整写成临时文件，成功后再替换目标文件；写失败时原文件和当前编辑状态都不受影响
         tmp_path = file_path.with_name(file_path.name + ".saving~")
         try:
-            with open(tmp_path, "wb") as f:
-                f.write(data)
-        except OSError:
+            write_document(self, tmp_path, hooks=hooks)
+        except BaseException:
             try:
                 tmp_path.unlink()
             except OSError:
@@ -363,12 +364,20 @@ class Document:
         except Exception:
             logger.debug("读取原加密设置失败", exc_info=True)
 
-    def write_copy(self, file_path: Union[str, Path]) -> None:
-        """把当前内容（含未保存的编辑）写成一份副本，不改变文档本身（自动保存、导出用）。"""
-        from .fitz_saver import render_document_bytes
+    def write_copy(self, file_path: Union[str, Path], hooks=None, compact: bool = True) -> None:
+        """把当前内容（含未保存的编辑）写成一份副本，不改变文档本身（自动保存、导出用）。
+        compact=False：只要一份能打开的副本，大文件不做最后的整理（自动保存用，快得多）。"""
+        from .fitz_saver import write_document
         file_path = Path(file_path)
         tmp = file_path.with_name(file_path.name + ".tmp~")
-        tmp.write_bytes(render_document_bytes(self))
+        try:
+            write_document(self, tmp, hooks=hooks, compact=compact)
+        except BaseException:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+            raise
         os.replace(tmp, file_path)
 
     def _reattach_sources(self, path: Path, src_numbers: dict) -> None:
@@ -433,9 +442,9 @@ class Document:
         self.modified = False
         logger.info("全量保存成功。")
 
-    def save_as(self, file_path: Union[str, Path]) -> None:
+    def save_as(self, file_path: Union[str, Path], hooks=None) -> None:
         """另存为新文件。"""
-        self.save(file_path)
+        self.save(file_path, hooks=hooks)
 
     # ------------------------------------------------------------------
     # 合并与拆分辅助（可由 merger 模块使用，此处提供基础接口）

@@ -38,6 +38,7 @@ from ..utils.geometry import Rect, Point
 from ..io_utils.mupdf_utils import suppress_mupdf_errors
 from ..core import edit_tracking as et
 from ..core.fitz_saver import page_for_display
+from ..core import placeholders
 from ..core import source_fonts
 from ..core.page_geometry import display_box
 
@@ -103,6 +104,9 @@ class PageRenderer:
     def __init__(self, cache: Optional[object] = None):
         self._cache = cache
         self._default_font = QFont("Arial", 12)
+        # page -> (页码, 总页数)；由主窗口提供，页眉页脚里的 {page} {total} 显示时用
+        self.page_number_of = None
+        self._page_in_progress = None
         # 渲染模式: 默认混合模式，编辑修改立即可见
         # "edit" = 纯编辑模式（白底+内容项），"preview" = fitz原始渲染
         # "edit_with_bg" = WPS风格混合模式（原始PDF背景 + 内容项覆盖层）
@@ -208,6 +212,7 @@ class PageRenderer:
         painter = QPainter(base)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
+        self._page_in_progress = page       # 页眉页脚里的页码要知道现在画的是哪一页
         try:
             # 将内容绘制偏移到渲染区域内
             self._draw_content_items(painter, items, zoom)
@@ -368,6 +373,20 @@ class PageRenderer:
         if opacity < 1.0:
             painter.setOpacity(opacity)
 
+    def _shown_text(self, item: TextItem) -> str:
+        """实际显示的文字：页眉页脚里的 {page} {total} {date} {time} 换成内容，和保存出来的一样。"""
+        if not placeholders.has_placeholders(item):
+            return item.text
+        number, total = 1, 1
+        resolver = self.page_number_of
+        page = getattr(self, "_page_in_progress", None)
+        if resolver is not None and page is not None:
+            try:
+                number, total = resolver(page)
+            except Exception:
+                pass
+        return placeholders.resolve(item.text, number, total)
+
     def _draw_text_item(
         self, painter: QPainter, item: TextItem, zoom: float
     ) -> None:
@@ -375,6 +394,7 @@ class PageRenderer:
         字号按 1/10 精度缩放，避免整数像素取整导致的字宽偏差。"""
         if not item.text:
             return
+        text = self._shown_text(item)
         scale = 10.0
         family, embedded = _qt_family_for(item)
         font = QFont(family or item.font_name)
@@ -383,6 +403,8 @@ class PageRenderer:
             # 原嵌入字体自带粗细/斜体，不能再叠加
             font.setBold(item.bold)
             font.setItalic(item.italic)
+        font.setUnderline(bool(getattr(item, "underline", False)))
+        font.setStrikeOut(bool(getattr(item, "strikethrough", False)))
         font.setStyleStrategy(QFont.StyleStrategy.PreferAntialias)
 
         r, g, b = item.font_color
@@ -403,11 +425,18 @@ class PageRenderer:
             h_align = Qt.AlignmentFlag.AlignLeft
 
         fm = painter.fontMetrics()
-        lines = item.text.split("\n")
+        lines = text.split("\n")
         text_w = max(fm.horizontalAdvance(ln) for ln in lines)
         w = max(item.rect.width * scale, text_w)
-        h = max(item.rect.height * scale, fm.height() * len(lines))
-        painter.drawText(QRectF(0, 0, w, h), h_align | Qt.AlignmentFlag.AlignTop, item.text)
+        if len(lines) == 1:
+            h = max(item.rect.height * scale, fm.height())
+            painter.drawText(QRectF(0, 0, w, h), h_align | Qt.AlignmentFlag.AlignTop, text)
+        else:
+            # 多行：一行一行画，行高 = 字号 × 行距，和保存出来的排法一样
+            step = item.font_size * float(item.line_spacing or 1.2) * scale
+            for i, line in enumerate(lines):
+                painter.drawText(QRectF(0, i * step, w, fm.height()),
+                                 h_align | Qt.AlignmentFlag.AlignTop, line)
         painter.restore()
 
     def _draw_image_item(

@@ -127,6 +127,7 @@ class ContentItem(ABC):
         state = self.__dict__.copy()
         state.pop("_orig_state", None)
         state.pop("_orig_rect", None)
+        state.pop("_orig_raw", None)
         return state
 
     def copy(self) -> "ContentItem":
@@ -198,6 +199,9 @@ class TextItem(ContentItem):
         self.font_color: Tuple[float, float, float] = kwargs.get("font_color", (0, 0, 0))  # RGB 0-1
         self.bold: bool = kwargs.get("bold", False)
         self.italic: bool = kwargs.get("italic", False)
+        # 下划线 / 删除线：PDF 里它们不是文字的属性，保存时在文字下面 / 中间画一条线
+        self.underline: bool = kwargs.get("underline", False)
+        self.strikethrough: bool = kwargs.get("strikethrough", False)
         self.alignment: TextAlignment = kwargs.get("alignment", TextAlignment.LEFT)
         self.line_spacing: float = kwargs.get("line_spacing", 1.2)
         self.auto_size: bool = kwargs.get("auto_size", False)  # 是否根据文本自动调整矩形大小
@@ -240,6 +244,8 @@ class TextItem(ContentItem):
             "font_color": self.font_color,
             "bold": self.bold,
             "italic": self.italic,
+            "underline": self.underline,
+            "strikethrough": self.strikethrough,
             "alignment": self.alignment.name,
             "line_spacing": self.line_spacing,
             "auto_size": self.auto_size,
@@ -257,6 +263,8 @@ class TextItem(ContentItem):
         item.font_color = data.get("font_color", (0,0,0))
         item.bold = data.get("bold", False)
         item.italic = data.get("italic", False)
+        item.underline = data.get("underline", False)
+        item.strikethrough = data.get("strikethrough", False)
         item.alignment = TextAlignment[data.get("alignment", "LEFT")]
         item.line_spacing = data.get("line_spacing", 1.2)
         item.auto_size = data.get("auto_size", False)

@@ -248,9 +248,43 @@ class CommandHistory:
         self._redo_stack: List[Command] = []
         self._max_history = max_history
         self._modified_callback = None  # 当历史栈变化时通知外部（如更新保存状态）
+        self._group: Optional[List[Command]] = None   # 正在收集的一组命令（见 begin_group）
+        self._group_depth = 0
+
+    def begin_group(self) -> None:
+        """开始一组操作：从现在到 end_group 之间执行的命令合成一步，撤销一次全部还原。
+        （例如给每一页都加水印：不应该要按几百次撤销。）可以嵌套。"""
+        self._group_depth += 1
+        if self._group_depth == 1:
+            self._group = []
+
+    def end_group(self, description: str = "复合操作") -> int:
+        """结束一组操作，返回这一组里有几个命令。"""
+        if self._group_depth == 0:
+            return 0
+        self._group_depth -= 1
+        if self._group_depth > 0:
+            return len(self._group or [])
+        commands, self._group = self._group or [], None
+        if not commands:
+            return 0
+        command = commands[0] if len(commands) == 1 else CompositeCommand(commands, description)
+        self._push(command)
+        return len(commands)
+
+    def _push(self, command: Command) -> None:
+        self._undo_stack.append(command)
+        if len(self._undo_stack) > self._max_history:
+            self._undo_stack.pop(0)
+        self._redo_stack.clear()
+        self._on_changed()
 
     def execute(self, command: Command) -> None:
         """执行一个命令，并将其推入撤销栈，清空重做栈。"""
+        if self._group is not None:
+            command.execute()
+            self._group.append(command)
+            return
         command.execute()
         self._undo_stack.append(command)
         # 限制撤销栈大小

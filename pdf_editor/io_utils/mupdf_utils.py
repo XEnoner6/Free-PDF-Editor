@@ -87,3 +87,16 @@ def suppress_mupdf_errors():
     finally:
         sys.stderr.close()
         sys.stderr = old_stderr
+
+
+def page_plain_text(fitz_page) -> str:
+    """页面正文的纯文字，和 page_text_dict 用的是同一套取字办法（不含批注、表单域里的字）。
+    比解析成内容项快得多；查找时先用它判断“这一页有没有可能找到”，没有就不用解析这一页。"""
+    import fitz
+    flags = fitz.TEXTFLAGS_DICT & ~int(getattr(fitz, "TEXT_PRESERVE_IMAGES", 4))
+    try:
+        dl = fitz_page.get_displaylist(annots=False)
+        return fitz.TextPage(dl.get_textpage(flags=flags)).extractText()
+    except Exception:
+        logger.debug("用显示列表读取文字失败，改用 get_text", exc_info=True)
+    return fitz_page.get_text("text", flags=flags)

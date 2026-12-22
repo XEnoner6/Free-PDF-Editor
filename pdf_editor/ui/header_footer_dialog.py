@@ -10,12 +10,13 @@ from typing import Optional, Tuple
 from PyQt6.QtCore import Qt
 from PyQt6.QtGui import QColor, QFont
 from PyQt6.QtWidgets import (
-    QDialog, QVBoxLayout, QHBoxLayout, QFormLayout, QGroupBox,
+    QApplication, QDialog, QVBoxLayout, QHBoxLayout, QFormLayout, QGroupBox,
     QRadioButton, QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox,
     QCheckBox, QPushButton, QColorDialog, QLabel,
     QDialogButtonBox, QButtonGroup, QWidget, QMessageBox,
 )
 
+from .busy import PageProgress
 from ..core.page import Page
 from ..core.content_items import TextItem
 from ..core.header_footer import (
@@ -255,7 +256,7 @@ class HeaderFooterDialog(QDialog):
 
         is_header = self._header_radio.isChecked()
         text = self._text_edit.text().strip()
-        if not text:
+        if not text and not (self._odd_even_check.isChecked() and self._all_pages_radio.isChecked()):
             QMessageBox.warning(self, "内容为空", "请输入页眉/页脚内容。")
             return
 
@@ -265,42 +266,41 @@ class HeaderFooterDialog(QDialog):
         color = self._text_color
         opacity = self._opacity_spin.value()
 
-        use_odd_even = self._odd_even_check.isChecked()
+        use_odd_even = self._odd_even_check.isChecked() and self._all_pages_radio.isChecked()
         odd_text = self._odd_text_edit.text().strip() if use_odd_even else text
         even_text = self._even_text_edit.text().strip() if use_odd_even else text
 
+        if use_odd_even and not (odd_text and even_text):
+            QMessageBox.warning(self, "内容为空", "请把奇数页和偶数页的内容都填上。")
+            return
+
         try:
             if self._all_pages_radio.isChecked():
-                # 应用到所有页面
-                if is_header:
-                    self._manager.apply_header_to_document(
-                        text=text,
+                # 应用到所有页面。页数多时要一会儿：窗口标题上显示做到第几页，窗口不会卡住
+                title = self.windowTitle()
+                progress = PageProgress(lambda done, total: self.setWindowTitle(
+                    f"{title} — 正在添加 {done} / {total} 页"))
+                apply = (self._manager.apply_header_to_document if is_header
+                         else self._manager.apply_footer_to_document)
+                self.setEnabled(False)
+                QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+                try:
+                    apply(
+                        # 奇偶页不同时：text 用在偶数页，odd_text 用在奇数页
+                        text=even_text if use_odd_even else text,
                         odd_even=use_odd_even,
                         odd_text=odd_text,
                         position=position,
                         font_name=font_name,
                         font_size=font_size,
                         color=color,
+                        opacity=opacity,
+                        progress=progress.tick,
                     )
-                    # 统一设置透明度（apply_header_to_document 未提供 opacity 参数，此处后处理）
-                    for page in self._manager.document.pages:
-                        for item in page.get_items_of_type(TextItem):
-                            if item.custom_data.get(CUSTOM_KEY_HEADER):
-                                item.opacity = opacity
-                else:
-                    self._manager.apply_footer_to_document(
-                        text=text,
-                        odd_even=use_odd_even,
-                        odd_text=odd_text,
-                        position=position,
-                        font_name=font_name,
-                        font_size=font_size,
-                        color=color,
-                    )
-                    for page in self._manager.document.pages:
-                        for item in page.get_items_of_type(TextItem):
-                            if item.custom_data.get(CUSTOM_KEY_FOOTER):
-                                item.opacity = opacity
+                finally:
+                    QApplication.restoreOverrideCursor()
+                    self.setEnabled(True)
+                    self.setWindowTitle(title)
             else:
                 # 仅当前页面
                 if not self._current_page:

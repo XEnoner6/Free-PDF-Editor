@@ -16,6 +16,7 @@ from .content_items import (ContentItem, TextItem, ImageItem, ShapeItem, LinkIte
 
 _ORIG_ATTR = "_orig_state"
 _ORIG_RECT_ATTR = "_orig_rect"
+_RAW_ATTR = "_orig_raw"
 
 
 def _rect_tuple(rect) -> Tuple[float, float, float, float]:
@@ -45,6 +46,9 @@ def snapshot(item: ContentItem) -> Dict[str, Any]:
             font_color=tuple(round(float(c), 4) for c in item.font_color),
             bold=bool(item.bold),
             italic=bool(item.italic),
+            underline=bool(getattr(item, "underline", False)),
+            strikethrough=bool(getattr(item, "strikethrough", False)),
+            line_spacing=round(float(item.line_spacing or 0.0), 3),
             alignment=getattr(item.alignment, "name", str(item.alignment)),
             # 格式刷可能只换了“原字体”对象（名字、字号都一样），也要算作改过
             source_font=id(getattr(item, "source_font", None)),
@@ -102,9 +106,32 @@ def is_form_original(item: ContentItem) -> bool:
     return isinstance(item, FormFieldItem) and is_original(item) and hasattr(item, "_src_widget")
 
 
+def _raw_state(item: ContentItem) -> Optional[tuple]:
+    """不做四舍五入的“原样”指纹，只给数量最多的文字和图片用。
+
+    和打开时的指纹一模一样，就肯定没改过，不用再做完整的 snapshot（慢好几倍）。
+    画面每画一次、每保存一次都要对页面上的每个内容项问一遍“改过没有”，
+    几百页的文件里这是最花时间的地方。字段要和 snapshot 里的一一对应。
+    """
+    if isinstance(item, TextItem):
+        r = item.rect
+        return (r.x, r.y, r.width, r.height, item.rotation, item.visible, item.opacity,
+                item.text, item.font_name, item.font_size, tuple(item.font_color), item.bold,
+                item.italic, item.alignment, id(getattr(item, "source_font", None)),
+                getattr(item, "source_style", None), getattr(item, "underline", False),
+                getattr(item, "strikethrough", False), item.line_spacing)
+    if isinstance(item, ImageItem):
+        r = item.rect
+        c = item.clip_rect
+        return (r.x, r.y, r.width, r.height, item.rotation, item.visible, item.opacity,
+                item.image_state(), (c.x, c.y, c.width, c.height) if c else None)
+    return None
+
+
 def mark_original(item: ContentItem) -> None:
     """把内容项标记为“来自原 PDF 的原始内容”，并记下它原来的位置和外观。"""
     setattr(item, _ORIG_ATTR, snapshot(item))
+    setattr(item, _RAW_ATTR, _raw_state(item))
     r = item.rect
     setattr(item, _ORIG_RECT_ATTR, (r.x, r.y, r.width, r.height))
 
@@ -134,6 +161,9 @@ def is_dirty(item: ContentItem) -> bool:
     """原始内容项是否被改过。新加的内容项不算（它们总是需要写入）。"""
     orig = getattr(item, _ORIG_ATTR, None)
     if orig is None:
+        return False
+    raw = getattr(item, _RAW_ATTR, None)
+    if raw is not None and _raw_state(item) == raw:
         return False
     return snapshot(item) != orig
 
@@ -187,10 +217,17 @@ def erase_signature(page) -> tuple:
 
 
 def has_edits(page) -> bool:
-    """页面是否有任何需要写入的改动。"""
-    if erased_originals(page):
-        return True
-    return any(needs_write(it) for it in page.content_items)
+    """页面是否有任何需要写入的改动（每个内容项只查一遍，发现一处就返回）。"""
+    items = page.content_items
+    originals = getattr(page, "_original_items", None) or []
+    if originals:
+        current_ids = {id(it) for it in items}
+        for item in originals:
+            if id(item) not in current_ids or is_dirty(item):
+                return True
+    # 本页的原始内容都没动过：只剩后来加到这一页的内容（新建的，或从别的页挪来的）要写入
+    original_ids = {id(it) for it in originals}
+    return any(needs_write(item) for item in items if id(item) not in original_ids)
 
 
 __all__ = [

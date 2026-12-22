@@ -7,7 +7,7 @@ from __future__ import annotations
 import re
 import logging
 from dataclasses import dataclass
-from typing import List, Optional
+from typing import Callable, Iterator, List, Optional, Tuple
 
 from .content_items import TextItem
 from .page import Page
@@ -48,10 +48,85 @@ class TextSearcher:
         self.document = document
         self.history = history
         self.text_editor = text_editor or TextEditor(document, history)
+        # 界面可以提供“把某段文字改成新内容需要哪些命令”（除了改字，还要跟着调整文本框大小，
+        # 撤销时一起恢复）。不提供时只改文字。
+        self.command_factory: Optional[Callable[[TextItem, str], list]] = None
 
     # ------------------------------------------------------------------
     # 搜索
     # ------------------------------------------------------------------
+    @staticmethod
+    def compile(query: str, case_sensitive: bool = True, regex: bool = False,
+                whole_word: bool = False) -> "re.Pattern":
+        """把查找条件编译成正则。写错的正则表达式抛 re.error，由界面提示。"""
+        flags = 0 if case_sensitive else re.IGNORECASE
+        if regex:
+            return re.compile(query, flags)
+        escaped = re.escape(query)
+        if whole_word:
+            escaped = r'\b' + escaped + r'\b'
+        return re.compile(escaped, flags)
+
+    @staticmethod
+    def _page_matches(page_idx: int, page: Page, pattern: "re.Pattern") -> List[SearchMatch]:
+        found = []
+        for item in page.content_items:
+            if not isinstance(item, TextItem) or not item.visible:
+                continue
+            text = item.text
+            if not text:
+                continue
+            for m in pattern.finditer(text):
+                if m.end() == m.start():
+                    continue            # 空匹配（如 a*）没有可以定位、替换的内容
+                found.append(SearchMatch(page_index=page_idx, text_item=item,
+                                         start=m.start(), end=m.end(), text=m.group()))
+        return found
+
+    @staticmethod
+    def _may_match(page: Page, probe: Optional["re.Pattern"]) -> bool:
+        """还没解析的页面：先看这一页的纯文字里有没有要找的内容，没有就不必解析它。
+        解析一页比只取文字慢好几倍，几百上千页的文件里大多数页面都能这样跳过。"""
+        if probe is None or getattr(page, "items_loaded", True):
+            return True
+        fitz_page = getattr(page, "_fitz_page", None)
+        if fitz_page is None:
+            return True
+        try:
+            from ..io_utils.mupdf_utils import page_plain_text
+            return probe.search(page_plain_text(fitz_page)) is not None
+        except Exception:
+            return True
+
+    def iter_search(
+        self,
+        query: str,
+        case_sensitive: bool = True,
+        regex: bool = False,
+        whole_word: bool = False,
+        start_page: int = 0,
+    ) -> Iterator[Tuple[int, List[SearchMatch]]]:
+        """逐页查找：每查完一页产出 (页面索引, 这一页的匹配)。
+
+        从 start_page 开始往后查，到末尾再回到开头，这样离当前位置近的结果先出来。
+        界面每次只取几页就回去处理别的事，上千页的文件查找时也不会卡住。
+        """
+        pattern = self.compile(query, case_sensitive, regex, whole_word)
+        # 普通文字查找才能预先筛页；正则里的 ^ $ 等在整页文字上的含义不一样，不筛
+        probe = None if regex else re.compile(re.escape(query), 0 if case_sensitive else re.IGNORECASE)
+        pages = self.document.pages
+        n = len(pages)
+        start = min(max(int(start_page), 0), max(n - 1, 0))
+        for k in range(n):
+            idx = (start + k) % n
+            if idx >= len(pages):
+                return                  # 查找过程中页面被删掉了
+            page = pages[idx]
+            if not self._may_match(page, probe):
+                yield idx, []
+                continue
+            yield idx, self._page_matches(idx, page, pattern)
+
     def search(
         self,
         query: str,
@@ -60,50 +135,20 @@ class TextSearcher:
         whole_word: bool = False,
     ) -> List[SearchMatch]:
         """
-        在整个文档中搜索给定模式。
-
-        Args:
-            query: 搜索字符串（或正则表达式）。
-            case_sensitive: 是否区分大小写。
-            regex: 是否为正则表达式模式。
-            whole_word: 是否仅匹配完整单词（仅对非正则模式有效）。
+        在整个文档中搜索给定模式（一次查完；界面上请用 iter_search，不会卡住）。
 
         Returns:
             SearchMatch 列表，按页面顺序、文本项顺序、偏移顺序排列。
         """
-        matches = []
-
-        # 预编译模式
-        flags = 0 if case_sensitive else re.IGNORECASE
+        matches: List[SearchMatch] = []
+        if not query:
+            return matches
         try:
-            if regex:
-                pattern = re.compile(query, flags)
-            else:
-                # 转义特殊字符，如果要求全字匹配则添加单词边界
-                escaped = re.escape(query)
-                if whole_word:
-                    escaped = r'\b' + escaped + r'\b'
-                pattern = re.compile(escaped, flags)
+            for _idx, found in self.iter_search(query, case_sensitive, regex, whole_word):
+                matches.extend(found)
         except re.error as e:
             logger.error(f"无效的正则表达式或搜索模式: {e}")
             return []
-
-        # 遍历所有页面及文本项
-        for page_idx, page in enumerate(self.document.pages):
-            for item in page.content_items:
-                if not isinstance(item, TextItem):
-                    continue
-                text = item.text
-                if not text:
-                    continue
-                for m in pattern.finditer(text):
-                    matches.append(SearchMatch(
-                        page_index=page_idx,
-                        text_item=item,
-                        start=m.start(),
-                        end=m.end(),
-                        text=m.group(),
-                    ))
         logger.debug(f"搜索 '{query}': 找到 {len(matches)} 个结果。")
         return matches
 
@@ -124,11 +169,19 @@ class TextSearcher:
         """
         item = match.text_item
         old_text = item.text
+        if old_text[match.start:match.end] != match.text:
+            return False                # 查找之后这段文字又被改过，位置对不上了
         # 替换匹配区间
         new_text = old_text[:match.start] + replacement + old_text[match.end:]
         if new_text == old_text:
             return False
-        self.text_editor.set_text(item, new_text)
+        if self.command_factory is not None:
+            from .operators import CompositeCommand
+            commands = list(self.command_factory(item, new_text))
+            self.history.execute(commands[0] if len(commands) == 1
+                                 else CompositeCommand(commands, description="替换"))
+        else:
+            self.text_editor.set_text(item, new_text)
         logger.info(f"替换: '{match.text}' -> '{replacement}'")
         return True
 
@@ -155,20 +208,41 @@ class TextSearcher:
             实际替换的匹配数量。
         """
         matches = self.search(query, case_sensitive, regex, whole_word)
-        if not matches:
-            return 0
+        return self.replace_matches(matches, replacement, description=f"替换全部 '{query}'")
 
-        # 为了将多次替换组合成一个撤销单位，我们收集所有替换命令
-        from .operators import EditTextCommand, CompositeCommand
-        commands = []
+    def replace_matches(self, matches: List[SearchMatch], replacement: str,
+                        description: str = "全部替换") -> int:
+        """把给定的匹配全部替换掉，作为一步操作计入历史（撤销一次全部还原）。返回替换的处数。"""
+        commands, count = self.build_replace_commands(matches, replacement)
+        if not commands:
+            return 0
+        from .operators import CompositeCommand
+        self.history.execute(CompositeCommand(commands, description=description))
+        logger.info(f"执行了 {count} 处替换。")
+        return count
+
+    def build_replace_commands(self, matches: List[SearchMatch], replacement: str) -> Tuple[list, int]:
+        """算出把这些匹配替换掉需要的命令（不执行），返回 (命令列表, 替换处数)。
+        界面在全部替换时一页一页地调用它，最后把所有命令合成一步执行，过程中不会卡住。"""
+        if not matches:
+            return [], 0
+        from .operators import EditTextCommand
+        # 同一段文字里可能有好几处：从后往前替换，前面的位置才不会错位
+        by_item = {}
         for m in matches:
-            old = m.text_item.text
-            new = old[:m.start] + replacement + old[m.end:]
-            # 只有当文本确实变化时才记录命令
-            if new != old:
-                commands.append(EditTextCommand(m.text_item, new))
-        if commands:
-            composite = CompositeCommand(commands, description=f"替换全部 '{query}'")
-            self.history.execute(composite)
-            logger.info(f"执行了 {len(commands)} 处替换。")
-        return len(commands)
+            by_item.setdefault(id(m.text_item), (m.text_item, []))[1].append(m)
+        commands = []
+        count = 0
+        for item, found in by_item.values():
+            text = item.text
+            for m in sorted(found, key=lambda x: x.start, reverse=True):
+                if text[m.start:m.end] != m.text:
+                    continue            # 查找之后这段文字又被改过
+                text = text[:m.start] + replacement + text[m.end:]
+                count += 1
+            if text != item.text:
+                if self.command_factory is not None:
+                    commands.extend(self.command_factory(item, text))
+                else:
+                    commands.append(EditTextCommand(item, text))
+        return commands, (count if commands else 0)

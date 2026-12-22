@@ -206,30 +206,36 @@ class SecurityManager:
         if not settings.enabled:
             return None
 
-        # 构建权限掩码
+        # 构建权限掩码（与 fitz_saver._encryption_kwargs 的对应关系保持一致）
         perms = Permissions(
             extract=settings.allow_copy,
-            print_high=settings.allow_print,
+            print_lowres=settings.allow_print,
+            print_highres=settings.allow_print,
             modify_other=settings.allow_modify,
-            annotate=settings.allow_annotate,
-            fill_forms=settings.allow_fill_forms,
-            extract_for_accessibility=settings.allow_accessibility,
+            modify_assembly=settings.allow_modify,
+            modify_annotation=settings.allow_annotate,
+            modify_form=settings.allow_fill_forms,
+            accessibility=settings.allow_accessibility,
         )
 
-        # 加密算法映射
+        # 加密算法映射：(R 版本号, 是否使用 AES)
         algorithm_map = {
-            "40-bit RC4": Encryption.RC4,
-            "128-bit RC4": Encryption.RC4_128,
-            "128-bit AES": Encryption.AES_128,
-            "256-bit AES": Encryption.AES_256,
+            "40-bit RC4": (2, False),
+            "128-bit RC4": (3, False),
+            "128-bit AES": (4, True),
+            "256-bit AES": (6, True),
         }
-        algo = algorithm_map.get(settings.encryption_level, Encryption.AES_256)
+        revision, use_aes = algorithm_map.get(settings.encryption_level, (6, True))
 
         return Encryption(
             user=settings.user_password,
-            owner=settings.owner_password,
-            perms=perms,
-            R=algo,
+            # 没有单独设置权限密码时，用打开密码兼作权限密码（否则任何人都能解除限制）
+            owner=settings.owner_password or settings.user_password,
+            R=revision,
+            allow=perms,
+            aes=use_aes,
+            # pikepdf 规定：RC4（R < 4）没有“单独加密元数据”这个选项，必须关掉
+            metadata=use_aes,
         )
 
     # ------------------------------------------------------------------

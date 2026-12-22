@@ -62,8 +62,11 @@ class MetadataDialog(QDialog):
         self._original = {k: current.get(k, "") for k, _ in _FIELDS}
 
     def _apply(self):
+        changed = {}
         for key, edit in self._edits.items():
             value = edit.text().strip()
             if value != self._original.get(key, ""):
-                self._editor.set_field(key, value)
+                changed[key] = value
+        if changed:
+            self._editor.set_fields(changed)    # 一次改完，撤销一步就全部还原
         self.accept()

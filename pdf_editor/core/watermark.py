@@ -9,8 +9,9 @@ import copy
 import logging
 from typing import List, Optional, Tuple, Union
 
-from .content_items import ContentItem, TextItem, ImageItem
+from .content_items import ContentItem, TextItem, ImageItem, TextAlignment
 from .page import Page
+from .page_geometry import display_box
 from .operators import (
     Command,
     AddContentCommand,
@@ -41,6 +42,22 @@ class WatermarkEngine:
         """
         self.document = document
         self.history = history
+
+    @staticmethod
+    def _page_area(page: Page) -> Tuple[float, float, float, float]:
+        """页面实际显示的范围 (左, 上, 宽, 高)，页面坐标。"""
+        try:
+            x0, y0, x1, y1 = display_box(page)
+            if x1 > x0 and y1 > y0:
+                return x0, y0, x1 - x0, y1 - y0
+        except Exception:
+            logger.debug("读取页面范围失败，按 A4 处理", exc_info=True)
+        media = page.media_box or (0, 0, 595.28, 841.89)
+        return 0.0, 0.0, media[2] - media[0], media[3] - media[1]
+
+    @staticmethod
+    def _text_width(text: str, font_size: float) -> float:
+        return sum(1.0 if ord(ch) >= 0x2E80 else 0.55 for ch in text) * font_size
 
     # ------------------------------------------------------------------
     # 添加文字水印
@@ -77,29 +94,18 @@ class WatermarkEngine:
             创建的所有水印项列表。
         """
         items = []
+        # 页面实际显示的范围（横向、裁剪过的页面也对）；文字宽度：汉字一个字宽，其余约半个
+        left, top, page_width, page_height = self._page_area(page)
+        est_width = self._text_width(text, font_size)
+        est_height = font_size * 1.2
         if tiled:
-            # 计算平铺网格
-            media_box = page.media_box or (0, 0, 595.28, 841.89)
-            # 先创建一个临时 item 以估算尺寸
-            temp_item = TextItem(
-                text=text,
-                font_name=font_name,
-                font_size=font_size,
-                rect=Rect(0, 0, 100, 100),  # 占位，实际尺寸会自动适配
-            )
-            # 估算文本宽高（简单估算，假设字体平均宽度为 font_size*0.6）
-            est_width = len(text) * font_size * 0.6
-            est_height = font_size * 1.2
-            step_x = spacing_x if spacing_x else est_width + 50
-            step_y = spacing_y if spacing_y else est_height + 80
+            step_x = max(20.0, spacing_x if spacing_x else est_width + 50)
+            step_y = max(20.0, spacing_y if spacing_y else est_height + 80)
 
-            page_width = media_box[2] - media_box[0]
-            page_height = media_box[3] - media_box[1]
-
-            y = 0
-            while y < page_height + est_height:
-                x = 0
-                while x < page_width + est_width:
+            y = top
+            while y < top + page_height + est_height:
+                x = left
+                while x < left + page_width + est_width:
                     # 创建实际水印项
                     item = TextItem(
                         text=text,
@@ -107,6 +113,7 @@ class WatermarkEngine:
                         font_size=font_size,
                         font_color=color,
                         rect=Rect(x, y, est_width, est_height),
+                        alignment=TextAlignment.CENTER,
                     )
                     item.rotation = rotation
                     item.opacity = opacity
@@ -117,20 +124,15 @@ class WatermarkEngine:
                 y += step_y
         else:
             # 单个居中水印
-            media_box = page.media_box or (0, 0, 595.28, 841.89)
-            page_width = media_box[2] - media_box[0]
-            page_height = media_box[3] - media_box[1]
-            # 估算尺寸
-            est_width = len(text) * font_size * 0.6
-            est_height = font_size * 1.2
-            center_x = (page_width - est_width) / 2
-            center_y = (page_height - est_height) / 2
+            center_x = left + (page_width - est_width) / 2
+            center_y = top + (page_height - est_height) / 2
             item = TextItem(
                 text=text,
                 font_name=font_name,
                 font_size=font_size,
                 font_color=color,
                 rect=Rect(center_x, center_y, est_width, est_height),
+                alignment=TextAlignment.CENTER,     # 实际宽度和估算有出入时，仍然以页面中心为准
             )
             item.rotation = rotation
             item.opacity = opacity
@@ -180,9 +182,7 @@ class WatermarkEngine:
         from ..io_utils.image_io import get_image_size
         orig_width, orig_height = get_image_size(image_data)
 
-        media_box = page.media_box or (0, 0, 595.28, 841.89)
-        page_width = media_box[2] - media_box[0]
-        page_height = media_box[3] - media_box[1]
+        left, top, page_width, page_height = self._page_area(page)
 
         # 水印显示尺寸（按页面宽度比例缩放）
         target_w = page_width * scale
@@ -191,12 +191,12 @@ class WatermarkEngine:
 
         items = []
         if tiled:
-            step_x = spacing_x if spacing_x else target_w + 40
-            step_y = spacing_y if spacing_y else target_h + 40
-            y = 0.0
-            while y < page_height + target_h:
-                x = 0.0
-                while x < page_width + target_w:
+            step_x = max(20.0, spacing_x if spacing_x else target_w + 40)
+            step_y = max(20.0, spacing_y if spacing_y else target_h + 40)
+            y = top
+            while y < top + page_height + target_h:
+                x = left
+                while x < left + page_width + target_w:
                     item = ImageItem(
                         image_data=image_data,
                         rect=Rect(x, y, target_w, target_h),
@@ -212,8 +212,8 @@ class WatermarkEngine:
                 y += step_y
         else:
             # 居中单个水印
-            cx = (page_width - target_w) / 2
-            cy = (page_height - target_h) / 2
+            cx = left + (page_width - target_w) / 2
+            cy = top + (page_height - target_h) / 2
             item = ImageItem(
                 image_data=image_data,
                 rect=Rect(cx, cy, target_w, target_h),

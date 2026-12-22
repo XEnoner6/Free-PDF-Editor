@@ -103,12 +103,13 @@ class ImageEditor:
             new_image_data: 新的图片数据（路径或字节）。
         """
         old_data = item.image_data
-        cmd = ChangePropertyCommand(item, "image_data", old_data, new_image_data)
-        self.history.execute(cmd)
         # 更新原始尺寸
         new_size = self._get_image_size(new_image_data)
+        cmd = ChangePropertyCommand(item, "image_data", old_data, new_image_data)
         cmd_size = ChangePropertyCommand(item, "original_size", item.original_size, new_size)
-        self.history.execute(cmd_size)
+        # 换图是一次操作：数据和尺寸合成一个命令，撤销一次就整体恢复
+        composite = CompositeCommand([cmd, cmd_size], description="替换图片")
+        self.history.execute(composite)
         logger.info(f"替换图片数据，新尺寸 {new_size}")
 
     # ------------------------------------------------------------------

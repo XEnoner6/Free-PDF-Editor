@@ -73,14 +73,15 @@ class AutoSaver:
         doc_id = id(self.document)
         return self._temp_dir / f"{self.RECOVERY_PREFIX}{doc_id}{self.RECOVERY_SUFFIX}"
 
-    def _do_save(self):
+    def _do_save(self, hooks=None):
         """执行一次自动保存（仅当文档被修改）。"""
         if not self.document.modified:
             return
         recovery_path = self._get_recovery_path()
         try:
-            # 只写一份副本，不改变文档当前路径、页面和“已修改”状态
-            self.document.write_copy(recovery_path)
+            # 只写一份副本，不改变文档当前路径、页面和“已修改”状态。
+            # compact=False：恢复文件只要能打开就行，大文件只追加改动，不整个重写
+            self.document.write_copy(recovery_path, hooks=hooks, compact=False)
             logger.info(f"自动保存成功: {recovery_path}")
             if self.on_saved:
                 self.on_saved()
@@ -111,9 +112,9 @@ class AutoSaver:
         self._running = False
         logger.info("自动保存已停止")
 
-    def save_now(self):
-        """手动触发一次即时保存。"""
-        self._do_save()
+    def save_now(self, hooks=None):
+        """手动触发一次即时保存。hooks 见 fitz_saver.SaveHooks（界面用它在复制大文件时保持响应）。"""
+        self._do_save(hooks)
 
     # ------------------------------------------------------------------
     # 恢复文件清理

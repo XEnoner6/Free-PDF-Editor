@@ -114,6 +114,9 @@ class TextEditor:
             item: 目标 TextItem。
             new_text: 新的文本字符串。
         """
+        if new_text == item.text:
+            # 内容没变：不记入历史（否则多出一步什么都不做的撤销，还会清空重做记录）
+            return
         cmd = EditTextCommand(item, new_text)
         self.history.execute(cmd)
         logger.debug(f"修改文本内容为: '{new_text[:20]}...'")

@@ -5,7 +5,7 @@
 
 from __future__ import annotations
 import logging
-from typing import Any, Dict, Optional
+from typing import Dict, Optional
 
 import pikepdf
 
@@ -24,35 +24,69 @@ FIELD_CREATOR = "creator"
 FIELD_PRODUCER = "producer"
 
 
+# 字段名 → 文档信息字典（/Info）里的键。标题、作者这些“文档属性”就存在那里，
+# 保存时由 fitz_saver 写进文件；各种阅读器的“属性”窗口显示的也是它。
+_INFO_KEYS = {
+    FIELD_TITLE: "/Title",
+    FIELD_AUTHOR: "/Author",
+    FIELD_SUBJECT: "/Subject",
+    FIELD_KEYWORDS: "/Keywords",
+    FIELD_CREATOR: "/Creator",
+    FIELD_PRODUCER: "/Producer",
+}
+
+
+def read_info(pdf: Optional[pikepdf.Pdf]) -> Dict[str, str]:
+    """读文档属性；没有的字段是空字符串。"""
+    values = {name: "" for name in _INFO_KEYS}
+    if pdf is None:
+        return values
+    try:
+        info = pdf.trailer.get("/Info")
+    except Exception:
+        info = None
+    if info is None:
+        return values
+    for name, key in _INFO_KEYS.items():
+        try:
+            if key in info:
+                values[name] = str(info[key])
+        except Exception:
+            logger.debug("读取文档属性 %s 失败", key, exc_info=True)
+    return values
+
+
+def write_info(pdf: pikepdf.Pdf, values: Dict[str, str]) -> None:
+    """写文档属性；空字符串表示去掉这个字段。"""
+    info = pdf.docinfo          # 文件里没有 /Info 时会新建
+    for name, value in values.items():
+        key = _INFO_KEYS.get(name)
+        if key is None:
+            continue
+        if value:
+            info[key] = pikepdf.String(str(value))
+        elif key in info:
+            del info[key]
+
+
 class MetadataChangeCommand(Command):
     """修改 PDF 文档信息字典的命令。"""
 
     def __init__(self, pdf: pikepdf.Pdf, new_values: Dict[str, str]):
         self.pdf = pdf
-        self.new_values = new_values
-        # 备份当前值
-        self.old_values: Dict[str, str] = {}
+        self.new_values = dict(new_values)
+        # 备份当前值（第一次执行时记下）
+        self.old_values: Optional[Dict[str, str]] = None
 
     def execute(self) -> None:
-        if not self.old_values:
-            # 保存当前状态
-            with self.pdf.open_metadata() as meta:
-                # 兼容 pikepdf 5.x 的 API
-                for key in self.new_values:
-                    try:
-                        self.old_values[key] = str(meta.get(key, ""))
-                    except Exception:
-                        self.old_values[key] = ""
-
-        # 应用新值
-        with self.pdf.open_metadata(set_pikepdf_as_editor=False) as meta:
-            for key, value in self.new_values.items():
-                meta[key] = value
+        if self.old_values is None:
+            current = read_info(self.pdf)
+            self.old_values = {key: current.get(key, "") for key in self.new_values}
+        write_info(self.pdf, self.new_values)
 
     def undo(self) -> None:
-        with self.pdf.open_metadata(set_pikepdf_as_editor=False) as meta:
-            for key, value in self.old_values.items():
-                meta[key] = value
+        if self.old_values is not None:
+            write_info(self.pdf, self.old_values)
 
 
 class MetadataEditor:
@@ -66,30 +100,23 @@ class MetadataEditor:
         self.history = history
 
     def get_all_metadata(self) -> Dict[str, str]:
-        """返回当前文档的所有元数据字段（仅常见的 docinfo 字段）。"""
+        """返回当前文档的文档属性（标题、作者、主题、关键字、创建程序、生成程序）。"""
         if self.document.pdf is None:
             return {}
-        meta: Dict[str, str] = {}
-        with self.document.pdf.open_metadata() as pdf_meta:
-            # 提取常用字段
-            for key in (FIELD_TITLE, FIELD_AUTHOR, FIELD_SUBJECT, FIELD_KEYWORDS,
-                        FIELD_CREATOR, FIELD_PRODUCER):
-                try:
-                    val = pdf_meta.get(key)
-                    meta[key] = str(val) if val else ""
-                except Exception:
-                    meta[key] = ""
-        return meta
+        return read_info(self.document.pdf)
+
+    def set_fields(self, values: Dict[str, str]) -> None:
+        """一次修改多个字段，算一步操作（撤销一次全部还原）。"""
+        current = self.get_all_metadata()
+        changed = {k: v for k, v in values.items() if k in _INFO_KEYS and (v or "") != current.get(k, "")}
+        if not changed:
+            return
+        self.history.execute(MetadataChangeCommand(self.document.pdf, changed))
+        self.document.modified = True
 
     def set_field(self, field: str, value: str) -> None:
         """设置单个元数据字段。"""
-        current = self.get_all_metadata()
-        new = current.copy()
-        new[field] = value
-        if new == current:
-            return
-        cmd = MetadataChangeCommand(self.document.pdf, new)
-        self.history.execute(cmd)
+        self.set_fields({field: value})
 
     def set_title(self, title: str) -> None:
         self.set_field(FIELD_TITLE, title)
